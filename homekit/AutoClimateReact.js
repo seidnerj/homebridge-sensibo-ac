@@ -496,6 +496,12 @@ export default class AutoClimateReact {
 			})
 		}
 
+		// Climate React left on when it should be off (e.g. the command to disable it failed during a Sensibo outage)
+		if (acState.smartMode?.enabled && !this.climateReactEnabled()) {
+			this.platform.log.info(`${this.device.name} - Auto: Climate React is still on in Sensibo, turning it off`)
+			this.device.stateManager.updateClimateReact()
+		}
+
 		if (!this.state.active || !this.state.auto) {
 			return
 		}

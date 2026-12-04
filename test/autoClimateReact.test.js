@@ -532,6 +532,25 @@ describe('climateReactAsAuto integration', () => {
 		assert.equal(ac.state.active, false)
 	})
 
+	test('a refresh turns off Climate React left on while AUTO is off', async () => {
+		const {
+			ac, calls
+		} = makeAirConditioner({ climateReactAsAuto: true }, { on: false })
+
+		ac.autoClimateReact.setActive(false)
+		ac.state.update({
+			smartMode: {
+				...ac.state.smartMode,
+				enabled: true
+			}
+		})
+		ac.autoClimateReact.onRefresh()
+		await flushCommands()
+
+		assert.equal(ac.state.smartMode.enabled, false)
+		assert.ok(callsTo(calls, 'setDeviceClimateReactState').length + callsTo(calls, 'enableDisableClimateReact').length > 0)
+	})
+
 	test('manual COOL/HEAT pin the direction and run through Climate React', async () => {
 		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
 
