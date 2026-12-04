@@ -707,6 +707,98 @@ describe('climateReactAsAuto integration', () => {
 		assert.equal(ac.state.targetTemperature, auto.state.target)
 	})
 
+	test('Climate React that Sensibo did not take (a failed send) is sent again, at most every 3 minutes', async () => {
+		const {
+			ac, calls
+		} = makeAirConditioner({
+			climateReactAsAuto: true,
+			climateReactRestartDrift: 0
+		}, {
+			on: false,
+			mode: 'heat',
+			targetTemperature: 24
+		})
+		const auto = ac.autoClimateReact
+		const sends = () => {
+			return callsTo(calls, 'setDeviceClimateReactState').length
+		}
+
+		Object.assign(auto.state, {
+			active: true,
+			auto: true,
+			direction: 'HEAT',
+			target: 24
+		})
+		auto.apply()
+		await flushCommands()
+
+		const before = sends()
+
+		// Sensibo still has the thresholds of an earlier target of 26: the send for 24 failed
+		ac.state.update({
+			smartMode: {
+				...ac.state.smartMode,
+				lowTemperatureThreshold: 26,
+				highTemperatureThreshold: 27
+			}
+		})
+		auto.onRefresh()
+		await flushCommands()
+		assert.equal(sends(), before + 1)
+		assert.deepEqual([ac.state.smartMode.lowTemperatureThreshold, ac.state.smartMode.highTemperatureThreshold], [24, 25])
+
+		// still wrong in Sensibo a minute later: not yet
+		ac.state.update({
+			smartMode: {
+				...ac.state.smartMode,
+				lowTemperatureThreshold: 26,
+				highTemperatureThreshold: 27
+			}
+		})
+		mock.timers.tick(MINUTE)
+		auto.onRefresh()
+		await flushCommands()
+		assert.equal(sends(), before + 1)
+
+		mock.timers.tick(3 * MINUTE)
+		auto.onRefresh()
+		await flushCommands()
+		assert.equal(sends(), before + 2)
+	})
+
+	test('matching Climate React is not sent again on refresh', async () => {
+		const {
+			ac, calls
+		} = makeAirConditioner({
+			climateReactAsAuto: true,
+			climateReactRestartDrift: 0
+		}, {
+			on: false,
+			mode: 'heat',
+			targetTemperature: 24
+		})
+		const auto = ac.autoClimateReact
+
+		Object.assign(auto.state, {
+			active: true,
+			auto: true,
+			direction: 'HEAT',
+			target: 24
+		})
+		auto.apply()
+		await flushCommands()
+
+		const before = callsTo(calls, 'setDeviceClimateReactState').length
+
+		for (let i = 0; i < 10; i++) {
+			mock.timers.tick(5 * MINUTE)
+			auto.onRefresh()
+			await flushCommands()
+		}
+
+		assert.equal(callsTo(calls, 'setDeviceClimateReactState').length, before)
+	})
+
 	test('onRefresh re-points the AC when its target differs from the AUTO target', () => {
 		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {
 			mode: 'heat',

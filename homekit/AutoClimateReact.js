@@ -9,6 +9,11 @@ const WINDOW_MILLISECONDS = 30 * 60 * 1000
 const MIN_SLOPE_PER_HOUR = 0.4
 // How often a failed Sensibo history read is tried again
 const HISTORY_RETRY_MILLISECONDS = 5 * 60 * 1000
+// Climate React settings that Sensibo does not have (a send failed, e.g. during a 429 outage) are sent again this often,
+// and after RESEND_TRIES tries only every RESEND_SLOW_MILLISECONDS
+const RESEND_MILLISECONDS = 3 * 60 * 1000
+const RESEND_SLOW_MILLISECONDS = 15 * 60 * 1000
+const RESEND_TRIES = 3
 
 /**
  * Least-squares slope of the samples, in degrees per hour
@@ -230,6 +235,8 @@ export default class AutoClimateReact {
 		this.offSince = null
 		/** @type {{time: number, value: number}[]} */
 		this.samples = []
+		this.lastClimateReactResend = 0
+		this.climateReactResends = 0
 	}
 
 	get acState() {
@@ -515,6 +522,81 @@ export default class AutoClimateReact {
 	}
 
 	/**
+	 * How Sensibo's Climate React differs from what the plugin last asked for (the thresholds updateClimateReact builds
+	 * around the target, and the side that starts the AC), or null when it matches
+	 * @returns {null|string}
+	 */
+	climateReactMismatch() {
+		const smartMode = this.acState.smartMode
+		const mode = this.state.auto ? this.state.direction : this.acState.mode
+		const target = this.state.auto ? this.state.target : this.acState.targetTemperature
+
+		if ((mode !== 'COOL' && mode !== 'HEAT') || target == null) {
+			return null
+		}
+
+		// The AC itself is pointed elsewhere: onRefresh re-points it, which sends Climate React too
+		if (this.state.auto && (this.acState.mode !== mode || Math.abs(this.acState.targetTemperature - target) > 0.01)) {
+			return null
+		}
+
+		if (!smartMode?.enabled) {
+			return 'Climate React is off'
+		}
+
+		const platform = this.platform
+		const degree = this.device.usesFahrenheit ? 1.8 : 1
+		const heating = mode === 'HEAT'
+		const offset = platform.climateReactAutoSetupOffset ?? 0
+		const high = target + degree * (heating ? platform.climateReactOvershoot : platform.climateReactRestartDrift) + offset
+		const low = target - degree * (heating ? platform.climateReactRestartDrift : platform.climateReactOvershoot) + offset
+		const starting = heating ? smartMode.lowTemperatureState : smartMode.highTemperatureState
+
+		if (Math.abs(smartMode.lowTemperatureThreshold - low) > 0.1 || Math.abs(smartMode.highTemperatureThreshold - high) > 0.1) {
+			return `thresholds ${smartMode.lowTemperatureThreshold}-${smartMode.highTemperatureThreshold}, expected ${low}-${high}`
+		}
+
+		if (!starting?.on || starting.mode !== mode.toLowerCase()) {
+			return `it does not start the AC in ${mode}`
+		}
+
+		return null
+	}
+
+	/**
+	 * Send Climate React again when Sensibo does not have what the plugin asked for: a failed send is not retried
+	 * otherwise, and Climate React would keep cycling around an old target
+	 * @param {number} now
+	 */
+	resendClimateReactIfNeeded(now) {
+		const mismatch = this.climateReactEnabled() ? this.climateReactMismatch() : null
+
+		if (mismatch === null) {
+			this.climateReactResends = 0
+
+			return
+		}
+
+		const wait = this.climateReactResends < RESEND_TRIES ? RESEND_MILLISECONDS : RESEND_SLOW_MILLISECONDS
+
+		if (now - this.lastClimateReactResend < wait) {
+			return
+		}
+
+		const message = `${this.device.name} - Auto: Climate React in Sensibo does not match (${mismatch}), sending it again`
+
+		if (this.climateReactResends === 0) {
+			this.platform.log.info(message)
+		} else {
+			this.platform.log.easyDebug(message)
+		}
+
+		this.climateReactResends++
+		this.lastClimateReactResend = now
+		this.device.stateManager.updateClimateReact()
+	}
+
+	/**
 	 * Called after every state refresh from Sensibo
 	 */
 	onRefresh() {
@@ -540,6 +622,8 @@ export default class AutoClimateReact {
 			this.platform.log.info(`${this.device.name} - Auto: Climate React is still on in Sensibo, turning it off`)
 			this.device.stateManager.updateClimateReact()
 		}
+
+		this.resendClimateReactIfNeeded(now)
 
 		if (!this.state.active || !this.state.auto) {
 			return
