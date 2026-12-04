@@ -73,6 +73,13 @@ async function repeatClimateReactAction(platform, airConditioner, device) {
 		acState: lastClimateReactChange.details.resultingAcState
 	})
 
+	// Broken thermostat: Climate React's state carries the forced extreme, not the user's target, so keep the target
+	// (StateHandler still sends the extreme). Otherwise the extreme would replace it, as a refresh never does.
+	if (platform.brokenThermostat && (resultingState.mode === 'COOL' || resultingState.mode === 'HEAT')
+		&& airConditioner.state.targetTemperature != null) {
+		resultingState.targetTemperature = airConditioner.state.targetTemperature
+	}
+
 	log.easyDebug(`Repeat Climate React Action for ${airConditioner.name}: re-sending the last Climate React result ${platform.commandRepeatCount} time(s), ${platform.commandRepeatDelayMilliseconds / 1000}s apart`)
 
 	// WARNING: repeats that are far apart can override a change the user makes in between

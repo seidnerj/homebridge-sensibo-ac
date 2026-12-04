@@ -455,17 +455,24 @@ export default class AutoClimateReact {
 		}
 
 		const cooling = this.state.direction === 'COOL'
+		const modeChanged = device.state.mode !== this.state.direction
 
 		device.state.mode = this.state.direction
 		device.state.targetTemperature = this.state.target
 		device.stateManager.updateClimateReact()
 
-		// Climate React only reacts to crossing a threshold, so start the AC ourselves if the room is already past it
+		// Climate React only reacts to crossing a threshold, so start or stop the AC ourselves if the room is already
+		// past one. Between the thresholds a running cycle is left to finish, unless the direction just changed.
 		const smartMode = this.acState.smartMode
 		const temperature = this.acState.currentTemperature
-		const run = cooling ? temperature > smartMode.highTemperatureThreshold : temperature < smartMode.lowTemperatureThreshold
+		const pastStart = cooling ? temperature > smartMode.highTemperatureThreshold : temperature < smartMode.lowTemperatureThreshold
+		const pastStop = cooling ? temperature < smartMode.lowTemperatureThreshold : temperature > smartMode.highTemperatureThreshold
 
-		device.state.active = run
+		if (pastStart) {
+			device.state.active = true
+		} else if (pastStop || modeChanged || !device.state.active) {
+			device.state.active = false
+		}
 	}
 
 	/**

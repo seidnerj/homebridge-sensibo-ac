@@ -263,3 +263,19 @@ test('a failing events request is logged, not thrown, and the refresh still comp
 		return /refreshing a device failed: Request failed with status code 504/.test(message)
 	}), warnings.join('\n'))
 })
+
+test('with brokenThermostat, the re-send keeps the user target and still sends the extreme', async () => {
+	const {
+		ac, calls
+	} = await refreshTwice({ brokenThermostat: true }, since => {
+		return [acEvent(since + 10 * SECOND, 'Trigger', climateReactResult)]
+	}, true)
+
+	await runFor(3)
+
+	const sent = callsTo(calls, 'setDeviceACState')
+
+	assert.equal(sent.length, 1)
+	assert.equal(sent[0][1].targetTemperature, 16)
+	assert.equal(ac.state.targetTemperature, 24)
+})

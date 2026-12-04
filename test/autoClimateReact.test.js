@@ -498,6 +498,40 @@ describe('climateReactAsAuto integration', () => {
 		assert.equal(service.getCharacteristic(CoolingThresholdTemperature).value, 25)
 	})
 
+	test('re-pointing mid-cycle leaves a running heat cycle to finish', async () => {
+		const { ac } = makeAirConditioner({
+			climateReactAsAuto: true,
+			climateReactRestartDrift: 0
+		}, {
+			mode: 'heat',
+			targetTemperature: 25
+		})
+		const auto = ac.autoClimateReact
+
+		Object.assign(auto.state, {
+			active: true,
+			auto: true,
+			direction: 'HEAT',
+			target: 25
+		})
+		auto.apply()
+		await flushCommands()
+		assert.deepEqual([ac.state.smartMode.lowTemperatureThreshold, ac.state.smartMode.highTemperatureThreshold], [25, 26])
+
+		// heating, the room between the thresholds: still running toward 26
+		ac.state.update({
+			active: true,
+			currentTemperature: 25.4
+		})
+		auto.apply()
+		assert.equal(ac.state.active, true)
+
+		// past the stop threshold: off
+		ac.state.update({ currentTemperature: 26.3 })
+		auto.apply()
+		assert.equal(ac.state.active, false)
+	})
+
 	test('manual COOL/HEAT pin the direction and run through Climate React', async () => {
 		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
 
