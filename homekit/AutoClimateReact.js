@@ -364,6 +364,17 @@ export default class AutoClimateReact {
 
 			this.apply()
 			this.device.updateHeaterCoolerTarget()
+
+			// HAP sends an update only when the value changed, and it already holds the value Home just wrote, which may
+			// equal the corrected one while Home shows an older window. Notify both handles regardless.
+			const service = this.device.HeaterCoolerService
+			const { Characteristic } = this.platform.api.hap
+
+			for (const characteristic of [Characteristic.HeatingThresholdTemperature, Characteristic.CoolingThresholdTemperature]) {
+				const handle = service?.getCharacteristic(characteristic)
+
+				handle?.sendEventNotification(handle.value)
+			}
 		})
 	}
 

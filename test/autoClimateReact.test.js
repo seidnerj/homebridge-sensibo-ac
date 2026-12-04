@@ -412,6 +412,36 @@ describe('climateReactAsAuto integration', () => {
 		assert.equal(service.getCharacteristic(CoolingThresholdTemperature).value, 25)
 	})
 
+	test('a second write during one drag still notifies Home of both handles', async () => {
+		const { ac } = autoAc(1, {})
+		const service = ac.HeaterCoolerService
+		const heat = service.getCharacteristic(HeatingThresholdTemperature)
+		const cool = service.getCharacteristic(CoolingThresholdTemperature)
+
+		await pressMode(ac, TargetHeaterCoolerState.AUTO)
+		await settle()
+		ac.autoClimateReact.setTarget(22)
+		ac.updateHeaterCoolerTarget()
+		// the live sequence: Home writes 16-20, the plugin answers 17-19, then Home writes cool-to 20 again
+		heat.setValue(16)
+		cool.setValue(20)
+		await settle()
+
+		const notified = []
+
+		cool.on('change', change => {
+			notified.push([change.reason, change.newValue])
+		})
+		heat.setValue(17)
+		cool.setValue(20)
+		await settle()
+
+		assert.deepEqual([heat.value, cool.value], [18, 20])
+		assert.ok(notified.some(([reason, value]) => {
+			return reason === 'event' && value === 20
+		}), JSON.stringify(notified))
+	})
+
 	test('both handles moving together set the target to their middle', async () => {
 		const { ac } = autoAc(1, {})
 		const service = ac.HeaterCoolerService
