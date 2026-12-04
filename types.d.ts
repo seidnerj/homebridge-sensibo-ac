@@ -225,6 +225,14 @@ export declare type OccupancyStateInternal = {
 	occupancy: 'OCCUPANCY_DETECTED'|'OCCUPANCY_NOT_DETECTED'
 }
 
+/** A supported temperature range in Celsius; a single value has low === high, both ends closed */
+export declare type Range = {
+	low: number,
+	lowClosed: boolean,
+	high: number,
+	highClosed: boolean
+}
+
 /** Climate React as auto, per AC; persisted with the rest of the cached state */
 export declare type AutoClimateReactState = {
 	/** HeaterCooler switched on in COOL/HEAT/AUTO (the AC itself may be off while Climate React holds it) */
