@@ -671,14 +671,13 @@ function roomGuard(memory, observation, ctx, now) {
  * @returns {null|Direction}
  */
 function roomRule(memory, observation, ctx, now) {
-	const offFrom = memory.offSince === null ? null : memory.offSince + DRIFT_SETTLE_MILLISECONDS
-	const drifting = offFrom === null
-		? []
-		: memory.readings.filter(reading => {
-				return !reading.on && reading.time >= offFrom && reading.time >= now - DRIFT_MILLISECONDS
-			})
-	const span = drifting.length ? drifting[drifting.length - 1].time - drifting[0].time : 0
-	const slope = span >= SLOPE_MILLISECONDS ? slopeOf(drifting) : null
+	// As alpha.14: the whole 30 minute window must fall after the settling time
+	const windowStart = now - DRIFT_MILLISECONDS
+	const slope = memory.offSince === null || windowStart < memory.offSince + DRIFT_SETTLE_MILLISECONDS
+		? null
+		: slopeOf(memory.readings.filter(reading => {
+				return reading.time >= windowStart
+			}))
 
 	if (slope !== null && slope > DRIFT_SLOPE) {
 		return 'COOL'
