@@ -84,3 +84,124 @@ export function parseRangeList(texts, label) {
 
 	return ranges
 }
+
+const EPSILON = 1e-9
+
+/**
+ * @param   {number}  value
+ * @param   {number}  other
+ * @returns {boolean}
+ */
+function same(value, other) {
+	return Math.abs(value - other) < EPSILON
+}
+
+/**
+ * Sensibo's per-mode temperature list as closed ranges in Celsius: values one step apart (1 in their unit) join up
+ * @param   {number[]}    values  the temperatures Sensibo lists for a mode
+ * @param   {'C'|'F'}     unit
+ * @returns {import('../types.js').Range[]}
+ */
+export function rangesFromSensiboValues(values, unit) {
+	const toCelsius = unit === 'F'
+		? value => {
+			return (value - 32) / 1.8
+		}
+		: value => {
+			return value
+		}
+	const sorted = [...new Set(values)].sort((a, b) => {
+		return a - b
+	})
+	/** @type {import('../types.js').Range[]} */
+	const ranges = []
+	let start = 0
+
+	for (let i = 1; i <= sorted.length; i++) {
+		if (i === sorted.length || !same(sorted[i] - sorted[i - 1], 1)) {
+			ranges.push({
+				low: toCelsius(sorted[start]),
+				lowClosed: true,
+				high: toCelsius(sorted[i - 1]),
+				highClosed: true
+			})
+			start = i
+		}
+	}
+
+	return ranges
+}
+
+/**
+ * The longest continuous range, the one HomeKit can show. Ranges that touch count as one; a tie goes to the range
+ * nearer the mode's extreme (higher for HEAT, lower for COOL).
+ * @param   {import('../types.js').Range[]}  ranges  sorted, not overlapping (see parseRangeList)
+ * @param   {'COOL'|'HEAT'}                  mode
+ * @returns {import('../types.js').Range}
+ */
+export function longestRange(ranges, mode) {
+	/** @type {import('../types.js').Range[]} */
+	const merged = []
+
+	for (const range of ranges) {
+		const previous = merged[merged.length - 1]
+
+		if (previous && same(previous.high, range.low) && (previous.highClosed || range.lowClosed)) {
+			merged[merged.length - 1] = {
+				...previous,
+				high: range.high,
+				highClosed: range.highClosed
+			}
+		} else {
+			merged.push({ ...range })
+		}
+	}
+
+	return merged.reduce((best, range) => {
+		const length = range.high - range.low
+		const bestLength = best.high - best.low
+
+		if (same(length, bestLength)) {
+			return mode === 'HEAT' ? range : best
+		}
+
+		return length > bestLength ? range : best
+	})
+}
+
+/**
+ * The lowest and highest settings the AC accepts inside the range: whole degrees C, or whole degrees F converted
+ * to Celsius on a Fahrenheit AC. Open ends move inward to the next accepted setting.
+ * @param   {import('../types.js').Range}  range
+ * @param   {boolean}                      usesFahrenheit
+ * @returns {null|{minValue: number, maxValue: number}}  null when no accepted setting falls inside the range
+ */
+export function homeKitBounds(range, usesFahrenheit) {
+	const toUnit = usesFahrenheit
+		? value => {
+			return value * 1.8 + 32
+		}
+		: value => {
+			return value
+		}
+	const toCelsius = usesFahrenheit
+		? value => {
+			return (value - 32) / 1.8
+		}
+		: value => {
+			return value
+		}
+	const low = toUnit(range.low)
+	const high = toUnit(range.high)
+	const min = range.lowClosed ? Math.ceil(low - EPSILON) : Math.floor(low + EPSILON) + 1
+	const max = range.highClosed ? Math.floor(high + EPSILON) : Math.ceil(high - EPSILON) - 1
+
+	if (min > max) {
+		return null
+	}
+
+	return {
+		minValue: toCelsius(min),
+		maxValue: toCelsius(max)
+	}
+}
