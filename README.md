@@ -111,6 +111,7 @@ On a device with Homebridge already installled:
         "climateReactOvershoot": 1,
         "climateReactRestartDrift": 1,
         "climateReactAsAuto": false,
+        "climateReactAutoWindow": false,
         "brokenThermostat": false,
         "enableRepeatClimateReactAction": false,
         "commandRepeatCount": 1,
@@ -158,6 +159,7 @@ See below the table for additional details on these settings.
 | `climateReactOvershoot` |  Degrees (1.8 per step in F) past the target the AC keeps working before Climate React turns it off: below the target when cooling, above it when heating  |          |  `1` |  Number  |
 | `climateReactRestartDrift` |  Degrees (1.8 per step in F) the room may drift back past the target before Climate React turns the AC on again: above the target when cooling, below it when heating  |          |  `1` |  Number  |
 | `climateReactAsAuto` |  When set to `true`, HomeKit AUTO is implemented with Climate React instead of the AC's own auto mode, and COOL/HEAT also run through Climate React. Climate React is fully managed by the plugin (no switch). See below  |          |  `false` |  Boolean  |
+| `climateReactAutoWindow` |  With `climateReactAsAuto`, show the AUTO target as a 2-degree window (24-26 for 25) instead of on both handles (25-25). Moving either handle slides the window  |          |  `false` |  Boolean  |
 | `brokenThermostat` |  When set to `true`, always sends the AC its coldest setting in COOL and hottest in HEAT, so the AC never stops on its own. Something else (e.g. Climate React) must turn it off  |          |  `false` |  Boolean  |
 | `enableRepeatClimateReactAction` |  When set to `true`, re-sends the last Climate React action when nothing changed the AC since, in case the AC missed it  |          |  `false` |  Boolean  |
 | `commandRepeatCount` |  How many times the repeated Climate React action is sent (1-3)  |          |  `1` |  Integer  |
@@ -282,7 +284,7 @@ Note 2: currently this does not work on Dry or Fan modes (as these are treated a
 
 Many ACs have no real auto mode, or a poor one. With `"climateReactAsAuto": true` the plugin implements HomeKit AUTO itself:
 
-- AUTO has one target temperature. HomeKit can only show AUTO as a pair of handles, so both show the target (25-25 for a target of 25), and moving either one sets it. Climate React cycles the AC around the target, and the plugin decides whether to cool or heat from how the room drifts while the AC is off: rising more than one degree above the target means cooling, falling more than one degree below it means heating. Within that degree it keeps the current direction, so it never heats a room that would warm up on its own.
+- AUTO has one target temperature. HomeKit can only show AUTO as a pair of handles, so both show the target (25-25 for a target of 25), and moving either one sets it. With `"climateReactAutoWindow": true` they show a window one degree either side of it instead (24-26), and moving either handle slides the window. Climate React cycles the AC around the target, and the plugin decides whether to cool or heat from how the room drifts while the AC is off: rising more than one degree above the target means cooling, falling more than one degree below it means heating. Within that degree it keeps the current direction, so it never heats a room that would warm up on its own.
 - When no direction is known yet (first use, or it was lost), the plugin reads the last day of Sensibo history for a recent AC-off period, and otherwise keeps the AC off and watches the room for about 30 minutes before deciding.
 - COOL and HEAT work the same way with the direction fixed and a single target. FAN and DRY take the AC out of Climate React.
 - While Climate React holds the AC off, the Home app shows it on and idle.

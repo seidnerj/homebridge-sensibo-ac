@@ -127,6 +127,8 @@ class SensiboACPlatform {
 		})
 
 		this.climateReactAsAuto = config['climateReactAsAuto'] ?? false
+		// AUTO shows a 2-degree window around its target instead of the target on both handles
+		this.climateReactAutoWindow = config['climateReactAutoWindow'] ?? false
 
 		// Climate React as auto: the plugin owns Climate React, so it is always set up and never user-facing
 		if (this.climateReactAsAuto) {

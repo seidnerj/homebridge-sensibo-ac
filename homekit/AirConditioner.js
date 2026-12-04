@@ -640,8 +640,8 @@ class AirConditioner extends SensiboAccessory {
 		const mode = auto ? 'AUTO' : this.state.mode
 
 		this.Utils.updateValue('HeaterCoolerService', 'TargetHeaterCoolerState', Characteristic.TargetHeaterCoolerState[mode])
-		this.Utils.updateValue('HeaterCoolerService', 'HeatingThresholdTemperature', auto ? this.autoClimateReact.state.target : this.state.targetTemperature)
-		this.Utils.updateValue('HeaterCoolerService', 'CoolingThresholdTemperature', auto ? this.autoClimateReact.state.target : this.state.targetTemperature)
+		this.Utils.updateValue('HeaterCoolerService', 'HeatingThresholdTemperature', auto ? this.autoClimateReact.heatTo : this.state.targetTemperature)
+		this.Utils.updateValue('HeaterCoolerService', 'CoolingThresholdTemperature', auto ? this.autoClimateReact.coolTo : this.state.targetTemperature)
 		this.Utils.updateValue('HeaterCoolerService', 'CurrentHeaterCoolerState', this.currentHeaterCoolerState())
 	}
 

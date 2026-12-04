@@ -294,6 +294,45 @@ describe('climateReactAsAuto integration', () => {
 		assert.deepEqual([auto.heatBelow, auto.coolAbove], [23, 25])
 	})
 
+	test('with climateReactAutoWindow, AUTO shows a 2-degree window and a moved handle slides it', async () => {
+		const { ac } = makeAirConditioner({
+			climateReactAsAuto: true,
+			climateReactAutoWindow: true
+		}, {})
+		const auto = ac.autoClimateReact
+		const service = ac.HeaterCoolerService
+		const heat = service.getCharacteristic(HeatingThresholdTemperature)
+		const cool = service.getCharacteristic(CoolingThresholdTemperature)
+
+		await pressMode(ac, TargetHeaterCoolerState.AUTO)
+		await settle()
+		auto.setTarget(24)
+		ac.updateHeaterCoolerTarget()
+		assert.deepEqual([heat.value, cool.value], [23, 25])
+
+		// the cool-to handle dragged to 27; Home sends the unchanged heat-to along with it
+		heat.setValue(23)
+		cool.setValue(27)
+		await settle()
+
+		assert.equal(auto.state.target, 26)
+		assert.deepEqual([heat.value, cool.value], [25, 27])
+		assert.deepEqual([auto.heatBelow, auto.coolAbove], [25, 27])
+	})
+
+	test('with climateReactAutoWindow, the window stays inside the supported ranges', () => {
+		const { ac } = makeAirConditioner({
+			climateReactAsAuto: true,
+			climateReactAutoWindow: true
+		}, {})
+		const auto = ac.autoClimateReact
+
+		auto.setTarget(16)
+		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [16, 17, 18])
+		auto.setTarget(31)
+		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [28, 29, 30])
+	})
+
 	test('an AUTO target outside the supported ranges is clamped', () => {
 		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
 		const auto = ac.autoClimateReact

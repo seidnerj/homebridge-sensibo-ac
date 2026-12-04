@@ -27,6 +27,7 @@
 			"climateReactOvershoot": 1,
 			"climateReactRestartDrift": 1,
 			"climateReactAsAuto": false,
+			"climateReactAutoWindow": false,
 			"brokenThermostat": false,
 			"enableRepeatClimateReactAction": false,
 			"commandRepeatCount": 1,

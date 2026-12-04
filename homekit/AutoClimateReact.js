@@ -157,7 +157,8 @@ export function historicalDriftSlope(events, measurements, now) {
 /**
  * Climate React as auto: HomeKit AUTO is implemented by the plugin instead of the AC. Climate React cycles the AC
  * around one target, and the plugin picks cooling or heating from the room's passive drift. HomeKit shows AUTO as a
- * heat-to/cool-to pair, so both handles show the target and moving either one sets it.
+ * heat-to/cool-to pair, so both handles show the target (or, with climateReactAutoWindow, a window one degree either
+ * side of it) and moving either one sets it.
  */
 export default class AutoClimateReact {
 
@@ -173,6 +174,10 @@ export default class AutoClimateReact {
 		// AC's own unit
 		/** @type {number} */
 		this.switchMargin = device.usesFahrenheit ? 5 / 9 : 1
+		// How far either AUTO handle sits from the target in HomeKit: 0 shows the target on both, or with
+		// climateReactAutoWindow a 2-degree window around it
+		/** @type {number} */
+		this.displayMargin = platform.climateReactAutoWindow ? this.switchMargin : 0
 
 		const acState = this.acState
 
@@ -261,6 +266,16 @@ export default class AutoClimateReact {
 		this.save()
 	}
 
+	/** What HomeKit shows as heat-to */
+	get heatTo() {
+		return this.state.target - this.displayMargin
+	}
+
+	/** What HomeKit shows as cool-to */
+	get coolTo() {
+		return this.state.target + this.displayMargin
+	}
+
 	/** Below this, a room falling with the AC off switches AUTO from cooling to heating */
 	get heatBelow() {
 		return this.state.target - this.switchMargin
@@ -282,8 +297,9 @@ export default class AutoClimateReact {
 		} = this.device.temperatureRanges ?? {}
 		// Whole degrees, so the AC reports back exactly the stored target (see onRefresh)
 		const snapped = this.device.usesFahrenheit ? (Math.round(target * 1.8 + 32) - 32) / 1.8 : Math.round(target)
-		const low = Math.max(HEAT?.bounds.minValue ?? -Infinity, COOL?.bounds.minValue ?? -Infinity)
-		const high = Math.min(COOL?.bounds.maxValue ?? Infinity, HEAT?.bounds.maxValue ?? Infinity)
+		// The shown handles must also stay inside their ranges: heat-to within HEAT's, cool-to within COOL's
+		const low = Math.max((HEAT?.bounds.minValue ?? -Infinity) + this.displayMargin, COOL?.bounds.minValue ?? -Infinity)
+		const high = Math.min((COOL?.bounds.maxValue ?? Infinity) - this.displayMargin, HEAT?.bounds.maxValue ?? Infinity)
 
 		if (low > high) {
 			return snapped
@@ -307,10 +323,10 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * A handle written from HomeKit in AUTO. Both handles show the target, and Home sends both even when only one
-	 * moved, so the writes of one request are taken together: the handle that moved sets the target, and both moving
-	 * (e.g. Siri) set it to their middle. Both handles are pushed back to the target after HAP has stored the written
-	 * values, which would otherwise overwrite them.
+	 * A handle written from HomeKit in AUTO. Home sends both handles even when only one moved, so the writes of one
+	 * request are taken together: the handle that moved sets the target (sliding the window, with
+	 * climateReactAutoWindow), and both moving (e.g. Siri) set it to their middle. Both handles are pushed back after
+	 * HAP has stored the written values, which would otherwise overwrite them.
 	 * @param {'heatTo'|'coolTo'} handle
 	 * @param {number} value
 	 * @param {number} shown  what HomeKit showed for this handle before the write
@@ -331,8 +347,12 @@ export default class AutoClimateReact {
 			const {
 				heatTo, coolTo
 			} = this.pendingHandles
-			const moved = [heatTo, coolTo].filter(written => {
-				return written !== undefined
+			// Each moved handle asks for the target it would show around; both moving give their middle
+			const moved = [
+				heatTo === undefined ? undefined : heatTo + this.displayMargin,
+				coolTo === undefined ? undefined : coolTo - this.displayMargin
+			].filter(wanted => {
+				return wanted !== undefined
 			})
 
 			this.pendingHandles = {}

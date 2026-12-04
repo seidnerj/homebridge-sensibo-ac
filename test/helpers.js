@@ -86,6 +86,7 @@ export function fakePlatform(config) {
 		allowRepeatedCommands: false,
 		brokenThermostat: false,
 		climateReactAsAuto: false,
+		climateReactAutoWindow: false,
 		climateReactSwitchInAccessory: false,
 		disableAirConditioner: false,
 		disableDry: false,

@@ -185,6 +185,13 @@
 				"default": 1,
 				"required": false
 			},
+			"climateReactAutoWindow": {
+				"title": "Climate React As Auto: Show A Window",
+				"description": "Show the AUTO target as a 2-degree window (one degree either side of it) instead of on both handles. Moving either handle slides the window",
+				"type": "boolean",
+				"default": false,
+				"required": false
+			},
 			"climateReactAsAuto": {
 				"title": "Climate React As Auto",
 				"description": "Implement HomeKit AUTO with Climate React instead of the AC's own auto mode: set one target (both AUTO handles show it), and the plugin picks cooling or heating from how the room drifts while the AC is off. COOL and HEAT also run through Climate React. Climate React is fully managed by the plugin (no Climate React switch). Needs COOL and HEAT; AUTO is always shown, even if listed in Modes To Exclude",
