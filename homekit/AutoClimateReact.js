@@ -1,4 +1,7 @@
 import eventKinds from '../sensibo/eventKinds.json' with { type: 'json' }
+import {
+	climateReactThresholds, targetFromThresholds, thresholdSettings
+} from './climateReactThresholds.js'
 
 // Direction (COOL/HEAT) is decided from how the room drifts while the AC is off, using the pod's readings (~every 90s).
 // Readings right after the AC stops are skipped, since the room still coasts on the last cycle.
@@ -563,13 +566,10 @@ export default class AutoClimateReact {
 			return 'Climate React is off'
 		}
 
-		const platform = this.platform
-		const degree = this.device.usesFahrenheit ? 1.8 : 1
-		const heating = mode === 'HEAT'
-		const offset = platform.climateReactAutoSetupOffset ?? 0
-		const high = target + degree * (heating ? platform.climateReactOvershoot : platform.climateReactRestartDrift) + offset
-		const low = target - degree * (heating ? platform.climateReactRestartDrift : platform.climateReactOvershoot) + offset
-		const starting = heating ? smartMode.lowTemperatureState : smartMode.highTemperatureState
+		const {
+			low, high
+		} = climateReactThresholds(mode, target, thresholdSettings(this.platform, this.device))
+		const starting = mode === 'HEAT' ? smartMode.lowTemperatureState : smartMode.highTemperatureState
 
 		if (Math.abs(smartMode.lowTemperatureThreshold - low) > 0.1 || Math.abs(smartMode.highTemperatureThreshold - high) > 0.1) {
 			return `thresholds ${smartMode.lowTemperatureThreshold}-${smartMode.highTemperatureThreshold}, expected ${low}-${high}`
@@ -634,13 +634,9 @@ export default class AutoClimateReact {
 		const smartMode = this.acState.smartMode
 		const mode = this.state.auto ? this.state.direction : this.acState.mode
 		const platform = this.platform
-		const degree = this.device.usesFahrenheit ? 1.8 : 1
-		const offset = platform.climateReactAutoSetupOffset ?? 0
 		const sensiboTarget = !smartMode?.enabled || smartMode.lowTemperatureThreshold == null || smartMode.highTemperatureThreshold == null
 			? null
-			: mode === 'HEAT'
-				? smartMode.highTemperatureThreshold - degree * platform.climateReactOvershoot - offset
-				: smartMode.lowTemperatureThreshold + degree * platform.climateReactOvershoot - offset
+			: targetFromThresholds(mode, smartMode.lowTemperatureThreshold, smartMode.highTemperatureThreshold, thresholdSettings(platform, this.device))
 
 		this.climateReactGaveUp = true
 
