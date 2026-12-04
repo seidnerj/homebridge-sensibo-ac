@@ -12,7 +12,7 @@ import {
 } from './helpers.js'
 
 const {
-	Active, CurrentHeaterCoolerState, TargetHeaterCoolerState
+	Active, CurrentHeaterCoolerState, HeatingThresholdTemperature, TargetHeaterCoolerState
 } = hap.Characteristic
 const MINUTE = 60 * 1000
 const NOW = Date.parse('2026-09-01T12:00:00Z')
@@ -266,41 +266,67 @@ describe('climateReactAsAuto integration', () => {
 		const smartMode = ac.state.smartMode
 
 		assert.equal(ac.autoClimateReact.state.direction, 'HEAT')
-		// heat-to is cool-to minus the gap, kept whole because Sensibo rejects fractional Celsius setpoints
-		assert.equal(ac.state.targetTemperature, 22)
+		// the same target as COOL: the window's middle, whole because Sensibo rejects fractional Celsius setpoints
+		assert.equal(ac.state.targetTemperature, 24)
 		for (const call of callsTo(calls, 'setDeviceACState')) {
 			assert.ok(Number.isInteger(call[1].targetTemperature), `fractional setpoint sent: ${call[1].targetTemperature}`)
 		}
 		assert.equal(smartMode.enabled, true)
-		assert.equal(smartMode.highTemperatureThreshold, 23)
-		assert.equal(smartMode.lowTemperatureThreshold, 21)
+		assert.equal(smartMode.highTemperatureThreshold, 25)
+		assert.equal(smartMode.lowTemperatureThreshold, 23)
 		assert.equal(smartMode.lowTemperatureState.on, true)
 		// the room (26.5) is above the heat band, so the AC is not started
 		assert.equal(ac.state.active, false)
 	})
 
-	test('cool-to and heat-to keep the minimum gap (band + 0.5, rounded up to a whole degree) apart', () => {
+	test('AUTO shows a fixed 2-degree window whose middle is the target', () => {
 		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
 		const auto = ac.autoClimateReact
 
-		assert.equal(auto.minimumGap, 2)
+		assert.equal(auto.heatTo, auto.state.target - 1)
+		assert.equal(auto.coolTo, auto.state.target + 1)
 		auto.setCoolTo(22)
-		assert.equal(auto.state.heatTo, 20)
+		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [20, 21, 22])
 		auto.setHeatTo(23)
-		assert.equal(auto.state.coolTo, 25)
-		auto.setHeatTo(20)
-		assert.equal(auto.state.coolTo, 25)
+		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [23, 24, 25])
 	})
 
-	test('the minimum gap follows the overshoot and offset', () => {
+	test('a Fahrenheit AC gets a 2-degree F window', () => {
+		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {
+			temperatureUnit: 'F',
+			targetTemperature: 75
+		}, { temperatureUnit: 'F' })
+		const auto = ac.autoClimateReact
+
+		assert.ok(Math.abs(auto.coolTo - auto.heatTo - 10 / 9) < 1e-9)
+	})
+
+	test('setpoints saved by an older version become the window middle', () => {
 		const { ac } = makeAirConditioner({
 			climateReactAsAuto: true,
-			climateReactOvershoot: 2,
-			climateReactRestartDrift: 1,
-			climateReactAutoSetupOffset: 0.5
+			cachedState: {
+				devices: {},
+				sensors: {},
+				occupancy: {},
+				airQuality: {},
+				autoClimateReact: {
+					pod1: {
+						active: true,
+						auto: true,
+						direction: 'COOL',
+						coolTo: 25,
+						heatTo: 23
+					}
+				}
+			}
 		}, {})
 
-		assert.equal(ac.autoClimateReact.minimumGap, 3)
+		assert.deepEqual(ac.autoClimateReact.state, {
+			active: true,
+			auto: true,
+			direction: 'COOL',
+			target: 24
+		})
 	})
 
 	test('setting thresholds in AUTO moves the setpoints without touching the AC target directly', async () => {
@@ -311,10 +337,10 @@ describe('climateReactAsAuto integration', () => {
 		await homeKitSet(ac, 'CoolingThresholdTemperature', 23)
 		await settle()
 
-		assert.equal(ac.autoClimateReact.state.coolTo, 23)
-		assert.equal(ac.autoClimateReact.state.heatTo, 21)
-		assert.equal(ac.state.targetTemperature, 23)
+		assert.equal(ac.autoClimateReact.state.target, 22)
+		assert.equal(ac.state.targetTemperature, 22)
 		assert.equal(await homeKitGet(ac, 'HeatingThresholdTemperature'), 21)
+		assert.equal(ac.HeaterCoolerService.getCharacteristic(HeatingThresholdTemperature).value, 21)
 	})
 
 	test('manual COOL/HEAT pin the direction and run through Climate React', async () => {
@@ -377,7 +403,7 @@ describe('climateReactAsAuto integration', () => {
 
 		assert.equal(auto.state.direction, 'HEAT')
 		assert.equal(ac.state.mode, 'HEAT')
-		assert.equal(ac.state.targetTemperature, auto.state.heatTo)
+		assert.equal(ac.state.targetTemperature, auto.state.target)
 	})
 
 	test('onRefresh does nothing while the AC is running', () => {
@@ -478,8 +504,7 @@ describe('climateReactAsAuto in v3', () => {
 			active: true,
 			auto: false,
 			direction: 'HEAT',
-			coolTo: 24,
-			heatTo: 20
+			target: 21
 		})
 	})
 

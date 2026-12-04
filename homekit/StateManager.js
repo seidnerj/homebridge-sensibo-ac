@@ -254,7 +254,7 @@ export default (device, platform) => {
 			},
 
 			CoolingThresholdTemperature: callback => {
-				const setpoint = device.autoClimateReact?.state.auto ? device.autoClimateReact.state.coolTo : device.state.targetTemperature
+				const setpoint = device.autoClimateReact?.state.auto ? device.autoClimateReact.coolTo : device.state.targetTemperature
 				const targetTemp = setpoint ?? device.HeaterCoolerService.getCharacteristic(Characteristic.CoolingThresholdTemperature).value
 
 				if (device.usesFahrenheit) {
@@ -267,7 +267,7 @@ export default (device, platform) => {
 			},
 
 			HeatingThresholdTemperature: callback => {
-				const setpoint = device.autoClimateReact?.state.auto ? device.autoClimateReact.state.heatTo : device.state.targetTemperature
+				const setpoint = device.autoClimateReact?.state.auto ? device.autoClimateReact.heatTo : device.state.targetTemperature
 				const targetTemp = setpoint ?? device.HeaterCoolerService.getCharacteristic(Characteristic.HeatingThresholdTemperature).value
 
 				if (device.usesFahrenheit) {
@@ -594,10 +594,13 @@ export default (device, platform) => {
 				const lastModeValue = device.HeaterCoolerService.getCharacteristic(Characteristic.TargetHeaterCoolerState).value
 				const lastMode = characteristicToMode(lastModeValue)
 
-				// In Climate React as auto, AUTO keeps its own setpoints and points the AC at one of them
-				device.autoClimateReact?.setCoolTo(targetTemp)
-
-				if (!(device.autoClimateReact && lastMode === 'AUTO')) {
+				// In Climate React as auto, AUTO shows its target as a window: either handle slides it. COOL/HEAT targets
+				// become the target AUTO resumes from.
+				if (device.autoClimateReact && lastMode === 'AUTO') {
+					device.autoClimateReact.setCoolTo(targetTemp)
+					device.updateHeaterCoolerTarget()
+				} else {
+					device.autoClimateReact?.setTarget(targetTemp)
 					device.state.targetTemperature = targetTemp
 				}
 
@@ -621,10 +624,13 @@ export default (device, platform) => {
 				const lastModeValue = device.HeaterCoolerService.getCharacteristic(Characteristic.TargetHeaterCoolerState).value
 				const lastMode = characteristicToMode(lastModeValue)
 
-				// In Climate React as auto, AUTO keeps its own setpoints and points the AC at one of them
-				device.autoClimateReact?.setHeatTo(targetTemp)
-
-				if (!(device.autoClimateReact && lastMode === 'AUTO')) {
+				// In Climate React as auto, AUTO shows its target as a window: either handle slides it. COOL/HEAT targets
+				// become the target AUTO resumes from.
+				if (device.autoClimateReact && lastMode === 'AUTO') {
+					device.autoClimateReact.setHeatTo(targetTemp)
+					device.updateHeaterCoolerTarget()
+				} else {
+					device.autoClimateReact?.setTarget(targetTemp)
 					device.state.targetTemperature = targetTemp
 				}
 

@@ -280,10 +280,9 @@ Note 2: currently this does not work on Dry or Fan modes (as these are treated a
 
 Many ACs have no real auto mode, or a poor one. With `"climateReactAsAuto": true` the plugin implements HomeKit AUTO itself:
 
-- AUTO shows two setpoints, heat-to and cool-to. Climate React cycles the AC around one of them, and the plugin decides which one from how the room drifts while the AC is off: rising past cool-to means cooling, falling past heat-to means heating. Between the two it keeps the current direction, so it never heats a room that would warm up on its own.
+- AUTO has one target temperature. HomeKit can only show AUTO as a pair of handles, so the plugin shows the target as a fixed window one degree either side of it (24-26 for a target of 25), and moving either handle slides the whole window. Climate React cycles the AC around the target, and the plugin decides whether to cool or heat from how the room drifts while the AC is off: rising past the window's top means cooling, falling past its bottom means heating. Inside the window it keeps the current direction, so it never heats a room that would warm up on its own.
 - When no direction is known yet (first use, or it was lost), the plugin reads the last day of Sensibo history for a recent AC-off period, and otherwise keeps the AC off and watches the room for about 30 minutes before deciding.
 - COOL and HEAT work the same way with the direction fixed and a single target. FAN and DRY take the AC out of Climate React.
-- The two setpoints are kept far enough apart that one band's overshoot can't reach the other setpoint.
 - While Climate React holds the AC off, the Home app shows it on and idle.
 
 Requires both COOL and HEAT. AUTO is always shown: if `modesToExclude` lists it, that entry is ignored with a warning. The Climate React switches are turned off, since the plugin owns Climate React.

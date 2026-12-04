@@ -7,8 +7,6 @@ const SETTLE_MILLISECONDS = 5 * 60 * 1000
 const WINDOW_MILLISECONDS = 30 * 60 * 1000
 // °C per hour; a flatter drift means the room is holding on its own
 const MIN_SLOPE_PER_HOUR = 0.4
-// Extra room between the heat-to and cool-to bands so neither band's overshoot reaches the other setpoint
-const GAP_MARGIN = 0.5
 
 /**
  * Least-squares slope of the samples, in degrees per hour
@@ -158,7 +156,8 @@ export function historicalDriftSlope(events, measurements, now) {
 
 /**
  * Climate React as auto: HomeKit AUTO is implemented by the plugin instead of the AC. Climate React cycles the AC
- * around one setpoint, and the plugin picks which one (cool-to or heat-to) from the room's passive drift.
+ * around one target, and the plugin picks cooling or heating from the room's passive drift. HomeKit shows AUTO as a
+ * heat-to/cool-to pair, so the target is shown as a fixed window one degree either side of it.
  */
 export default class AutoClimateReact {
 
@@ -170,25 +169,28 @@ export default class AutoClimateReact {
 		this.device = device
 		this.platform = platform
 
-		const unit = device.usesFahrenheit ? 1.8 : 1 // mirrors the Climate React band formula in StateManager
-		// Each band overshoots its setpoint toward the other one (heating above heat-to, cooling below cool-to)
-		const gap = platform.climateReactOvershoot * unit + Math.abs(platform.climateReactAutoSetupOffset) + GAP_MARGIN
-
-		// Sensibo rejects fractional Celsius setpoints, and a setpoint moved by the gap is sent to the AC, so keep it whole
+		// One degree of the AC's own unit either side of the target, so both window edges are settings the AC accepts
 		/** @type {number} */
-		this.minimumGap = device.usesFahrenheit ? gap : Math.ceil(gap)
+		this.halfWindow = device.usesFahrenheit ? 5 / 9 : 1
 
 		const acState = this.acState
-		const targetTemperature = acState.targetTemperature ?? 25
 
 		platform.cachedState.autoClimateReact ??= {}
-		// Persisted with the rest of the cached state (see save), so a restart keeps the direction and setpoints
+		// Persisted with the rest of the cached state (see save), so a restart keeps the direction and target
 		this.state = platform.cachedState.autoClimateReact[device.id] ??= {
 			active: acState.active && (acState.mode === 'COOL' || acState.mode === 'HEAT'),
 			auto: false,
 			direction: null,
-			coolTo: targetTemperature,
-			heatTo: targetTemperature - this.minimumGap
+			target: acState.targetTemperature ?? 25
+		}
+
+		// Saved by a version that kept separate cool-to and heat-to setpoints: their middle becomes the target
+		if (this.state.target === undefined) {
+			const middle = (this.state.coolTo + this.state.heatTo) / 2
+
+			this.state.target = device.usesFahrenheit ? middle : Math.round(middle)
+			delete this.state.coolTo
+			delete this.state.heatTo
 		}
 
 		/** @type {null|Promise<null|number>} */
@@ -248,34 +250,40 @@ export default class AutoClimateReact {
 		this.save()
 	}
 
+	/** The window's lower edge, shown in HomeKit as heat-to */
+	get heatTo() {
+		return this.state.target - this.halfWindow
+	}
+
+	/** The window's upper edge, shown in HomeKit as cool-to */
+	get coolTo() {
+		return this.state.target + this.halfWindow
+	}
+
 	/**
-	 * @param {number} coolTo
+	 * @param {number} target
 	 */
-	setCoolTo(coolTo) {
-		this.state.coolTo = coolTo
-		const heatTo = Math.min(this.state.heatTo, coolTo - this.minimumGap)
-
-		if (heatTo !== this.state.heatTo) {
-			this.platform.log.info(`${this.device.name} - Auto: heat-to lowered to ${heatTo} to stay ${this.minimumGap} below cool-to`)
-			this.state.heatTo = heatTo
-		}
-
+	setTarget(target) {
+		this.state.target = target
 		this.save()
 	}
 
 	/**
+	 * Moving the cool-to handle slides the whole window
+	 * @param {number} coolTo
+	 */
+	setCoolTo(coolTo) {
+		this.platform.log.info(`${this.device.name} - Auto: cool-to set to ${coolTo}, target ${coolTo - this.halfWindow}`)
+		this.setTarget(coolTo - this.halfWindow)
+	}
+
+	/**
+	 * Moving the heat-to handle slides the whole window
 	 * @param {number} heatTo
 	 */
 	setHeatTo(heatTo) {
-		this.state.heatTo = heatTo
-		const coolTo = Math.max(this.state.coolTo, heatTo + this.minimumGap)
-
-		if (coolTo !== this.state.coolTo) {
-			this.platform.log.info(`${this.device.name} - Auto: cool-to raised to ${coolTo} to stay ${this.minimumGap} above heat-to`)
-			this.state.coolTo = coolTo
-		}
-
-		this.save()
+		this.platform.log.info(`${this.device.name} - Auto: heat-to set to ${heatTo}, target ${heatTo + this.halfWindow}`)
+		this.setTarget(heatTo + this.halfWindow)
 	}
 
 	async enterAuto() {
@@ -294,7 +302,7 @@ export default class AutoClimateReact {
 		})
 
 		const slope = await this.historyLookup
-		const direction = nextDirection(null, this.acState.currentTemperature, slope, this.state.heatTo, this.state.coolTo)
+		const direction = nextDirection(null, this.acState.currentTemperature, slope, this.heatTo, this.coolTo)
 
 		if (direction !== null && this.state.active && this.state.auto && this.state.direction === null) {
 			this.switchDirection(direction, slope, 'history')
@@ -352,7 +360,7 @@ export default class AutoClimateReact {
 		const cooling = this.state.direction === 'COOL'
 
 		device.state.mode = this.state.direction
-		device.state.targetTemperature = cooling ? this.state.coolTo : this.state.heatTo
+		device.state.targetTemperature = this.state.target
 		device.stateManager.updateClimateReact()
 
 		// Climate React only reacts to crossing a threshold, so start the AC ourselves if the room is already past it
@@ -389,7 +397,7 @@ export default class AutoClimateReact {
 		}
 
 		const slope = driftSlope(this.samples, this.offSince, now)
-		const direction = nextDirection(this.state.direction, acState.currentTemperature, slope, this.state.heatTo, this.state.coolTo)
+		const direction = nextDirection(this.state.direction, acState.currentTemperature, slope, this.heatTo, this.coolTo)
 
 		if (direction !== this.state.direction) {
 			this.switchDirection(direction, slope, 'observed')
