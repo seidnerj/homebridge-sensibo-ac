@@ -406,6 +406,25 @@ describe('climateReactAsAuto integration', () => {
 		assert.equal(ac.state.targetTemperature, auto.state.target)
 	})
 
+	test('onRefresh re-points the AC when its target differs from the AUTO target', () => {
+		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {
+			mode: 'heat',
+			targetTemperature: 25
+		})
+		const auto = ac.autoClimateReact
+
+		Object.assign(auto.state, {
+			active: true,
+			auto: true,
+			direction: 'HEAT',
+			target: 24
+		})
+		auto.onRefresh()
+
+		assert.equal(ac.state.targetTemperature, 24)
+		assert.equal(ac.state.mode, 'HEAT')
+	})
+
 	test('onRefresh does nothing while the AC is running', () => {
 		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
 		const auto = ac.autoClimateReact

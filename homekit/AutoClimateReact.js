@@ -392,7 +392,18 @@ export default class AutoClimateReact {
 			})
 		}
 
-		if (!this.state.active || !this.state.auto || this.offSince === null) {
+		if (!this.state.active || !this.state.auto) {
+			return
+		}
+
+		// The AC drifted from what AUTO points it at (e.g. a target migrated from an older version, or a change made
+		// outside HomeKit): point it back
+		if (this.state.direction !== null
+			&& (acState.mode !== this.state.direction || Math.abs(acState.targetTemperature - this.state.target) > 0.01)) {
+			this.apply()
+		}
+
+		if (this.offSince === null) {
 			return
 		}
 
