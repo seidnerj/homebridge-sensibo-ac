@@ -17,6 +17,8 @@ export const MIN_SPAN_MILLISECONDS = 15 * 60 * 1000
 export const TAU_HOURS = 3
 // An estimate is used for this long, counting only time the AC is not running in its direction
 export const FRESH_MILLISECONDS = 3 * 60 * 60 * 1000
+// A steeper slope is clamped to this (°C per hour) for the base; the clipped part widens sigma instead
+export const MAX_SLOPE_PER_HOUR = 2
 const HOUR = 60 * 60 * 1000
 const MIN_SIGMA = 0.2
 const MAX_SIGMA = 3
@@ -171,10 +173,14 @@ export function estimateBase(segment, tauHours) {
 	// Readings rounded to 0.1 can look perfectly flat or perfectly straight; they still only pin the slope this well
 	const slopeError = Math.max(fit.slopeError, QUANTUM / (spanHours * Math.sqrt(recent.length)))
 	const meanError = Math.max(fit.meanError, QUANTUM / Math.sqrt(12 * recent.length))
+	// A cooking or sun pulse can read several degrees an hour: the base uses the slope clamped to MAX_SLOPE_PER_HOUR,
+	// and half of what the clipped part would have moved it counts as noise (so a clamped estimate also weighs less)
+	const slope = Math.min(MAX_SLOPE_PER_HOUR, Math.max(-MAX_SLOPE_PER_HOUR, fit.slope))
+	const clampTerm = Math.abs((fit.slope - slope) * (tauHours - fit.xMean)) / 2
 	// base = mean + slope * (tau - xMean), and the mean and slope of a least squares fit are independent
-	const base = fit.mean + fit.slope * (tauHours - fit.xMean)
-	const statVariance = meanError ** 2 + ((tauHours - fit.xMean) * slopeError) ** 2
-	const tauTerm = Math.abs(tauHours * fit.slope) / 2
+	const base = fit.mean + slope * (tauHours - fit.xMean)
+	const statVariance = meanError ** 2 + ((tauHours - fit.xMean) * slopeError) ** 2 + clampTerm ** 2
+	const tauTerm = Math.abs(tauHours * slope) / 2
 
 	return {
 		base,

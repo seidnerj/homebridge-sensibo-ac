@@ -169,3 +169,30 @@ test('an estimate stays fresh for 3 hours, not counting time the AC ran in its d
 		paused: 1.5 * HOUR
 	}, NOW), true)
 })
+
+test('a slope steeper than 2 °C/h is clamped for the base and widens sigma instead of being rejected', () => {
+	// A cooking pulse: 5 °C/h for 30 minutes
+	const ramp = []
+
+	for (let time = NOW - 30 * MINUTE; time <= NOW; time += 90 * 1000) {
+		ramp.push({
+			time,
+			value: Math.round((20 + 5 * (time - NOW + 30 * MINUTE) / HOUR) * 10) / 10
+		})
+	}
+
+	const estimate = estimateBase(ramp, 3)
+
+	assert.ok(estimate.base < 22.5 + 2 * 3 + 0.3, `base ${estimate.base}`)
+	assert.ok(estimate.base > 22.5, `base ${estimate.base}`)
+	assert.ok(Math.abs(estimate.slope - 5) < 0.2, `slope ${estimate.slope}`)
+	assert.ok(estimate.statVariance > 4, JSON.stringify(estimate))
+	assert.equal(estimate.sigma, 3)
+
+	// Below the clamp nothing changes: base = mean + slope * (tau - xMean)
+	const gentle = curve(NOW - 30 * MINUTE, NOW, 22, 25, 3)
+	const unclamped = estimateBase(gentle, 3)
+
+	assert.ok(Math.abs(unclamped.slope) < 2)
+	assert.ok(unclamped.statVariance < 0.5, JSON.stringify(unclamped))
+})
