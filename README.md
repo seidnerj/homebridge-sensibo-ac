@@ -108,8 +108,8 @@ On a device with Homebridge already installled:
         "disableVerticalSwing": false,
         "enableClimateReactAutoSetup": false,
         "climateReactAutoSetupOffset": 0,
-        "positiveClimateReactAutoSetupMultiplier": 1,
-        "negativeClimateReactAutoSetupMultiplier": 1,
+        "climateReactOvershoot": 1,
+        "climateReactRestartDrift": 1,
         "climateReactAsAuto": false,
         "brokenThermostat": false,
         "enableRepeatClimateReactAction": false,
@@ -155,8 +155,8 @@ See below the table for additional details on these settings.
 | `climateReactSwitchInAccessory` |  When set to `true`, adds a **Climate React** switch (like `enableClimateReactSwitch` above) but within the AC accessory. It will also remove the standalone AC Climate React switch (if one exists). Works only when `enableClimateReactSwitch` is also set to true  |          |  `false` |  Boolean  |
 | `enableClimateReactAutoSetup` |  When set to `true`, will auto-update the Climate React (Smart mode) configuration to align whenever the AC state is set or changed  |          |  `false` |  Boolean  |
 | `climateReactAutoSetupOffset` |  Degrees added to both Climate React auto setup thresholds (can be negative)  |          |  `0` |  Number  |
-| `positiveClimateReactAutoSetupMultiplier` |  How many degrees (1.8 per step in F) above the target the upper auto setup threshold sits  |          |  `1` |  Number  |
-| `negativeClimateReactAutoSetupMultiplier` |  How many degrees (1.8 per step in F) below the target the lower auto setup threshold sits  |          |  `1` |  Number  |
+| `climateReactOvershoot` |  Degrees (1.8 per step in F) past the target the AC keeps working before Climate React turns it off: below the target when cooling, above it when heating  |          |  `1` |  Number  |
+| `climateReactRestartDrift` |  Degrees (1.8 per step in F) the room may drift back past the target before Climate React turns the AC on again: above the target when cooling, below it when heating  |          |  `1` |  Number  |
 | `climateReactAsAuto` |  When set to `true`, HomeKit AUTO is implemented with Climate React instead of the AC's own auto mode, and COOL/HEAT also run through Climate React. Climate React is fully managed by the plugin (no switch). See below  |          |  `false` |  Boolean  |
 | `brokenThermostat` |  When set to `true`, always sends the AC its coldest setting in COOL and hottest in HEAT, so the AC never stops on its own. Something else (e.g. Climate React) must turn it off  |          |  `false` |  Boolean  |
 | `enableRepeatClimateReactAction` |  When set to `true`, re-sends the last Climate React action when nothing changed the AC since, in case the AC missed it  |          |  `false` |  Boolean  |
@@ -268,7 +268,7 @@ When enabled, every time the AC's temperature or speed is set or changed, the pl
 
 For example, if setting an AC to Cool and 25°C, Climate React will be set such that when the temperature rises above 26°C (the target plus 1 degree C, or 1.8 degrees F) the AC starts to cool, and when it drops below 24°C (the target minus 1 degree C, or 1.8 degrees F) the AC is turned off. In Heat it is the other way round: on below 24°C, off above 26°C.
 
-The thresholds are `target + 1 × positiveClimateReactAutoSetupMultiplier + climateReactAutoSetupOffset` and `target - 1 × negativeClimateReactAutoSetupMultiplier + climateReactAutoSetupOffset` in C; in F each multiplier step is 1.8 degrees.
+`climateReactOvershoot` sets how far past the target the AC keeps working (down when cooling, up when heating), and `climateReactRestartDrift` how far the room may drift back before it starts again. For example, an overshoot of 1 and a restart drift of 0 cool a 25°C target from above 25°C down to 24°C, and heat it from below 25°C up to 26°C. `climateReactAutoSetupOffset` shifts both thresholds. In F each step is 1.8 degrees. The older `positiveClimateReactAutoSetupMultiplier` (now `climateReactRestartDrift`) and `negativeClimateReactAutoSetupMultiplier` (now `climateReactOvershoot`) still work, with a warning.
 
 To enable **Climate React Auto Setup**, add `"enableClimateReactAutoSetup": true` to your config.
 

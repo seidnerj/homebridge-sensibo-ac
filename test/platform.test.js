@@ -187,26 +187,26 @@ test('explicit Climate React auto setup values, including 0, are kept', () => {
 	const zeros = construct({
 		apiKey: 'k',
 		climateReactAutoSetupOffset: 0,
-		positiveClimateReactAutoSetupMultiplier: 0,
-		negativeClimateReactAutoSetupMultiplier: 0
+		climateReactOvershoot: 0,
+		climateReactRestartDrift: 0
 	}).platform
 	const custom = construct({
 		apiKey: 'k',
 		climateReactAutoSetupOffset: -1.5,
-		positiveClimateReactAutoSetupMultiplier: 2,
-		negativeClimateReactAutoSetupMultiplier: 0.5
+		climateReactOvershoot: 0.5,
+		climateReactRestartDrift: 2
 	}).platform
 	const defaults = construct({ apiKey: 'k' }).platform
 
 	assert.equal(zeros.climateReactAutoSetupOffset, 0)
-	assert.equal(zeros.positiveClimateReactAutoSetupMultiplier, 0)
-	assert.equal(zeros.negativeClimateReactAutoSetupMultiplier, 0)
+	assert.equal(zeros.climateReactOvershoot, 0)
+	assert.equal(zeros.climateReactRestartDrift, 0)
 	assert.equal(custom.climateReactAutoSetupOffset, -1.5)
-	assert.equal(custom.positiveClimateReactAutoSetupMultiplier, 2)
-	assert.equal(custom.negativeClimateReactAutoSetupMultiplier, 0.5)
+	assert.equal(custom.climateReactOvershoot, 0.5)
+	assert.equal(custom.climateReactRestartDrift, 2)
 	assert.equal(defaults.climateReactAutoSetupOffset, 0)
-	assert.equal(defaults.positiveClimateReactAutoSetupMultiplier, 1)
-	assert.equal(defaults.negativeClimateReactAutoSetupMultiplier, 1)
+	assert.equal(defaults.climateReactOvershoot, 1)
+	assert.equal(defaults.climateReactRestartDrift, 1)
 	assert.equal(defaults.commandRepeatCount, 1)
 	assert.equal(defaults.commandRepeatDelayMilliseconds, 1000)
 })
@@ -267,6 +267,27 @@ test('climateReactAsAuto ignores AUTO in modesToExclude, with a warning', () => 
 	assert.match(levels(withAuto.log, 'warn')[0][1], /climateReactAsAuto.*AUTO/)
 	assert.deepEqual(plain.platform.modesToExclude, ['AUTO'])
 	assert.equal(levels(plain.log, 'warn').length, 0)
+})
+
+test('the old multiplier options map to restart drift and overshoot, with a warning', () => {
+	const {
+		platform, log
+	} = construct({
+		apiKey: 'k',
+		positiveClimateReactAutoSetupMultiplier: 0,
+		negativeClimateReactAutoSetupMultiplier: 1
+	})
+	const both = construct({
+		apiKey: 'k',
+		positiveClimateReactAutoSetupMultiplier: 3,
+		climateReactRestartDrift: 2
+	})
+
+	assert.equal(platform.climateReactRestartDrift, 0)
+	assert.equal(platform.climateReactOvershoot, 1)
+	assert.equal(levels(log, 'warn').length, 2)
+	assert.match(levels(log, 'warn')[0][1], /positiveClimateReactAutoSetupMultiplier.*climateReactRestartDrift/)
+	assert.equal(both.platform.climateReactRestartDrift, 2)
 })
 
 test('the raw and resolved configs are logged at debug level with apiKey and password redacted', () => {

@@ -171,10 +171,8 @@ export default class AutoClimateReact {
 		this.platform = platform
 
 		const unit = device.usesFahrenheit ? 1.8 : 1 // mirrors the Climate React band formula in StateManager
-		const gap = Math.max(
-			platform.negativeClimateReactAutoSetupMultiplier * unit - platform.climateReactAutoSetupOffset,
-			platform.positiveClimateReactAutoSetupMultiplier * unit + platform.climateReactAutoSetupOffset
-		) + GAP_MARGIN
+		// Each band overshoots its setpoint toward the other one (heating above heat-to, cooling below cool-to)
+		const gap = platform.climateReactOvershoot * unit + Math.abs(platform.climateReactAutoSetupOffset) + GAP_MARGIN
 
 		// Sensibo rejects fractional Celsius setpoints, and a setpoint moved by the gap is sent to the AC, so keep it whole
 		/** @type {number} */

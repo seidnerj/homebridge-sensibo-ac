@@ -51,8 +51,13 @@ function updateClimateReact(device, enableClimateReactAutoSetup) {
 	}
 
 	const degree = device.usesFahrenheit ? 1.8 : 1
-	const highTemperatureThreshold = device.state.targetTemperature + degree * platformPrivate.positiveClimateReactAutoSetupMultiplier + platformPrivate.climateReactAutoSetupOffset
-	const lowTemperatureThreshold = device.state.targetTemperature - degree * platformPrivate.negativeClimateReactAutoSetupMultiplier + platformPrivate.climateReactAutoSetupOffset
+	// The AC keeps working past the target by the overshoot (cooling down, or heating up) and starts again once the room
+	// drifts back past the target by the restart drift
+	const overshoot = degree * platformPrivate.climateReactOvershoot
+	const restartDrift = degree * platformPrivate.climateReactRestartDrift
+	const heating = device.state.mode === 'HEAT'
+	const highTemperatureThreshold = device.state.targetTemperature + (heating ? overshoot : restartDrift) + platformPrivate.climateReactAutoSetupOffset
+	const lowTemperatureThreshold = device.state.targetTemperature - (heating ? restartDrift : overshoot) + platformPrivate.climateReactAutoSetupOffset
 
 	smartModeState.type = 'temperature'
 	smartModeState.highTemperatureWebhook = null

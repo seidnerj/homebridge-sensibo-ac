@@ -48,18 +48,49 @@ test('HEAT: AC turns off above target + 1 and on below target - 1', async () => 
 	assert.equal(smartMode.lowTemperatureState.mode, 'heat')
 })
 
-test('offset shifts both thresholds and the multipliers widen each side independently', async () => {
+test('offset shifts both thresholds; restart drift and overshoot widen each side independently', async () => {
 	const { ac } = makeAirConditioner({
 		enableClimateReactAutoSetup: true,
 		climateReactAutoSetupOffset: 0.5,
-		positiveClimateReactAutoSetupMultiplier: 2,
-		negativeClimateReactAutoSetupMultiplier: 3
+		climateReactRestartDrift: 2,
+		climateReactOvershoot: 3
 	}, {})
 
 	await homeKitSet(ac, 'CoolingThresholdTemperature', 22)
 
 	assert.equal(ac.state.smartMode.highTemperatureThreshold, 24.5)
 	assert.equal(ac.state.smartMode.lowTemperatureThreshold, 19.5)
+})
+
+test('COOL runs down to target - overshoot and restarts above target + restart drift', async () => {
+	const { ac } = makeAirConditioner({
+		enableClimateReactAutoSetup: true,
+		climateReactOvershoot: 1,
+		climateReactRestartDrift: 0
+	}, {})
+
+	await homeKitSet(ac, 'CoolingThresholdTemperature', 22)
+
+	assert.equal(ac.state.smartMode.highTemperatureThreshold, 22)
+	assert.equal(ac.state.smartMode.highTemperatureState.on, true)
+	assert.equal(ac.state.smartMode.lowTemperatureThreshold, 21)
+	assert.equal(ac.state.smartMode.lowTemperatureState.on, false)
+})
+
+test('HEAT runs up to target + overshoot and restarts below target - restart drift', async () => {
+	const { ac } = makeAirConditioner({
+		enableClimateReactAutoSetup: true,
+		climateReactOvershoot: 1,
+		climateReactRestartDrift: 0
+	}, {})
+
+	await pressMode(ac, TargetHeaterCoolerState.HEAT)
+	await homeKitSet(ac, 'HeatingThresholdTemperature', 20)
+
+	assert.equal(ac.state.smartMode.lowTemperatureThreshold, 20)
+	assert.equal(ac.state.smartMode.lowTemperatureState.on, true)
+	assert.equal(ac.state.smartMode.highTemperatureThreshold, 21)
+	assert.equal(ac.state.smartMode.highTemperatureState.on, false)
 })
 
 test('Fahrenheit units scale each multiplier step by 1.8', async () => {

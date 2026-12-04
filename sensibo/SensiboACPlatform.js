@@ -92,8 +92,10 @@ class SensiboACPlatform {
 		this.disableVerticalSwing = config['disableVerticalSwing'] ?? false
 		this.enableClimateReactAutoSetup = config['enableClimateReactAutoSetup'] ?? false
 		this.climateReactAutoSetupOffset = config['climateReactAutoSetupOffset'] ?? 0
-		this.positiveClimateReactAutoSetupMultiplier = config['positiveClimateReactAutoSetupMultiplier'] ?? 1
-		this.negativeClimateReactAutoSetupMultiplier = config['negativeClimateReactAutoSetupMultiplier'] ?? 1
+		// Degrees past the target the AC keeps working (cooling down, or heating up), and how far the room may drift
+		// back before it starts again. The old fixed above/below options map onto them as they behaved in COOL.
+		this.climateReactRestartDrift = this.renamedOption(config, 'climateReactRestartDrift', 'positiveClimateReactAutoSetupMultiplier', 1)
+		this.climateReactOvershoot = this.renamedOption(config, 'climateReactOvershoot', 'negativeClimateReactAutoSetupMultiplier', 1)
 		this.enableClimateReactSwitch = config['enableClimateReactSwitch'] ?? false
 		this.enableRepeatClimateReactAction = config['enableRepeatClimateReactAction'] ?? false
 		this.commandRepeatCount = Math.max(1, Math.min(3, config['commandRepeatCount'] ?? 1))
@@ -188,8 +190,8 @@ class SensiboACPlatform {
 			disableVerticalSwing: this.disableVerticalSwing,
 			enableClimateReactAutoSetup: this.enableClimateReactAutoSetup,
 			climateReactAutoSetupOffset: this.climateReactAutoSetupOffset,
-			positiveClimateReactAutoSetupMultiplier: this.positiveClimateReactAutoSetupMultiplier,
-			negativeClimateReactAutoSetupMultiplier: this.negativeClimateReactAutoSetupMultiplier,
+			climateReactOvershoot: this.climateReactOvershoot,
+			climateReactRestartDrift: this.climateReactRestartDrift,
 			enableClimateReactSwitch: this.enableClimateReactSwitch,
 			enableRepeatClimateReactAction: this.enableRepeatClimateReactAction,
 			commandRepeatCount: this.commandRepeatCount,
@@ -300,6 +302,22 @@ class SensiboACPlatform {
 				this.log.warn('Deprecation warning: The disableDry and disableFan options have been deprecated, please use modesToExclude instead. See README.md for more details')
 			}
 		})
+	}
+
+	/**
+	 * A config option that replaced an older one: the new name wins, the old one still works with a warning
+	 * @param   {Object}  config
+	 * @param   {string}  name      the current option name
+	 * @param   {string}  oldName   the option it replaced
+	 * @param   {number}  fallback  used when neither is set
+	 * @returns {number}
+	 */
+	renamedOption(config, name, oldName, fallback) {
+		if (config[oldName] !== undefined) {
+			this.log.warn(`${oldName} is deprecated, use ${name} instead`)
+		}
+
+		return config[name] ?? config[oldName] ?? fallback
 	}
 
 	configureAccessory(accessory) {

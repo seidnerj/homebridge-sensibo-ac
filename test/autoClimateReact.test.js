@@ -292,11 +292,11 @@ describe('climateReactAsAuto integration', () => {
 		assert.equal(auto.state.coolTo, 25)
 	})
 
-	test('the minimum gap follows the multipliers and offset', () => {
+	test('the minimum gap follows the overshoot and offset', () => {
 		const { ac } = makeAirConditioner({
 			climateReactAsAuto: true,
-			positiveClimateReactAutoSetupMultiplier: 2,
-			negativeClimateReactAutoSetupMultiplier: 1,
+			climateReactOvershoot: 2,
+			climateReactRestartDrift: 1,
 			climateReactAutoSetupOffset: 0.5
 		}, {})
 

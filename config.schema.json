@@ -171,23 +171,23 @@
 				"default": 0,
 				"required": false
 			},
-			"positiveClimateReactAutoSetupMultiplier": {
-				"title": "Positive Climate React Auto Setup Multiplier",
-				"description": "How many degrees (1.8 per step in F) above the target the upper Climate React auto setup threshold sits",
+			"climateReactOvershoot": {
+				"title": "Climate React Overshoot",
+				"description": "Degrees (1.8 per step in F) past the target the AC keeps working before Climate React turns it off: below the target when cooling, above it when heating",
 				"type": "number",
 				"default": 1,
 				"required": false
 			},
-			"negativeClimateReactAutoSetupMultiplier": {
-				"title": "Negative Climate React Auto Setup Multiplier",
-				"description": "How many degrees (1.8 per step in F) below the target the lower Climate React auto setup threshold sits",
+			"climateReactRestartDrift": {
+				"title": "Climate React Restart Drift",
+				"description": "Degrees (1.8 per step in F) the room may drift back past the target before Climate React turns the AC on again: above the target when cooling, below it when heating",
 				"type": "number",
 				"default": 1,
 				"required": false
 			},
 			"climateReactAsAuto": {
 				"title": "Climate React As Auto",
-				"description": "Implement HomeKit AUTO with Climate React instead of the AC's own auto mode: set heat-to and cool-to, and the plugin picks cooling or heating from how the room drifts while the AC is off. COOL and HEAT also run through Climate React. Climate React is fully managed by the plugin (no Climate React switch). Needs COOL and HEAT; AUTO is shown unless listed in Modes To Exclude",
+				"description": "Implement HomeKit AUTO with Climate React instead of the AC's own auto mode: set heat-to and cool-to, and the plugin picks cooling or heating from how the room drifts while the AC is off. COOL and HEAT also run through Climate React. Climate React is fully managed by the plugin (no Climate React switch). Needs COOL and HEAT; AUTO is always shown, even if listed in Modes To Exclude",
 				"type": "boolean",
 				"default": false,
 				"required": false
