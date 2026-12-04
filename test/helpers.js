@@ -104,6 +104,7 @@ export function fakePlatform(config) {
 		negativeClimateReactAutoSetupMultiplier: 1,
 		enableHistoryStorage: false,
 		modesToExclude: [],
+		recreateAccessories: [],
 		syncButtonInAccessory: false,
 		...config
 	}

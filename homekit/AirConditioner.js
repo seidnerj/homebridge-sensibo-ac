@@ -56,7 +56,9 @@ class AirConditioner extends SensiboAccessory {
 		// when the repeat Climate React action last looked at the AC's events, see refreshState
 		this.lastStateRefresh = new Date('0001-01-01T00:00:00Z')
 
-		this.loadAccessory(platform, this.id, { deviceId: this.id }, `Creating new ${platform.PLATFORM_NAME} ${this.type} accessory in the ${this.roomName}`)
+		const uuidSeed = platform.recreateAccessories.includes(this.id) ? this.id + '_homekit2' : this.id
+
+		this.loadAccessory(platform, uuidSeed, { deviceId: this.id }, `Creating new ${platform.PLATFORM_NAME} ${this.type} accessory in the ${this.roomName}`)
 
 		// This isn't with the others above as roomName can change
 		this.accessory.context.roomName = this.roomName

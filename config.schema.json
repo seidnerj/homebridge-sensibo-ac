@@ -275,6 +275,14 @@
 					"type": "string"
 				}
 			},
+			"recreateAccessories": {
+				"title": "Recreate AC Accessories",
+				"description": "Sensibo device IDs whose AC accessory HomeKit should see as new: it gets a new identity and the old one is removed, losing its room, name and automations",
+				"type": "array",
+				"items": {
+					"type": "string"
+				}
+			},
 			"debug": {
 				"title": "Enable Debug Logs",
 				"description": "Enable extra logging for debugging purposes",

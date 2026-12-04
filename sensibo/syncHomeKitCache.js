@@ -181,6 +181,10 @@ export default platform => {
 					if (!deviceExists) {
 						platform.log.easyDebug(`Cached ${accessory.context.type} accessory to be removed, name: ${accessory.displayName}`)
 						accessoriesToRemove.push(accessory)
+					} else if (!isActive && platform.recreateAccessories.includes(accessory.context.deviceId)) {
+						// recreateAccessories gave this AC a new UUID, so the cached one is the old accessory
+						platform.log.info(`Removing ${accessory.displayName} (${accessory.UUID}), recreated as a new accessory`)
+						accessoriesToRemove.push(accessory)
 					}
 					break
 

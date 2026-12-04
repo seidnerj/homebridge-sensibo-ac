@@ -111,6 +111,8 @@ class SensiboACPlatform {
 		this.syncButtonInAccessory = config['syncButtonInAccessory'] ?? false
 		this.externalHumiditySensor = config['externalHumiditySensor'] ?? false
 		this.locationsToInclude = config['locationsToInclude'] ?? []
+		// Sensibo device IDs whose AC accessory HomeKit should see as new (a new UUID; the old accessory is removed)
+		this.recreateAccessories = config['recreateAccessories'] ?? []
 
 		this.climateReactAsAuto = config['climateReactAsAuto'] ?? false
 
@@ -200,6 +202,7 @@ class SensiboACPlatform {
 			syncButtonInAccessory: this.syncButtonInAccessory,
 			externalHumiditySensor: this.externalHumiditySensor,
 			locationsToInclude: this.locationsToInclude,
+			recreateAccessories: this.recreateAccessories,
 			modesToExclude: this.modesToExclude,
 			persistPath: this.persistPath,
 			pollingInterval: this.pollingInterval,

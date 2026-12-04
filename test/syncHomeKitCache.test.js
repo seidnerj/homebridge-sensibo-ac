@@ -113,6 +113,28 @@ test('a second sync does not duplicate accessories', () => {
 	assert.equal(platform.unregistered.length, 0)
 })
 
+test('recreateAccessories gives an AC a new UUID and unregisters the old accessory', () => {
+	const platform = syncPlatform({}, [locatedDevice('pod1'), locatedDevice('pod2')])
+	const sync = syncHomeKitCache(platform)
+
+	sync()
+
+	const oldUUIDs = platform.cachedAccessories.map(accessory => {
+		return accessory.UUID
+	})
+
+	platform.recreateAccessories = ['pod1']
+	platform.activeAccessories = []
+	sync()
+
+	assert.deepEqual(platform.unregistered.map(accessory => {
+		return accessory.UUID
+	}), [oldUUIDs[0]])
+	assert.equal(platform.cachedAccessories.length, 2)
+	assert.notEqual(platform.activeAccessories[0].UUID, oldUUIDs[0])
+	assert.equal(platform.activeAccessories[1].UUID, oldUUIDs[1])
+})
+
 test('a removed device has its cached accessories unregistered and dropped', () => {
 	const platform = syncPlatform({ externalHumiditySensor: true }, [locatedDevice('pod1'), locatedDevice('pod2')])
 	const sync = syncHomeKitCache(platform)

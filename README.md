@@ -170,6 +170,7 @@ See below the table for additional details on these settings.
 | `devicesToExclude`         |  Add device identifiers (Name, ID from logs or serial from the Home app) to exclude them from Homebridge  |          |     -    |  String[]  |
 | `locationsToInclude`       |  Add device location IDs or names to include when discovering Sensibo devices (leave empty for all locations)  |          |     -    |  String[]  |
 | `modesToExclude`           |  Add modes to *exclude* from the accessory in the Home app (leave empty to keep all available modes). Valid values: AUTO, COOL, DRY, FAN, HEAT  |          |     -    |  String[]  |
+| `recreateAccessories` |  Sensibo device IDs whose AC accessory HomeKit should see as new: it gets a new identity and the old one is removed, so its room, name and automations are lost. For when the Home app keeps showing stale data for an AC  |          |     -    |  String[]  |
 | `debug`                    |  When set to `true`, the plugin will write extra logs for debugging purposes  |          |  `false` |  Boolean  |
 
 \* *only apiKey OR username / password are required, not both*
