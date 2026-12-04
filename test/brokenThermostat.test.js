@@ -236,3 +236,64 @@ test('broken thermostat moves an open end inward to an accepted setting', () => 
 	assert.equal(ac.Utils.brokenThermostatTemperature('HEAT'), 27)
 	assert.equal(ac.Utils.brokenThermostatTemperature('COOL'), 18)
 })
+
+test('a restart does not take the forced extreme Sensibo reports as the target', () => {
+	const cachedState = {
+		devices: { pod1: { targetTemperature: 23 } },
+		sensors: {},
+		occupancy: {},
+		airQuality: {}
+	}
+	const { ac } = makeAirConditioner({
+		brokenThermostat: true,
+		cachedState
+	}, {
+		mode: 'heat',
+		targetTemperature: 30
+	})
+
+	assert.equal(ac.state.targetTemperature, 23)
+	assert.equal(ac.HeaterCoolerService.getCharacteristic(hap.Characteristic.HeatingThresholdTemperature).value, 23)
+})
+
+test('a stored extreme from an earlier restart falls back to the AUTO target', () => {
+	const cachedState = {
+		devices: { pod1: { targetTemperature: 16 } },
+		sensors: {},
+		occupancy: {},
+		airQuality: {},
+		autoClimateReact: {
+			pod1: {
+				active: false,
+				auto: false,
+				direction: 'COOL',
+				target: 24
+			}
+		}
+	}
+	const { ac } = makeAirConditioner({
+		brokenThermostat: true,
+		climateReactAsAuto: true,
+		cachedState
+	}, {
+		mode: 'cool',
+		targetTemperature: 16
+	})
+
+	assert.equal(ac.state.targetTemperature, 24)
+})
+
+test('without brokenThermostat a restart takes the target Sensibo reports', () => {
+	const cachedState = {
+		devices: { pod1: { targetTemperature: 23 } },
+		sensors: {},
+		occupancy: {},
+		airQuality: {}
+	}
+	const { ac } = makeAirConditioner({ cachedState }, {
+		mode: 'heat',
+		targetTemperature: 30
+	})
+
+	assert.equal(ac.state.targetTemperature, 30)
+})

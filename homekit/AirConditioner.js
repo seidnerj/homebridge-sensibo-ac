@@ -51,7 +51,21 @@ class AirConditioner extends SensiboAccessory {
 		// COOL and HEAT ranges from the config or Sensibo: HomeKit limits, broken thermostat and the AUTO target use them
 		this.temperatureRanges = resolveTemperatureRanges(platform, device, platform.log)
 
-		this.state = this.cachedState.devices[this.id] = this.Utils.airConditionerStateFromDevice(device)
+		const previousState = this.cachedState.devices[this.id]
+		const freshState = this.Utils.airConditionerStateFromDevice(device)
+
+		// Broken thermostat: Sensibo reports the forced extreme (e.g. 30 in HEAT) as the target, which is not the
+		// user's. Keep the last target that is not the extreme: the stored one, or the AUTO target.
+		if (platform.brokenThermostat && (freshState.mode === 'COOL' || freshState.mode === 'HEAT')) {
+			const extreme = this.Utils.brokenThermostatTemperature(freshState.mode)
+			const candidates = [freshState.targetTemperature, previousState?.targetTemperature, this.cachedState.autoClimateReact?.[this.id]?.target]
+
+			freshState.targetTemperature = candidates.find(candidate => {
+				return candidate != null && Math.abs(candidate - extreme) > 0.01
+			}) ?? freshState.targetTemperature
+		}
+
+		this.state = this.cachedState.devices[this.id] = freshState
 		this.state = new Proxy(this.state, StateHandler(this, platform))
 		this.stateManager = StateManager(this, platform)
 		// Climate React as auto: HomeKit AUTO (and COOL/HEAT) run through Climate React, managed by the plugin
