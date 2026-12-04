@@ -1,0 +1,603 @@
+/**
+ * A closed-loop simulation of AUTO for the autoPolicy tests: five rooms, each a 2-node model (air exchanging quickly
+ * with its walls, the walls settling toward the room's base), each with a brokenThermostat AC (full power while on) on
+ * one shared outdoor unit, a pod reading every 90 s rounded to 0.1 with a deterministic +/-0.1 jitter, Climate React
+ * acting only on threshold crossings like Sensibo's, and autoPolicy.step deciding after every reading.
+ */
+
+import {
+	legacyDirection, migrateMemory, opposite, startAllowed, step
+} from '../homekit/autoPolicy.js'
+import { climateReactThresholds } from '../homekit/climateReactThresholds.js'
+
+export const MINUTE = 60 * 1000
+export const HOUR = 60 * MINUTE
+export const START = Date.parse('2026-12-05T00:00:00Z')
+const TICK = 15 * 1000
+const READING = 90 * 1000
+// Air to walls, hours; the walls hold WALL_RATIO times the air's heat; walls to base, hours
+const AIR_WALL_HOURS = 0.04
+const WALL_RATIO = 4
+const WALL_BASE_HOURS = 3
+// What the AC does to the air at full power, °C/h
+const AC_POWER = 16
+// An open door pulls the air toward this, hours
+const DOOR_OUTSIDE = 8
+const DOOR_HOURS = 0.05
+
+/**
+ * Mulberry32, a small seeded PRNG
+ * @param {number} seed
+ * @returns {() => number} uniform in [0, 1)
+ */
+export function prng(seed) {
+	let state = seed >>> 0
+
+	return () => {
+		state = (state + 0x6D2B79F5) >>> 0
+
+		let t = state
+
+		t = Math.imul(t ^ (t >>> 15), t | 1)
+		t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+
+		return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+	}
+}
+
+/**
+ * @typedef {Object} SimOptions
+ * @property {number[]}  bases           one per pod, °C; pod 0 is the one most scenarios watch
+ * @property {number}    target
+ * @property {boolean}   usesFahrenheit
+ * @property {boolean}   shortTermRun
+ * @property {number}    seed
+ * @property {number}    hours
+ * @property {Object[]}  pulses    {pod, from, to, rate}: heat into the air, °C/h (cooking, sun)
+ * @property {Object[]}  doors     {pod, from, to}
+ * @property {Object[]}  missed    {pod, kind: 'start'|'stop', from, count}: the next IR commands of that kind are lost
+ * @property {Object[]}  outages   {from, to}: the plugin can neither refresh nor send
+ * @property {Object[]}  actions   {time, pod, action: 'target'|'activeOff'|'activeOn'|'restart', value?}, or with
+ *   `when(sim, pod, now)` instead of time: fires the first time it returns true
+ * @property {number[]}  [startTemperatures]
+ */
+
+/**
+ * @param {SimOptions} options
+ * @returns {Object} the simulation's record
+ */
+export function simulate(options) {
+	const random = prng(options.seed)
+	const settings = {
+		thresholds: {
+			usesFahrenheit: options.usesFahrenheit,
+			overshoot: 1,
+			restartDrift: 0,
+			offset: 0
+		},
+		shortTermRun: options.shortTermRun,
+		sharedOutdoorUnit: true
+	}
+	const pods = options.bases.map((base, index) => {
+		const temperature = options.startTemperatures?.[index] ?? base
+
+		return {
+			index,
+			base,
+			air: temperature,
+			wall: temperature,
+			target: options.target,
+			active: true,
+			auto: true,
+			pendingUserTransition: true,
+			memory: migrateMemory(null, null),
+			sensibo: {
+				on: false,
+				mode: 'COOL',
+				climateReact: null
+			},
+			physical: {
+				on: false,
+				mode: 'COOL'
+			},
+			readings: [],
+			skipUntil: 0,
+			lastWanted: null,
+			// Records
+			starts: [],
+			ends: [],
+			sends: [],
+			userTransitions: [START],
+			activeOffAt: null,
+			phases: [],
+			flips: [],
+			wantedLog: [],
+			lateStarts: [],
+			forces: []
+		}
+	})
+	const missed = options.missed.map(entry => {
+		return { ...entry }
+	})
+	const actions = options.actions.map(entry => {
+		return {
+			...entry,
+			done: false
+		}
+	})
+	let outdoorMode = null
+	/**
+	 * The IR command for Sensibo's current state reaches the AC, unless the injector loses it
+	 * @param {Object} pod
+	 * @param {number} now
+	 */
+	const sendIr = (pod, now) => {
+		const kind = pod.sensibo.on ? 'start' : 'stop'
+		const loss = missed.find(entry => {
+			return entry.pod === pod.index && entry.kind === kind && entry.from <= now && entry.count > 0
+		})
+
+		if (loss) {
+			loss.count--
+			loss.lostAt ??= now
+
+			return
+		}
+
+		pod.physical = {
+			on: pod.sensibo.on,
+			mode: pod.sensibo.mode
+		}
+	}
+	/**
+	 * Sensibo takes a new AC state (from the plugin, Climate React or the user) and sends it by IR, which may be lost
+	 * @param {Object} pod
+	 * @param {boolean} on
+	 * @param {null|string} mode
+	 * @param {string} source
+	 * @param {number} now
+	 */
+	const setAc = (pod, on, mode, source, now) => {
+		const was = pod.sensibo
+		const newMode = on ? mode : was.mode
+
+		if (was.on && (!on || newMode !== was.mode)) {
+			pod.ends.push({
+				time: now,
+				mode: was.mode,
+				source
+			})
+		}
+
+		if (on && (!was.on || newMode !== was.mode)) {
+			pod.starts.push({
+				time: now,
+				mode: newMode,
+				source
+			})
+		}
+
+		pod.sensibo = {
+			...was,
+			on,
+			mode: newMode
+		}
+		sendIr(pod, now)
+	}
+	/**
+	 * The Climate React setup the sender writes for what AUTO wants
+	 * @param {Object} wanted  wanted.climateReact
+	 * @returns {null|Object}
+	 */
+	const climateReactSetup = wanted => {
+		if (!wanted.enabled) {
+			return null
+		}
+
+		const d = wanted.direction
+		const working = {
+			on: true,
+			mode: d
+		}
+		const stop = {
+			on: false,
+			mode: d
+		}
+		// Heating starts low and stops high; a stop-only RUN setup does nothing on its start side
+		const startState = wanted.stopOnly ? null : working
+
+		return {
+			low: wanted.low,
+			high: wanted.high,
+			lowState: d === 'HEAT' ? startState : stop,
+			highState: d === 'HEAT' ? stop : startState,
+			shape: {
+				direction: d,
+				stopOnly: wanted.stopOnly
+			}
+		}
+	}
+	/**
+	 * The sender: only what differs from what Sensibo reports, Climate React first
+	 * @param {Object} pod
+	 * @param {Object} wanted
+	 * @param {number} now
+	 */
+	const send = (pod, wanted, now) => {
+		if (wanted.ac === null) {
+			return
+		}
+
+		const setup = climateReactSetup(wanted.climateReact)
+		const current = pod.sensibo.climateReact
+
+		if (JSON.stringify(setup) !== JSON.stringify(current)) {
+			pod.sensibo = {
+				...pod.sensibo,
+				climateReact: setup
+			}
+			pod.sends.push({
+				time: now,
+				what: setup ? `climateReact ${setup.shape.direction}${setup.shape.stopOnly ? ' stop-only' : ''}` : 'climateReact off'
+			})
+		}
+
+		const ac = wanted.ac
+
+		if (ac.on !== pod.sensibo.on || (ac.on && ac.mode !== pod.sensibo.mode)) {
+			pod.sends.push({
+				time: now,
+				what: ac.on ? `on ${ac.mode}` : 'off'
+			})
+			setAc(pod, ac.on, ac.mode, 'plugin', now)
+		} else if ((wanted.force === 'off' && !pod.sensibo.on) || (wanted.force === 'start' && pod.sensibo.on)) {
+			pod.sends.push({
+				time: now,
+				what: `force ${wanted.force}`
+			})
+			pod.forces.push({
+				time: now,
+				what: wanted.force
+			})
+			sendIr(pod, now)
+		}
+	}
+	/**
+	 * Climate React as Sensibo runs it: only a crossing of a threshold acts
+	 * @param {Object} pod
+	 * @param {number} previous
+	 * @param {number} value
+	 * @param {number} now
+	 */
+	const climateReact = (pod, previous, value, now) => {
+		const setup = pod.sensibo.climateReact
+
+		if (!setup || previous === undefined) {
+			return
+		}
+
+		let state = null
+
+		if (previous >= setup.low && value < setup.low) {
+			state = setup.lowState
+		} else if (previous <= setup.high && value > setup.high) {
+			state = setup.highState
+		}
+
+		if (state && (state.on !== pod.sensibo.on || (state.on && state.mode !== pod.sensibo.mode))) {
+			setAc(pod, state.on, state.mode, 'climateReact', now)
+		}
+	}
+	/**
+	 * User actions due now
+	 * @param {Object} pod
+	 * @param {number} now
+	 */
+	const userActions = (pod, now) => {
+		for (const action of actions) {
+			if (action.done || action.pod !== pod.index) {
+				continue
+			}
+
+			const due = action.when ? action.when(pod, now) : now >= action.time
+
+			if (!due) {
+				continue
+			}
+
+			action.done = true
+			action.firedAt = now
+
+			if (action.action === 'target') {
+				pod.target = action.value
+				pod.pendingUserTransition = true
+			} else if (action.action === 'activeOff') {
+				// StateHandler sends off and Climate React off for the user
+				pod.active = false
+				pod.activeOffAt = now
+				pod.sensibo = {
+					...pod.sensibo,
+					climateReact: null
+				}
+
+				if (pod.sensibo.on) {
+					setAc(pod, false, null, 'user', now)
+				}
+			} else if (action.action === 'activeOn') {
+				pod.active = true
+				pod.activeOffAt = null
+				pod.pendingUserTransition = true
+			} else if (action.action === 'restart') {
+				pod.memory = migrateMemory(JSON.parse(JSON.stringify(pod.memory)), legacyDirection(pod.memory))
+				pod.skipUntil = now + 2 * MINUTE
+			}
+		}
+	}
+	/**
+	 * One plugin refresh for a pod: observe, step, send
+	 * @param {Object} pod
+	 * @param {number} now
+	 */
+	const refresh = (pod, now) => {
+		const reading = pod.readings[pod.readings.length - 1]
+		const userTransition = pod.pendingUserTransition && pod.active && pod.auto
+
+		pod.pendingUserTransition = false
+
+		if (userTransition) {
+			pod.userTransitions.push(now)
+		}
+
+		const observation = {
+			active: pod.active,
+			auto: pod.auto,
+			manualMode: null,
+			target: pod.target,
+			room: reading.value,
+			readingTime: reading.time,
+			userTransition,
+			reported: {
+				on: pod.sensibo.on,
+				mode: pod.sensibo.mode,
+				climateReact: pod.sensibo.climateReact?.shape ?? null
+			},
+			otherPods: pods.filter(other => {
+				return other !== pod
+			}).map(other => {
+				return {
+					on: other.sensibo.on,
+					mode: other.sensibo.mode,
+					climateReact: other.sensibo.climateReact?.shape ?? null
+				}
+			})
+		}
+		const before = legacyDirection(pod.memory)
+		const result = step(pod.memory, observation, settings, now)
+
+		pod.memory = result.memory
+
+		const after = legacyDirection(pod.memory)
+
+		if (before && after && before !== after) {
+			pod.flips.push({
+				time: now,
+				to: after
+			})
+		}
+
+		for (const event of result.events) {
+			if (event.type === 'phase') {
+				pod.phases.push({
+					time: now,
+					...event
+				})
+			}
+		}
+
+		pod.wantedLog.push({
+			time: now,
+			wanted: result.wanted,
+			userTransition,
+			phase: pod.memory.phase,
+			direction: pod.memory.direction
+		})
+		send(pod, result.wanted, now)
+		pod.lastWanted = result.wanted
+
+		// With no gap or cooldown, ARMED starts within one refresh once past start
+		const d = pod.memory.direction
+
+		if (pod.memory.phase === 'ARMED' && pod.active) {
+			const { start } = climateReactThresholds(d, pod.target, settings.thresholds)
+			const pastStart = d === 'COOL' ? reading.value > start : reading.value < start
+			// An AC running the other way is stopped first: its run ends now, so the gap applies
+			const switching = observation.reported.on && observation.reported.mode === opposite(d) && !userTransition
+
+			if (pastStart && startAllowed(pod.memory, d, now) && !switching && !(pod.sensibo.on && pod.sensibo.mode === d)) {
+				pod.lateStarts.push({
+					time: now,
+					room: reading.value
+				})
+			}
+		}
+	}
+	const end = START + options.hours * HOUR
+
+	for (let now = START; now <= end; now += TICK) {
+		// The outdoor unit works for the majority of the ACs running; the others get nothing
+		const running = pods.filter(pod => {
+			return pod.physical.on && (pod.physical.mode === 'COOL' || pod.physical.mode === 'HEAT')
+		})
+		const heating = running.filter(pod => {
+			return pod.physical.mode === 'HEAT'
+		}).length
+		const cooling = running.length - heating
+
+		if (heating > cooling) {
+			outdoorMode = 'HEAT'
+		} else if (cooling > heating) {
+			outdoorMode = 'COOL'
+		} else if (!running.length) {
+			outdoorMode = null
+		} else if (outdoorMode === null) {
+			outdoorMode = running[0].physical.mode
+		}
+
+		const hours = TICK / HOUR
+
+		for (const pod of pods) {
+			const served = pod.physical.on && pod.physical.mode === outdoorMode
+			const power = served ? (pod.physical.mode === 'HEAT' ? AC_POWER : -AC_POWER) : 0
+			const pulse = options.pulses.filter(entry => {
+				return entry.pod === pod.index && now >= entry.from && now < entry.to
+			}).reduce((sum, entry) => {
+				return sum + entry.rate
+			}, 0)
+			const door = options.doors.some(entry => {
+				return entry.pod === pod.index && now >= entry.from && now < entry.to
+			})
+				? (DOOR_OUTSIDE - pod.air) / DOOR_HOURS
+				: 0
+			const exchange = (pod.wall - pod.air) / AIR_WALL_HOURS
+
+			pod.air += hours * (exchange + power + pulse + door)
+			pod.wall += hours * (-exchange / WALL_RATIO + (pod.base - pod.wall) / WALL_BASE_HOURS)
+		}
+
+		// Readings, staggered by 15 s per pod
+		for (const pod of pods) {
+			if ((now - START - pod.index * TICK) % READING !== 0 || now - START < pod.index * TICK) {
+				continue
+			}
+
+			const jitter = (random() * 2 - 1) * 0.1
+			const value = Math.round((pod.air + jitter) * 10) / 10
+			const previous = pod.readings[pod.readings.length - 1]?.value
+
+			pod.readings.push({
+				time: now,
+				value,
+				air: pod.air,
+				on: pod.physical.on
+			})
+			climateReact(pod, previous, value, now)
+			userActions(pod, now)
+
+			const outage = options.outages.some(entry => {
+				return now >= entry.from && now < entry.to
+			})
+
+			if (!outage && now >= pod.skipUntil) {
+				refresh(pod, now)
+			}
+		}
+	}
+
+	return {
+		pods,
+		missed,
+		actions,
+		settings
+	}
+}
+
+/**
+ * Starts in one mode within an hour of a run in the other ending, with no user transition in between
+ * @param {Object} pod
+ * @param {string[]} sources  which starts count: 'plugin', 'climateReact'
+ * @returns {Object[]}
+ */
+export function gapViolations(pod, sources) {
+	return pod.starts.filter(start => {
+		return sources.includes(start.source)
+	}).filter(start => {
+		return pod.ends.some(end => {
+			return end.mode === opposite(start.mode) && end.time <= start.time && start.time - end.time < HOUR
+				&& !pod.userTransitions.some(time => {
+					return time >= end.time && time <= start.time
+				})
+		})
+	})
+}
+
+/**
+ * Plugin sends after a user Active off (that is still in effect)
+ * @param {Object} pod
+ * @returns {Object[]}
+ */
+export function sendsAfterActiveOff(pod) {
+	return pod.activeOffAt === null
+		? []
+		: pod.sends.filter(send => {
+				return send.time >= pod.activeOffAt
+			})
+}
+
+/**
+ * The largest number of HEAT/COOL flips in any 24 h window
+ * @param {Object} pod
+ * @returns {number}
+ */
+export function maxFlipsPerDay(pod) {
+	return pod.flips.reduce((max, flip) => {
+		const inDay = pod.flips.filter(other => {
+			return other.time >= flip.time && other.time < flip.time + 24 * HOUR
+		}).length
+
+		return Math.max(max, inDay)
+	}, 0)
+}
+
+/**
+ * HEAT/COOL flips that came less than `window` after the previous one
+ * @param {Object} pod
+ * @param {number} window
+ * @returns {Object[]}
+ */
+export function rapidFlips(pod, window) {
+	return pod.flips.filter((flip, index) => {
+		return index > 0 && flip.time - pod.flips[index - 1].time < window
+	})
+}
+
+/**
+ * When a pod settled back in `direction` for good after leaving it at or after `from`: milliseconds after `end`, 0 if
+ * it never left, Infinity if it never came back
+ * @param {Object} pod
+ * @param {number} from
+ * @param {number} end
+ * @param {string} direction
+ * @returns {number}
+ */
+export function settledAfter(pod, from, end, direction) {
+	const flips = pod.flips.filter(flip => {
+		return flip.time >= from
+	})
+
+	if (!flips.length) {
+		return 0
+	}
+
+	const last = flips[flips.length - 1]
+
+	return last.to === direction ? last.time - end : Infinity
+}
+
+/**
+ * The phase and direction a pod was in at `time`
+ * @param {Object} pod
+ * @param {number} time
+ * @returns {null|{phase: string, direction: null|string}}
+ */
+export function stateAt(pod, time) {
+	const entry = pod.wantedLog.filter(logged => {
+		return logged.time <= time
+	}).pop()
+
+	return entry
+		? {
+				phase: entry.phase,
+				direction: entry.direction
+			}
+		: null
+}
