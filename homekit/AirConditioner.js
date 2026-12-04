@@ -1,4 +1,5 @@
 import AutoClimateReact from './AutoClimateReact.js'
+import { resolveTemperatureRanges } from '../sensibo/temperatureRanges.js'
 import StateHandler from './StateHandler.js'
 import StateManager from './StateManager.js'
 import Utils from '../sensibo/Utils.js'
@@ -47,6 +48,8 @@ class AirConditioner extends SensiboAccessory {
 		this.syncButtonInAccessory = platform.syncButtonInAccessory
 
 		this.capabilities = this.Utils.airConditionerCapabilities(device.remoteCapabilities.modes)
+		// COOL and HEAT ranges from the config or Sensibo: HomeKit limits, broken thermostat and the AUTO window use them
+		this.temperatureRanges = resolveTemperatureRanges(platform, device, platform.log)
 
 		this.state = this.cachedState.devices[this.id] = this.Utils.airConditionerStateFromDevice(device)
 		this.state = new Proxy(this.state, StateHandler(this, platform))
@@ -243,6 +246,14 @@ class AirConditioner extends SensiboAccessory {
 						maxValue: this.Utils.toCelsius(this.capabilities[mode].temperatures[FAHRENHEIT_UNIT].max),
 						minStep: this.temperatureStep
 					}
+				}
+			}
+
+			// COOL and HEAT show the configured (or Sensibo's) longest continuous range
+			if ((mode === 'COOL' || mode === 'HEAT') && this.temperatureRanges[mode]) {
+				modeProps = {
+					...this.temperatureRanges[mode].bounds,
+					minStep: this.temperatureStep
 				}
 			}
 

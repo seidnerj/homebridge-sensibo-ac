@@ -5,6 +5,9 @@ import assert from 'node:assert/strict'
 import * as hap from 'hap-nodejs'
 import refreshState from '../sensibo/refreshState.js'
 import {
+	parseRangeList, rangesFromSensiboValues
+} from '../sensibo/temperatureRanges.js'
+import {
 	acDevice, callsTo, homeKitSet, makeAirConditioner, pressMode, settle
 } from './helpers.js'
 
@@ -120,30 +123,23 @@ test('without brokenThermostat the target is sent as is', async () => {
 
 test('brokenThermostatTemperature: C range, F-only range, and 16/30 fallbacks', () => {
 	const { ac } = makeAirConditioner({}, {})
-	const withTemperatures = temperatures => {
-		ac.capabilities = {
-			COOL: { temperatures },
-			HEAT: { temperatures }
+	const withValues = (values, unit) => {
+		const ranges = rangesFromSensiboValues(values, unit)
+
+		ac.usesFahrenheit = unit === 'F'
+		ac.temperatureRanges = {
+			COOL: { ranges },
+			HEAT: { ranges }
 		}
 	}
 
-	withTemperatures({
-		C: {
-			min: 17,
-			max: 31
-		}
-	})
+	withValues([17, 31], 'C')
 	assert.equal(ac.Utils.brokenThermostatTemperature('COOL'), 17)
 	assert.equal(ac.Utils.brokenThermostatTemperature('HEAT'), 31)
-	withTemperatures({
-		F: {
-			min: 61,
-			max: 86
-		}
-	})
+	withValues([61, 86], 'F')
 	assert.ok(Math.abs(ac.Utils.brokenThermostatTemperature('COOL') - 16.111) < 0.001)
-	assert.equal(ac.Utils.brokenThermostatTemperature('HEAT'), 30)
-	ac.capabilities = {}
+	assert.ok(Math.abs(ac.Utils.brokenThermostatTemperature('HEAT') - 30) < 1e-9)
+	ac.temperatureRanges = {}
 	assert.equal(ac.Utils.brokenThermostatTemperature('COOL'), 16)
 	assert.equal(ac.Utils.brokenThermostatTemperature('HEAT'), 30)
 })
@@ -213,4 +209,30 @@ test('Fahrenheit with Climate React auto setup puts the forced temperature in F 
 	assert.equal(ac.state.smartMode.highTemperatureState.targetTemperature, 61)
 	assert.equal(ac.state.smartMode.lowTemperatureState.targetTemperature, 61)
 	assert.equal(ac.state.smartMode.highTemperatureState.temperatureUnit, 'F')
+})
+
+test('broken thermostat uses the extremes of the whole configured list', () => {
+	const { ac } = makeAirConditioner({
+		brokenThermostat: true,
+		temperatureRanges: {
+			HEAT: parseRangeList(['[8]', '[16,28]'], 'x'),
+			COOL: parseRangeList(['[18,30]'], 'x')
+		}
+	}, {})
+
+	assert.equal(ac.Utils.brokenThermostatTemperature('HEAT'), 28)
+	assert.equal(ac.Utils.brokenThermostatTemperature('COOL'), 18)
+})
+
+test('broken thermostat moves an open end inward to an accepted setting', () => {
+	const { ac } = makeAirConditioner({
+		brokenThermostat: true,
+		temperatureRanges: {
+			HEAT: parseRangeList(['[16,28)'], 'x'),
+			COOL: parseRangeList(['(17.5,30]'], 'x')
+		}
+	}, {})
+
+	assert.equal(ac.Utils.brokenThermostatTemperature('HEAT'), 27)
+	assert.equal(ac.Utils.brokenThermostatTemperature('COOL'), 18)
 })

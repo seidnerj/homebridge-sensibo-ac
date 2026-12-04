@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-	formatRange, homeKitBounds, longestRange, parseRange, parseRangeList, rangesFromSensiboValues
+	formatRange, homeKitBounds, longestRange, parseRange, parseRangeList, rangesFromSensiboValues, resolveTemperatureRanges,
+	unmatchedDeviceEntries
 } from '../sensibo/temperatureRanges.js'
 
 function escapeRegExp(text) {
@@ -125,4 +126,150 @@ test('homeKitBounds on a Fahrenheit AC lands on whole Fahrenheit degrees', () =>
 	assert.ok(Math.abs(bounds.minValue - (61 - 32) / 1.8) < 1e-9)
 	assert.ok(Math.abs(bounds.maxValue - (64 - 32) / 1.8) < 1e-9)
 	assert.ok(Math.abs(homeKitBounds(parseRange('[16,30]'), true).minValue - (61 - 32) / 1.8) < 1e-9)
+})
+
+function values(from, to) {
+	return Array.from({ length: to - from + 1 }, (_, i) => {
+		return from + i
+	})
+}
+
+function sensiboDevice(modeValues, unit) {
+	const modes = {}
+
+	for (const [mode, list] of Object.entries(modeValues)) {
+		modes[mode] = {
+			temperatures: list
+				? {
+						[unit ?? 'C']: {
+							isNative: true,
+							values: list
+						}
+					}
+				: {}
+		}
+	}
+
+	return {
+		id: 'pod1',
+		temperatureUnit: unit ?? 'C',
+		room: { name: 'Study' },
+		remoteCapabilities: { modes }
+	}
+}
+
+function platformWith(global, devices) {
+	return {
+		temperatureRanges: global,
+		deviceTemperatureRanges: devices ?? []
+	}
+}
+
+function recordingLog() {
+	const log = {
+		warnings: [],
+		errors: []
+	}
+
+	log.warn = message => {
+		log.warnings.push(message)
+	}
+	log.error = message => {
+		log.errors.push(message)
+	}
+
+	return log
+}
+
+test('Sensibo heat 8,16-30 publishes 16-30 and warns about [8]', () => {
+	const log = recordingLog()
+	const resolved = resolveTemperatureRanges(platformWith({}), sensiboDevice({
+		cool: values(16, 30),
+		heat: [8, ...values(16, 30)]
+	}), log)
+
+	assert.deepEqual(resolved.HEAT.bounds, {
+		minValue: 16,
+		maxValue: 30
+	})
+	assert.deepEqual(resolved.HEAT.ranges.map(formatRange), ['[8]', '[16,30]'])
+	assert.deepEqual(log.warnings, ['Study AC - HEAT: [8] not offered in HomeKit, only [16,30]'])
+	assert.deepEqual(log.errors, [])
+})
+
+test('an AC override beats the global setting per mode', () => {
+	const log = recordingLog()
+	const device = sensiboDevice({
+		cool: values(16, 30),
+		heat: values(16, 30)
+	})
+	const global = { HEAT: parseRangeList(['[10,30]'], 'x') }
+	const byRoom = resolveTemperatureRanges(platformWith(global, [{
+		room: 'Study',
+		ranges: { HEAT: parseRangeList(['[18,30]'], 'x') }
+	}]), device, log)
+	const byId = resolveTemperatureRanges(platformWith(global, [{
+		room: 'pod1',
+		ranges: { HEAT: parseRangeList(['[19,30]'], 'x') }
+	}]), device, log)
+	const globalOnly = resolveTemperatureRanges(platformWith(global, [{
+		room: 'Bedroom',
+		ranges: { HEAT: parseRangeList(['[20,30]'], 'x') }
+	}]), device, log)
+
+	assert.equal(byRoom.HEAT.bounds.minValue, 18)
+	assert.equal(byId.HEAT.bounds.minValue, 19)
+	assert.equal(globalOnly.HEAT.bounds.minValue, 10)
+	assert.deepEqual(byRoom.COOL.bounds, {
+		minValue: 16,
+		maxValue: 30
+	})
+})
+
+test('a range with no accepted value falls back to Sensibo with an error', () => {
+	const log = recordingLog()
+	const resolved = resolveTemperatureRanges(platformWith({ COOL: parseRangeList(['(16,17)'], 'x') }), sensiboDevice({
+		cool: values(16, 30),
+		heat: values(16, 30)
+	}), log)
+
+	assert.deepEqual(resolved.COOL.bounds, {
+		minValue: 16,
+		maxValue: 30
+	})
+	assert.equal(log.errors.length, 1)
+	assert.match(log.errors[0], /Study AC - COOL: \(16,17\).*Sensibo/)
+})
+
+test('a mode with no Sensibo temperatures and no config is left out', () => {
+	const resolved = resolveTemperatureRanges(platformWith({}), sensiboDevice({
+		cool: values(16, 30),
+		heat: null
+	}), recordingLog())
+
+	assert.equal(resolved.HEAT, undefined)
+	assert.ok(resolved.COOL)
+})
+
+test('a Fahrenheit AC gets bounds on whole Fahrenheit degrees', () => {
+	const resolved = resolveTemperatureRanges(platformWith({ HEAT: parseRangeList(['[16,30]'], 'x') }), sensiboDevice({
+		cool: values(61, 86),
+		heat: values(61, 86)
+	}, 'F'), recordingLog())
+
+	assert.ok(Math.abs(resolved.COOL.bounds.minValue - (61 - 32) / 1.8) < 1e-9)
+	assert.ok(Math.abs(resolved.COOL.bounds.maxValue - 30) < 1e-9)
+	// 16°C is 60.8°F, so the first whole degree inside is 61°F
+	assert.ok(Math.abs(resolved.HEAT.bounds.minValue - (61 - 32) / 1.8) < 1e-9)
+	assert.ok(Math.abs(resolved.HEAT.bounds.maxValue - 30) < 1e-9)
+})
+
+test('devices entries that match no AC are reported', () => {
+	assert.deepEqual(unmatchedDeviceEntries([{ room: 'Study' }, { room: 'pod2' }, { room: 'Studdy' }], [{
+		id: 'pod2',
+		room: { name: 'Bedroom' }
+	}, {
+		id: 'pod1',
+		room: { name: 'Study' }
+	}]), ['Studdy'])
 })

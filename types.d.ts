@@ -233,6 +233,13 @@ export declare type Range = {
 	highClosed: boolean
 }
 
+/** One mode's supported ranges on an AC, see resolveTemperatureRanges; bounds are what HomeKit shows, in Celsius */
+export declare type ResolvedRanges = {
+	ranges: Range[],
+	published: Range,
+	bounds: { minValue: number, maxValue: number }
+}
+
 /** Climate React as auto, per AC; persisted with the rest of the cached state */
 export declare type AutoClimateReactState = {
 	/** HeaterCooler switched on in COOL/HEAT/AUTO (the AC itself may be off while Climate React holds it) */

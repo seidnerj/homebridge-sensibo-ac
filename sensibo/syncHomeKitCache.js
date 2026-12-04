@@ -6,10 +6,20 @@ import HumiditySensor from './../homekit/HumiditySensor.js'
 import OccupancySensor from './../homekit/OccupancySensor.js'
 import RoomSensor from './../homekit/RoomSensor.js'
 import SyncButton from './../homekit/SyncButton.js'
+import { unmatchedDeviceEntries } from './temperatureRanges.js'
 
 export default platform => {
 	return () => {
 		platform.log.easyDebug('syncHomeKitCache.js - start')
+
+		// Once, on the first device list: a devices entry naming no AC is most likely a typo
+		if (!platform.checkedDeviceTemperatureRanges && platform.devices?.length) {
+			platform.checkedDeviceTemperatureRanges = true
+
+			for (const room of unmatchedDeviceEntries(platform.deviceTemperatureRanges ?? [], platform.devices)) {
+				platform.log.warn(`temperature ranges for "${room}" match no AC by room name or device ID, ignored`)
+			}
+		}
 
 		platform.devices.forEach(device => {
 			if (platform.ignoreHomeKitDevices && device.homekitSupported) {

@@ -193,6 +193,8 @@ export default class AutoClimateReact {
 			delete this.state.heatTo
 		}
 
+		this.state.target = this.clampTarget(this.state.target)
+
 		/** @type {null|Promise<null|number>} */
 		this.historyLookup = null
 		/** @type {null|number} */
@@ -261,10 +263,35 @@ export default class AutoClimateReact {
 	}
 
 	/**
+	 * The nearest target whose window fits the ranges HomeKit shows: heat-to within HEAT's, cool-to within COOL's
 	 * @param {number} target
+	 * @returns {number}
+	 */
+	clampTarget(target) {
+		const {
+			COOL, HEAT
+		} = this.device.temperatureRanges ?? {}
+		const low = Math.max((HEAT?.bounds.minValue ?? -Infinity) + this.halfWindow, (COOL?.bounds.minValue ?? -Infinity) - this.halfWindow)
+		const high = Math.min((COOL?.bounds.maxValue ?? Infinity) - this.halfWindow, (HEAT?.bounds.maxValue ?? Infinity) + this.halfWindow)
+
+		if (low > high) {
+			return target
+		}
+
+		return Math.min(Math.max(target, low), high)
+	}
+
+	/**
+	 * @param {number} target  clamped so the window stays inside the ranges HomeKit shows
 	 */
 	setTarget(target) {
-		this.state.target = target
+		const clamped = this.clampTarget(target)
+
+		if (clamped !== target) {
+			this.platform.log.info(`${this.device.name} - Auto: target ${target} moved to ${clamped} to stay within the supported temperatures`)
+		}
+
+		this.state.target = clamped
 		this.save()
 	}
 

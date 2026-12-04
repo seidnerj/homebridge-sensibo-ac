@@ -1,3 +1,5 @@
+import { homeKitBounds } from './temperatureRanges.js'
+
 let deviceNamePrivate
 let logPrivate
 
@@ -549,15 +551,16 @@ export default (device, platform) => {
 		 * @returns {number}        the temperature in Celsius
 		 */
 		brokenThermostatTemperature: mode => {
-			const temperatures = device.capabilities[mode]?.temperatures
-			const extreme = mode === 'COOL' ? 'min' : 'max'
+			// The whole list counts, not just the range HomeKit shows: COOL's lowest and HEAT's highest accepted setting
+			const ranges = device.temperatureRanges?.[mode]?.ranges ?? []
+			const ordered = mode === 'COOL' ? ranges : [...ranges].reverse()
 
-			if (temperatures?.C) {
-				return temperatures.C[extreme]
-			}
+			for (const range of ordered) {
+				const bounds = homeKitBounds(range, device.usesFahrenheit)
 
-			if (temperatures?.F) {
-				return toCelsiusPrivate(temperatures.F[extreme])
+				if (bounds) {
+					return mode === 'COOL' ? bounds.minValue : bounds.maxValue
+				}
 			}
 
 			return mode === 'COOL' ? 16 : 30

@@ -7,6 +7,7 @@ import {
 	driftSlope, historicalDriftSlope, nextDirection
 } from '../homekit/AutoClimateReact.js'
 import AirConditioner from '../homekit/AirConditioner.js'
+import { parseRangeList } from '../sensibo/temperatureRanges.js'
 import {
 	acDevice, callsTo, fakePlatform, homeKitGet, homeKitSet, makeAirConditioner, pressMode, settle
 } from './helpers.js'
@@ -289,6 +290,27 @@ describe('climateReactAsAuto integration', () => {
 		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [20, 21, 22])
 		auto.setHeatTo(23)
 		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [23, 24, 25])
+	})
+
+	test('an AUTO target whose window leaves the supported ranges is clamped', () => {
+		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
+		const auto = ac.autoClimateReact
+
+		auto.setTarget(16)
+		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [16, 17, 18])
+		auto.setCoolTo(31)
+		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [28, 29, 30])
+		auto.setHeatTo(10)
+		assert.equal(auto.state.target, 17)
+	})
+
+	test('a stored AUTO target outside the configured ranges is clamped on start', () => {
+		const { ac } = makeAirConditioner({
+			climateReactAsAuto: true,
+			temperatureRanges: { HEAT: parseRangeList(['[20,30]'], 'x') }
+		}, { targetTemperature: 18 })
+
+		assert.equal(ac.autoClimateReact.state.target, 21)
 	})
 
 	test('a Fahrenheit AC gets a 2-degree F window', () => {

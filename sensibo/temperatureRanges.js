@@ -205,3 +205,100 @@ export function homeKitBounds(range, usesFahrenheit) {
 		maxValue: toCelsius(max)
 	}
 }
+
+/**
+ * Sensibo's temperature list for a mode as ranges, in the AC's own unit when Sensibo lists it
+ * @param   {Object}         device  the Sensibo device
+ * @param   {'COOL'|'HEAT'}  mode
+ * @returns {import('../types.js').Range[]}  empty when Sensibo lists no temperatures for the mode
+ */
+function sensiboRanges(device, mode) {
+	const temperatures = device.remoteCapabilities?.modes?.[mode.toLowerCase()]?.temperatures
+	/** @type {('C'|'F')[]} */
+	const units = device.temperatureUnit === 'F' ? ['F', 'C'] : ['C', 'F']
+	const unit = units.find(candidate => {
+		return temperatures?.[candidate]?.values?.length
+	})
+
+	return unit ? rangesFromSensiboValues(temperatures[unit].values, unit) : []
+}
+
+/**
+ * The supported COOL and HEAT ranges of one AC and what HomeKit shows of them. Each mode takes the AC's own entry
+ * under `devices` (matched by room name or device ID), then the global setting, then Sensibo's list. A mode with
+ * none of these is left out.
+ * @param   {Object}  platform  reads temperatureRanges and deviceTemperatureRanges
+ * @param   {Object}  device    the Sensibo device
+ * @param   {Object}  log       logs a warning per range HomeKit can't show, an error per unusable configured range
+ * @returns {{COOL?: import('../types.js').ResolvedRanges, HEAT?: import('../types.js').ResolvedRanges}}
+ */
+export function resolveTemperatureRanges(platform, device, log) {
+	const roomName = device.room?.name ?? device.roomName
+	const name = `${roomName} AC`
+	const usesFahrenheit = device.temperatureUnit === 'F'
+	const entry = platform.deviceTemperatureRanges.find(candidate => {
+		return candidate.room === roomName || candidate.room === device.id
+	})
+	/** @type {{COOL?: import('../types.js').ResolvedRanges, HEAT?: import('../types.js').ResolvedRanges}} */
+	const resolved = {}
+
+	for (const mode of /** @type {('COOL'|'HEAT')[]} */ (['COOL', 'HEAT'])) {
+		const configured = entry?.ranges[mode] ?? platform.temperatureRanges[mode]
+		let ranges = configured ?? sensiboRanges(device, mode)
+
+		if (!ranges.length) {
+			continue
+		}
+
+		let published = longestRange(ranges, mode)
+		let bounds = homeKitBounds(published, usesFahrenheit)
+
+		if (!bounds && configured) {
+			log.error(`${name} - ${mode}: ${formatRange(published)} holds no temperature the AC accepts, using Sensibo's range instead`)
+			ranges = sensiboRanges(device, mode)
+
+			if (!ranges.length) {
+				continue
+			}
+
+			published = longestRange(ranges, mode)
+			bounds = homeKitBounds(published, usesFahrenheit)
+		}
+
+		if (!bounds) {
+			continue
+		}
+
+		const hidden = ranges.filter(range => {
+			return range.high < published.low || range.low > published.high
+		})
+
+		if (hidden.length) {
+			log.warn(`${name} - ${mode}: ${hidden.map(formatRange).join(', ')} not offered in HomeKit, only ${formatRange(published)}`)
+		}
+
+		resolved[mode] = {
+			ranges,
+			published,
+			bounds
+		}
+	}
+
+	return resolved
+}
+
+/**
+ * The `devices` entries that name no known AC, by room name or device ID
+ * @param   {{room: string}[]}                        entries
+ * @param   {{id: string, room?: {name: string}}[]}  devices
+ * @returns {string[]}  the unmatched entries' room values
+ */
+export function unmatchedDeviceEntries(entries, devices) {
+	return entries.filter(entry => {
+		return !devices.some(device => {
+			return device.room?.name === entry.room || device.id === entry.room
+		})
+	}).map(entry => {
+		return entry.room
+	})
+}
