@@ -105,6 +105,8 @@ export function fakePlatform(config) {
 		enableHistoryStorage: false,
 		modesToExclude: [],
 		recreateAccessories: [],
+		temperatureRanges: {},
+		deviceTemperatureRanges: [],
 		syncButtonInAccessory: false,
 		...config
 	}

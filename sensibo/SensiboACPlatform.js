@@ -6,6 +6,7 @@ import storage from 'node-persist'
 import syncHomeKitCache from './syncHomeKitCache.js'
 
 import pjson from '../package.json' with { type: 'json' }
+import { parseRangeList } from './temperatureRanges.js'
 const PLATFORM_NAME = pjson.config.platformName
 const PLUGIN_NAME = pjson.config.pluginName
 const PLUGIN_VERSION = pjson.version
@@ -115,6 +116,15 @@ class SensiboACPlatform {
 		this.locationsToInclude = config['locationsToInclude'] ?? []
 		// Sensibo device IDs whose AC accessory HomeKit should see as new (a new UUID; the old accessory is removed)
 		this.recreateAccessories = config['recreateAccessories'] ?? []
+		// Supported temperature ranges per mode, globally and per AC (matched by room name or device ID); a bad range
+		// throws, which stops the plugin before it touches any AC
+		this.temperatureRanges = this.parseTemperatureRanges(config['temperatureRanges'], 'global')
+		this.deviceTemperatureRanges = (config['devices'] ?? []).map(entry => {
+			return {
+				room: entry.room,
+				ranges: this.parseTemperatureRanges(entry.temperatureRanges, entry.room)
+			}
+		})
 
 		this.climateReactAsAuto = config['climateReactAsAuto'] ?? false
 
@@ -205,6 +215,8 @@ class SensiboACPlatform {
 			externalHumiditySensor: this.externalHumiditySensor,
 			locationsToInclude: this.locationsToInclude,
 			recreateAccessories: this.recreateAccessories,
+			temperatureRanges: config['temperatureRanges'],
+			devices: config['devices'],
 			modesToExclude: this.modesToExclude,
 			persistPath: this.persistPath,
 			pollingInterval: this.pollingInterval,
@@ -318,6 +330,26 @@ class SensiboACPlatform {
 		}
 
 		return config[name] ?? config[oldName] ?? fallback
+	}
+
+	/**
+	 * @param   {undefined|{cool?: string[], heat?: string[]}}  ranges  as written in the config
+	 * @param   {string}                                        where   'global' or the AC's room, for errors
+	 * @returns {{COOL?: import('../types.js').Range[], HEAT?: import('../types.js').Range[]}}  unset or empty modes left out
+	 */
+	parseTemperatureRanges(ranges, where) {
+		/** @type {{COOL?: import('../types.js').Range[], HEAT?: import('../types.js').Range[]}} */
+		const parsed = {}
+
+		for (const mode of /** @type {const} */ (['COOL', 'HEAT'])) {
+			const texts = ranges?.[mode.toLowerCase()]
+
+			if (texts?.length) {
+				parsed[mode] = parseRangeList(texts, `${where} ${mode}`)
+			}
+		}
+
+		return parsed
 	}
 
 	configureAccessory(accessory) {

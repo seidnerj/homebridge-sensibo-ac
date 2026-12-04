@@ -290,6 +290,45 @@ test('the old multiplier options map to restart drift and overshoot, with a warn
 	assert.equal(both.platform.climateReactRestartDrift, 2)
 })
 
+test('temperatureRanges and devices are parsed per mode; an empty list counts as unset', () => {
+	const { platform } = construct({
+		apiKey: 'k',
+		temperatureRanges: {
+			heat: ['[8]', '[16,30]'],
+			cool: []
+		},
+		devices: [{
+			room: 'Study',
+			temperatureRanges: { heat: ['[18,30]'] }
+		}]
+	})
+
+	assert.equal(platform.temperatureRanges.HEAT.length, 2)
+	assert.equal(platform.temperatureRanges.COOL, undefined)
+	assert.equal(platform.deviceTemperatureRanges[0].room, 'Study')
+	assert.equal(platform.deviceTemperatureRanges[0].ranges.HEAT[0].low, 18)
+	assert.deepEqual(construct({ apiKey: 'k' }).platform.temperatureRanges, {})
+	assert.deepEqual(construct({ apiKey: 'k' }).platform.deviceTemperatureRanges, [])
+})
+
+test('an invalid temperature range stops the platform, naming where it is', () => {
+	assert.throws(() => {
+		return construct({
+			apiKey: 'k',
+			devices: [{
+				room: 'Study',
+				temperatureRanges: { heat: ['[15,20]', '[20,25]'] }
+			}]
+		})
+	}, /Study HEAT/)
+	assert.throws(() => {
+		return construct({
+			apiKey: 'k',
+			temperatureRanges: { cool: ['16-30'] }
+		})
+	}, /global COOL.*"16-30"/)
+})
+
 test('the raw and resolved configs are logged at debug level with apiKey and password redacted', () => {
 	const { log } = construct({
 		apiKey: 'secret-key',

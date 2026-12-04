@@ -171,6 +171,8 @@ See below the table for additional details on these settings.
 | `locationsToInclude`       |  Add device location IDs or names to include when discovering Sensibo devices (leave empty for all locations)  |          |     -    |  String[]  |
 | `modesToExclude`           |  Add modes to *exclude* from the accessory in the Home app (leave empty to keep all available modes). Valid values: AUTO, COOL, DRY, FAN, HEAT  |          |     -    |  String[]  |
 | `recreateAccessories` |  Sensibo device IDs whose AC accessory HomeKit should see as new: it gets a new identity and the old one is removed, so its room, name and automations are lost. For when the Home app keeps showing stale data for an AC  |          |     -    |  String[]  |
+| `temperatureRanges` |  Temperatures (Celsius) each mode really supports, for all ACs: `{"cool": ["[16,30]"], "heat": ["[8]", "[16,30]"]}`. See below  |          |     -    |  Object  |
+| `devices` |  Per-AC overrides of `temperatureRanges`: `[{"room": "Study", "temperatureRanges": {"heat": ["[18,30]"]}}]`, matched by Sensibo room name or device ID  |          |     -    |  Object[]  |
 | `debug`                    |  When set to `true`, the plugin will write extra logs for debugging purposes  |          |  `false` |  Boolean  |
 
 \* *only apiKey OR username / password are required, not both*
@@ -286,6 +288,14 @@ Many ACs have no real auto mode, or a poor one. With `"climateReactAsAuto": true
 - While Climate React holds the AC off, the Home app shows it on and idle.
 
 Requires both COOL and HEAT. AUTO is always shown: if `modesToExclude` lists it, that entry is ignored with a warning. The Climate React switches are turned off, since the plugin owns Climate React.
+
+#### Temperature ranges
+
+Sensibo reports which temperatures each mode supports, but that list does not always match what the AC really does. `temperatureRanges` sets the supported temperatures per mode, in Celsius, for all ACs, and an entry in `devices` overrides it for one AC. For each AC and mode the plugin uses the AC's own entry, then the global one, then Sensibo's list.
+
+Each range is a string: `[` and `]` include that end, `(` and `)` exclude it, and `[8]` is a single value, so `"[16,30]"`, `"(16.5, 30]"` and `"[8]"` are all valid. A mode can list several ranges, but they must not share any temperature (`[15,20]` and `[20,25]` both contain 20; `[15,20)` and `[20,25]` are fine). An invalid range stops the plugin at startup with an error naming the AC and mode.
+
+HomeKit can show only one continuous span per mode, so it gets the longest range, and the plugin warns about the others (Sensibo's heat list `8, 16-30` shows as 16-30, with a warning that `[8]` is not offered). Broken thermostat uses the coldest cool and hottest heat of the whole list.
 
 #### Broken thermostat
 

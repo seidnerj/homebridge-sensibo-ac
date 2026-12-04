@@ -283,6 +283,49 @@
 					"type": "string"
 				}
 			},
+			"temperatureRanges": {
+				"title": "Supported Temperature Ranges",
+				"description": "Temperatures (Celsius) each mode really supports on all ACs, e.g. \"[16,30]\", \"(16.5,30]\" or \"[8]\". [ and ] include an end, ( and ) exclude it. HomeKit shows the longest continuous range. Leave a mode empty to use Sensibo's list",
+				"type": "object",
+				"properties": {
+						"cool": {
+							"title": "Cool",
+							"type": "array",
+							"items": { "type": "string", "pattern": "^\\s*([\\[(])\\s*(-?\\d+(?:\\.\\d+)?)\\s*(?:,\\s*(-?\\d+(?:\\.\\d+)?)\\s*)?([\\])])\\s*$" }
+						},
+						"heat": {
+							"title": "Heat",
+							"type": "array",
+							"items": { "type": "string", "pattern": "^\\s*([\\[(])\\s*(-?\\d+(?:\\.\\d+)?)\\s*(?:,\\s*(-?\\d+(?:\\.\\d+)?)\\s*)?([\\])])\\s*$" }
+						}
+					}
+			},
+			"devices": {
+				"title": "Per-AC Temperature Ranges",
+				"description": "Override the supported temperature ranges for one AC, matched by its Sensibo room name or device ID",
+				"type": "array",
+				"items": {
+					"type": "object",
+					"properties": {
+						"room": { "title": "Room name or device ID", "type": "string" },
+						"temperatureRanges": {
+							"type": "object",
+							"properties": {
+								"cool": {
+									"title": "Cool",
+									"type": "array",
+									"items": { "type": "string", "pattern": "^\\s*([\\[(])\\s*(-?\\d+(?:\\.\\d+)?)\\s*(?:,\\s*(-?\\d+(?:\\.\\d+)?)\\s*)?([\\])])\\s*$" }
+								},
+								"heat": {
+									"title": "Heat",
+									"type": "array",
+									"items": { "type": "string", "pattern": "^\\s*([\\[(])\\s*(-?\\d+(?:\\.\\d+)?)\\s*(?:,\\s*(-?\\d+(?:\\.\\d+)?)\\s*)?([\\])])\\s*$" }
+								}
+							}
+						}
+					}
+				}
+			},
 			"debug": {
 				"title": "Enable Debug Logs",
 				"description": "Enable extra logging for debugging purposes",
