@@ -1,29 +1,52 @@
 /**
  * A room's base temperature: where it settles with the AC off. The room follows Newton's law of cooling,
- * dT/dt = (base - T) / tau, so base = T + tau * dT/dt. tau (hours) is learned from long AC-off periods; the base comes
- * from the trend at the end of the latest one.
+ * dT/dt = (base - T) / tau, so base = T + tau * dT/dt, with tau fixed at TAU_HOURS. Each estimate reads the trend over
+ * up to 30 minutes of one AC-off stretch; recent estimates are combined.
  */
 
 // The room recovers quickly from the last cycle right after the AC stops; only what follows tells where it settles
 export const SETTLE_MILLISECONDS = 10 * 60 * 1000
 // Samples further apart than this belong to different stretches
-const MAX_GAP_MILLISECONDS = 5 * 60 * 1000
+export const MAX_GAP_MILLISECONDS = 5 * 60 * 1000
 // A bigger step between consecutive samples is a door or window, not the room
-const MAX_JUMP = 1
-// The trend at the end of an off period is read over this long, and needs at least MIN_SPAN of it
-const TREND_MILLISECONDS = 30 * 60 * 1000
-const MIN_SPAN_MILLISECONDS = 15 * 60 * 1000
+export const MAX_JUMP = 1
+// The trend is read over this long, and needs at least MIN_SPAN of it
+export const TREND_MILLISECONDS = 30 * 60 * 1000
+export const MIN_SPAN_MILLISECONDS = 15 * 60 * 1000
+// The room's time constant, hours
+export const TAU_HOURS = 3
+// An estimate is used for this long, counting only time the AC is not running in its direction
+export const FRESH_MILLISECONDS = 3 * 60 * 60 * 1000
 const HOUR = 60 * 60 * 1000
-const MIN_TAU_HOURS = 0.5
-const MAX_TAU_HOURS = 12
 const MIN_SIGMA = 0.2
 const MAX_SIGMA = 3
+// The pod reports temperatures rounded to 0.1 °C
+const QUANTUM = 0.1
 
 /**
  * @typedef {{time: number, value: number}} Sample  time is epoch milliseconds, value °C
  * @typedef {{start: number, end: number}} OffPeriod
- * @typedef {{base: number, sigma: number, time: number, tauHours: number, source: 'level'|'slope'}} BaseEstimate
+ * @typedef {Object} BaseEstimate
+ * @property {number} base
+ * @property {number} sigma           one standard deviation, °C
+ * @property {number} statVariance    from the level and slope noise
+ * @property {number} tauTerm         half the extrapolation: tau being uncertain by about half
+ * @property {number} slope           °C per hour
+ * @property {number} time            the last sample's time
+ * @property {number} paused          milliseconds the AC ran in this estimate's direction since (see isFresh)
+ * @property {string} source          'level', 'slope', 'history' or 'combined'
+ * @property {number} [segmentStart]  the first sample's time of the stretch it came from
  */
+
+/**
+ * Whether a sample starts a new stretch after the previous one: too long a gap, or a jump
+ * @param   {undefined|Sample}  previous
+ * @param   {Sample}            sample
+ * @returns {boolean}
+ */
+export function breaksSegment(previous, sample) {
+	return !!previous && (sample.time - previous.time > MAX_GAP_MILLISECONDS || Math.abs(sample.value - previous.value) > MAX_JUMP)
+}
 
 /**
  * The samples taken while the AC was off, past the settling time, as one array per unbroken stretch
@@ -44,9 +67,7 @@ export function offSegments(samples, offPeriods) {
 				continue
 			}
 
-			const previous = segment[segment.length - 1]
-
-			if (previous && (sample.time - previous.time > MAX_GAP_MILLISECONDS || Math.abs(sample.value - previous.value) > MAX_JUMP)) {
+			if (breaksSegment(segment[segment.length - 1], sample)) {
 				segments.push(segment)
 				segment = []
 			}
@@ -63,33 +84,30 @@ export function offSegments(samples, offPeriods) {
 }
 
 /**
- * Weighted least squares fit of y = intercept + slope * x
+ * Least squares fit of y = intercept + slope * x
  * @param   {number[]}  xs
  * @param   {number[]}  ys
- * @param   {number[]}  weights
- * @returns {null|{slope: number, intercept: number, slopeError: number, interceptError: number, xSpread: number, xMean: number}}
+ * @returns {null|{slope: number, mean: number, xMean: number, slopeError: number, meanError: number}}
  */
-function weightedFit(xs, ys, weights) {
-	const total = weights.reduce((sum, weight) => {
-		return sum + weight
-	}, 0)
+function fitLine(xs, ys) {
+	const n = xs.length
 
-	if (xs.length < 3 || total <= 0) {
+	if (n < 3) {
 		return null
 	}
 
-	const xMean = xs.reduce((sum, x, i) => {
-		return sum + weights[i] * x
-	}, 0) / total
-	const yMean = ys.reduce((sum, y, i) => {
-		return sum + weights[i] * y
-	}, 0) / total
+	const xMean = xs.reduce((sum, x) => {
+		return sum + x
+	}, 0) / n
+	const mean = ys.reduce((sum, y) => {
+		return sum + y
+	}, 0) / n
 	let sxx = 0
 	let sxy = 0
 
-	for (let i = 0; i < xs.length; i++) {
-		sxx += weights[i] * (xs[i] - xMean) ** 2
-		sxy += weights[i] * (xs[i] - xMean) * (ys[i] - yMean)
+	for (let i = 0; i < n; i++) {
+		sxx += (xs[i] - xMean) ** 2
+		sxy += (xs[i] - xMean) * (ys[i] - mean)
 	}
 
 	if (sxx === 0) {
@@ -97,74 +115,29 @@ function weightedFit(xs, ys, weights) {
 	}
 
 	const slope = sxy / sxx
-	const intercept = yMean - slope * xMean
 	let residuals = 0
 
-	for (let i = 0; i < xs.length; i++) {
-		residuals += weights[i] * (ys[i] - intercept - slope * xs[i]) ** 2
+	for (let i = 0; i < n; i++) {
+		residuals += (ys[i] - mean - slope * (xs[i] - xMean)) ** 2
 	}
 
-	// Effective sample count, so weighting doesn't overstate certainty
-	const effective = total ** 2 / weights.reduce((sum, weight) => {
-		return sum + weight ** 2
-	}, 0)
-	const variance = residuals / total * effective / Math.max(1, effective - 2)
+	const variance = residuals / (n - 2)
 
 	return {
 		slope,
-		intercept,
-		slopeError: Math.sqrt(variance / sxx * total / effective),
-		interceptError: Math.sqrt(variance / effective),
-		xSpread: Math.sqrt(sxx / total),
-		xMean
+		mean,
+		xMean,
+		slopeError: Math.sqrt(variance / sxx),
+		meanError: Math.sqrt(variance / n)
 	}
 }
 
 /**
- * The room's time constant from its AC-off stretches: the rate of change against the temperature is a line whose
- * slope is -1/tau. Needs stretches that cover a real range of temperatures; otherwise null.
- * @param   {Sample[][]}  segments
- * @param   {number}      now
- * @param   {number}      halfLifeMilliseconds  older stretches count for less
- * @returns {null|number} hours
+ * @param   {number}  sigma
+ * @returns {number}
  */
-export function estimateTau(segments, now, halfLifeMilliseconds) {
-	const temperatures = []
-	const rates = []
-	const weights = []
-	const lag = 10 * 60 * 1000
-
-	for (const segment of segments) {
-		let j = 0
-
-		for (let i = 0; i < segment.length; i++) {
-			while (j < segment.length && segment[j].time - segment[i].time < lag) {
-				j++
-			}
-
-			if (j >= segment.length) {
-				break
-			}
-
-			const hours = (segment[j].time - segment[i].time) / HOUR
-
-			if (hours * HOUR > 1.5 * lag) {
-				continue
-			}
-
-			temperatures.push((segment[i].value + segment[j].value) / 2)
-			rates.push((segment[j].value - segment[i].value) / hours)
-			weights.push(0.5 ** ((now - segment[i].time) / halfLifeMilliseconds))
-		}
-	}
-
-	const fit = weightedFit(temperatures, rates, weights)
-
-	if (!fit || temperatures.length < 20 || fit.xSpread < 0.5 || fit.slope >= 0) {
-		return null
-	}
-
-	return Math.min(MAX_TAU_HOURS, Math.max(MIN_TAU_HOURS, -1 / fit.slope))
+function clampSigma(sigma) {
+	return Math.min(MAX_SIGMA, Math.max(MIN_SIGMA, sigma))
 }
 
 /**
@@ -183,54 +156,115 @@ export function estimateBase(segment, tauHours) {
 		return null
 	}
 
-	const fit = weightedFit(recent.map(sample => {
+	// Hours before the last sample
+	const fit = fitLine(recent.map(sample => {
 		return (sample.time - end) / HOUR
 	}), recent.map(sample => {
 		return sample.value
-	}), recent.map(() => {
-		return 1
 	}))
 
 	if (!fit) {
 		return null
 	}
 
-	const level = fit.intercept
-	const slope = fit.slope
-	const extrapolation = tauHours * slope
-	// Level and slope noise, plus tau itself being uncertain by about half
-	const sigma = Math.sqrt(fit.interceptError ** 2 + (tauHours * fit.slopeError) ** 2 + (extrapolation / 2) ** 2)
+	const spanHours = (end - recent[0].time) / HOUR
+	// Readings rounded to 0.1 can look perfectly flat or perfectly straight; they still only pin the slope this well
+	const slopeError = Math.max(fit.slopeError, QUANTUM / (spanHours * Math.sqrt(recent.length)))
+	const meanError = Math.max(fit.meanError, QUANTUM / Math.sqrt(12 * recent.length))
+	// base = mean + slope * (tau - xMean), and the mean and slope of a least squares fit are independent
+	const base = fit.mean + fit.slope * (tauHours - fit.xMean)
+	const statVariance = meanError ** 2 + ((tauHours - fit.xMean) * slopeError) ** 2
+	const tauTerm = Math.abs(tauHours * fit.slope) / 2
 
 	return {
-		base: level + extrapolation,
-		sigma: Math.min(MAX_SIGMA, Math.max(MIN_SIGMA, sigma)),
+		base,
+		sigma: clampSigma(Math.sqrt(statVariance + tauTerm ** 2)),
+		statVariance,
+		tauTerm,
+		slope: fit.slope,
 		time: end,
-		tauHours,
-		source: Math.abs(slope) < 0.1 ? 'level' : 'slope'
+		paused: 0,
+		source: Math.abs(fit.slope) < 0.1 ? 'level' : 'slope'
 	}
 }
 
 /**
- * Heat, cool or rest, from where the room settles compared with the target. margin is how far the room may sit from
- * the target before Climate React starts the AC (the restart drift).
+ * Whether an estimate is recent enough to use; time the AC spent running in its direction does not count (it stops
+ * new estimates from forming, and does not make the old one wrong)
  * @param   {BaseEstimate}  estimate
- * @param   {number}        target
- * @param   {number}        margin
+ * @param   {number}        now
+ * @returns {boolean}
+ */
+export function isFresh(estimate, now) {
+	return now - estimate.time - (estimate.paused ?? 0) <= FRESH_MILLISECONDS
+}
+
+/**
+ * Inverse-variance combination of estimates, on their level and slope noise only; the tau term is shared by all, so
+ * it is added back in full rather than averaged down
+ * @param   {BaseEstimate[]}  estimates
+ * @returns {null|BaseEstimate}
+ */
+export function combineEstimates(estimates) {
+	if (!estimates.length) {
+		return null
+	}
+
+	if (estimates.length === 1) {
+		return estimates[0]
+	}
+
+	let weights = 0
+	let base = 0
+	let tauSquared = 0
+
+	for (const estimate of estimates) {
+		const weight = 1 / Math.max(estimate.statVariance, 1e-4)
+
+		weights += weight
+		base += weight * estimate.base
+		tauSquared += weight * estimate.tauTerm ** 2
+	}
+
+	const statVariance = 1 / weights
+	const tauTerm = Math.sqrt(tauSquared / weights)
+	const latest = estimates.reduce((last, estimate) => {
+		return estimate.time > last.time ? estimate : last
+	})
+
+	return {
+		base: base / weights,
+		sigma: clampSigma(Math.sqrt(statVariance + tauTerm ** 2)),
+		statVariance,
+		tauTerm,
+		slope: latest.slope,
+		time: latest.time,
+		paused: 0,
+		source: 'combined'
+	}
+}
+
+/**
+ * Heat, cool or rest, from where the room settles compared with the target. band is how far the room may sit from the
+ * target without the AC (the restart drift, at least half a degree).
+ * @param   {{base: number, sigma: number}}  estimate
+ * @param   {number}                         target
+ * @param   {number}                         band
  * @returns {'HEAT'|'COOL'|'OFF'|'UNSURE'}
  */
-export function decide(estimate, target, margin) {
+export function decide(estimate, target, band) {
 	const low = estimate.base - estimate.sigma
 	const high = estimate.base + estimate.sigma
 
-	if (high < target - margin) {
+	if (high < target - band) {
 		return 'HEAT'
 	}
 
-	if (low > target + margin) {
+	if (low > target + band) {
 		return 'COOL'
 	}
 
-	if (low >= target - margin && high <= target + margin) {
+	if (low >= target - band && high <= target + band) {
 		return 'OFF'
 	}
 
