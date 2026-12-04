@@ -1084,7 +1084,11 @@ function wantedState(memory, observation, settings, ctx, ruleForce, now, events)
 			return true
 		}
 
-		if (!startAllowed(memory, mode, now)) {
+		// Switching an AC that runs in the other mode ends that run now: the gap applies from here
+		const switching = reported.on && reported.mode === opposite(mode)
+		const userSince = memory.lastUserTransition !== null && memory.lastUserTransition >= now
+
+		if (!startAllowed(memory, mode, now) || (switching && !userSince)) {
 			events.push({
 				type: 'gap',
 				reason: `no start in ${mode} within an hour of a run in ${opposite(mode)}`

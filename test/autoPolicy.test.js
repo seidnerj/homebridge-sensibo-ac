@@ -1077,3 +1077,41 @@ test('review 6: no start and no force after a user Active off', () => {
 		assert.equal(entry.wanted.force, null)
 	}
 })
+
+test('the gap: switching an AC that runs the other way is a start right after that run ends', () => {
+	const memory = memoryWith({
+		phase: 'ARMED',
+		direction: 'COOL'
+	})
+	const heating = {
+		on: true,
+		mode: 'HEAT'
+	}
+	const blocked = step(memory, observation(NOW, {
+		room: 26,
+		reported: heating
+	}), settings, NOW)
+
+	assert.deepEqual(blocked.wanted.ac, {
+		on: false,
+		mode: null
+	})
+
+	// A user transition in the same refresh lifts the gap
+	const user = step(memory, observation(NOW, {
+		room: 26,
+		reported: heating,
+		userTransition: true
+	}), settings, NOW)
+
+	assert.deepEqual(user.wanted.ac, {
+		on: true,
+		mode: 'COOL'
+	})
+
+	// Once off, the hour runs from that end
+	const next = step(blocked.memory, observation(NOW + READING, { room: 26 }), settings, NOW + READING)
+
+	assert.equal(next.memory.lastRunEnd.HEAT, NOW + READING)
+	assert.equal(next.wanted.ac.on, false)
+})
