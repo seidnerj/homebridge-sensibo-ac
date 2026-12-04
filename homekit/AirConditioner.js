@@ -274,11 +274,16 @@ class AirConditioner extends SensiboAccessory {
 			return
 		}
 
-		// this.log.easyDebug(`${this.name} - Calculated TargetHeaterCoolerState validValues: ${validModes.forEach(mode => {
-		// 	return this.stateManager.characteristicToMode(mode)
-		// })}`)
-		// TODO: use a helper function to return names for the mode numbers
-		this.log.easyDebug(`${this.name} - Calculated TargetHeaterCoolerState validValues: ${validModes}`)
+		const modeNames = {
+			[Characteristic.TargetHeaterCoolerState.AUTO]: 'AUTO',
+			[Characteristic.TargetHeaterCoolerState.COOL]: 'COOL',
+			[Characteristic.TargetHeaterCoolerState.HEAT]: 'HEAT'
+		}
+
+		// At info level, so the log shows which modes HomeKit was offered without debug mode
+		this.log.info(`${this.name} - HomeKit modes: ${validModes.map(mode => {
+			return modeNames[mode]
+		}).join(', ')}`)
 
 		// Below is specific logic to change TargetHeaterCoolerState and prevent warnings when its current value is not
 		// in the list of valid modes

@@ -6,8 +6,9 @@ import * as hap from 'hap-nodejs'
 import {
 	driftSlope, historicalDriftSlope, nextDirection
 } from '../homekit/AutoClimateReact.js'
+import AirConditioner from '../homekit/AirConditioner.js'
 import {
-	callsTo, homeKitGet, homeKitSet, makeAirConditioner, pressMode, settle
+	acDevice, callsTo, fakePlatform, homeKitGet, homeKitSet, makeAirConditioner, pressMode, settle
 } from './helpers.js'
 
 const {
@@ -400,6 +401,20 @@ describe('climateReactAsAuto integration', () => {
 })
 
 describe('climateReactAsAuto in v3', () => {
+	test('logs the HomeKit modes it advertises, by name', () => {
+		const platform = fakePlatform({ climateReactAsAuto: true })
+		const lines = []
+
+		platform.log.info = line => {
+			lines.push(line)
+		}
+		new AirConditioner(acDevice({}), platform)
+
+		assert.ok(lines.some(line => {
+			return /HomeKit modes: COOL, HEAT, AUTO$/.test(line)
+		}), lines.join('\n'))
+	})
+
 	test('IDLE, with the HeaterCooler still on, while Climate React as auto holds the AC off', async () => {
 		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
 
