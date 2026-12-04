@@ -13,7 +13,7 @@ import {
 } from './helpers.js'
 
 const {
-	Active, CurrentHeaterCoolerState, HeatingThresholdTemperature, TargetHeaterCoolerState
+	Active, CoolingThresholdTemperature, CurrentHeaterCoolerState, HeatingThresholdTemperature, TargetHeaterCoolerState
 } = hap.Characteristic
 const MINUTE = 60 * 1000
 const NOW = Date.parse('2026-09-01T12:00:00Z')
@@ -392,6 +392,41 @@ describe('climateReactAsAuto integration', () => {
 		assert.equal(ac.state.targetTemperature, 22)
 		assert.equal(await homeKitGet(ac, 'HeatingThresholdTemperature'), 21)
 		assert.equal(ac.HeaterCoolerService.getCharacteristic(HeatingThresholdTemperature).value, 21)
+	})
+
+	test('Home writing both handles keeps a 2-degree window: the moved handle slides it', async () => {
+		const { ac } = autoAc(1, {})
+		const service = ac.HeaterCoolerService
+
+		await pressMode(ac, TargetHeaterCoolerState.AUTO)
+		await settle()
+		ac.autoClimateReact.setTarget(22)
+		ac.updateHeaterCoolerTarget()
+		// the cool-to handle dragged from 23 to 25; Home sends the unchanged heat-to along with it
+		service.getCharacteristic(HeatingThresholdTemperature).setValue(21)
+		service.getCharacteristic(CoolingThresholdTemperature).setValue(25)
+		await settle()
+
+		assert.equal(ac.autoClimateReact.state.target, 24)
+		assert.equal(service.getCharacteristic(HeatingThresholdTemperature).value, 23)
+		assert.equal(service.getCharacteristic(CoolingThresholdTemperature).value, 25)
+	})
+
+	test('both handles moving together set the target to their middle', async () => {
+		const { ac } = autoAc(1, {})
+		const service = ac.HeaterCoolerService
+
+		await pressMode(ac, TargetHeaterCoolerState.AUTO)
+		await settle()
+		ac.autoClimateReact.setTarget(22)
+		ac.updateHeaterCoolerTarget()
+		service.getCharacteristic(HeatingThresholdTemperature).setValue(25)
+		service.getCharacteristic(CoolingThresholdTemperature).setValue(25)
+		await settle()
+
+		assert.equal(ac.autoClimateReact.state.target, 25)
+		assert.equal(service.getCharacteristic(HeatingThresholdTemperature).value, 24)
+		assert.equal(service.getCharacteristic(CoolingThresholdTemperature).value, 26)
 	})
 
 	test('manual COOL/HEAT pin the direction and run through Climate React', async () => {

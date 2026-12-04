@@ -597,8 +597,7 @@ export default (device, platform) => {
 				// In Climate React as auto, AUTO shows its target as a window: either handle slides it. COOL/HEAT targets
 				// become the target AUTO resumes from.
 				if (device.autoClimateReact && lastMode === 'AUTO') {
-					device.autoClimateReact.setCoolTo(targetTemp)
-					device.updateHeaterCoolerTarget()
+					device.autoClimateReact.writeHandle('coolTo', targetTemp, device.HeaterCoolerService.getCharacteristic(Characteristic.CoolingThresholdTemperature).value)
 				} else {
 					device.autoClimateReact?.setTarget(targetTemp)
 					device.state.targetTemperature = targetTemp
@@ -627,8 +626,7 @@ export default (device, platform) => {
 				// In Climate React as auto, AUTO shows its target as a window: either handle slides it. COOL/HEAT targets
 				// become the target AUTO resumes from.
 				if (device.autoClimateReact && lastMode === 'AUTO') {
-					device.autoClimateReact.setHeatTo(targetTemp)
-					device.updateHeaterCoolerTarget()
+					device.autoClimateReact.writeHandle('heatTo', targetTemp, device.HeaterCoolerService.getCharacteristic(Characteristic.HeatingThresholdTemperature).value)
 				} else {
 					device.autoClimateReact?.setTarget(targetTemp)
 					device.state.targetTemperature = targetTemp

@@ -324,6 +324,49 @@ export default class AutoClimateReact {
 		this.setTarget(heatTo + this.halfWindow)
 	}
 
+	/**
+	 * A handle written from HomeKit in AUTO. Home sends both handles even when only one moved, so the writes of one
+	 * request are taken together: the handle that moved slides the window, and both moving (e.g. Siri) sets the
+	 * target to their middle. The window is pushed back after HAP has stored the written values, which would
+	 * otherwise overwrite it.
+	 * @param {'heatTo'|'coolTo'} handle
+	 * @param {number} value
+	 * @param {number} shown  what HomeKit showed for this handle before the write
+	 */
+	writeHandle(handle, value, shown) {
+		this.pendingHandles ??= {}
+
+		if (Math.abs(value - shown) > 0.01) {
+			this.pendingHandles[handle] = value
+		}
+
+		if (this.pendingHandlesFlush) {
+			return
+		}
+
+		this.pendingHandlesFlush = true
+		setImmediate(() => {
+			const {
+				heatTo, coolTo
+			} = this.pendingHandles
+
+			this.pendingHandles = {}
+			this.pendingHandlesFlush = false
+
+			if (heatTo !== undefined && coolTo !== undefined) {
+				this.platform.log.info(`${this.device.name} - Auto: window set to ${heatTo}-${coolTo}, target ${(heatTo + coolTo) / 2}`)
+				this.setTarget((heatTo + coolTo) / 2)
+			} else if (coolTo !== undefined) {
+				this.setCoolTo(coolTo)
+			} else if (heatTo !== undefined) {
+				this.setHeatTo(heatTo)
+			}
+
+			this.apply()
+			this.device.updateHeaterCoolerTarget()
+		})
+	}
+
 	async enterAuto() {
 		this.state.active = true
 		this.state.auto = true
