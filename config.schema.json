@@ -307,7 +307,7 @@
 				"items": {
 					"type": "object",
 					"properties": {
-						"room": { "title": "Room name or device ID", "type": "string" },
+						"room": { "title": "Room name or device ID", "type": "string", "required": true },
 						"temperatureRanges": {
 							"type": "object",
 							"properties": {

@@ -195,6 +195,14 @@ export default class AutoClimateReact {
 
 		this.state.target = this.clampTarget(this.state.target)
 
+		const {
+			COOL, HEAT
+		} = device.temperatureRanges ?? {}
+
+		if (COOL && HEAT && HEAT.bounds.minValue + this.halfWindow > COOL.bounds.maxValue - this.halfWindow) {
+			platform.log.warn(`${device.name} - Auto: the COOL and HEAT ranges leave no target for AUTO's window, targets are not limited`)
+		}
+
 		/** @type {null|Promise<null|number>} */
 		this.historyLookup = null
 		/** @type {null|number} */
@@ -263,7 +271,8 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * The nearest target whose window fits the ranges HomeKit shows: heat-to within HEAT's, cool-to within COOL's
+	 * The nearest target the AC accepts (a whole degree in its unit) whose window fits the ranges HomeKit shows:
+	 * heat-to within HEAT's, cool-to within COOL's, and the target itself within both
 	 * @param {number} target
 	 * @returns {number}
 	 */
@@ -271,14 +280,16 @@ export default class AutoClimateReact {
 		const {
 			COOL, HEAT
 		} = this.device.temperatureRanges ?? {}
-		const low = Math.max((HEAT?.bounds.minValue ?? -Infinity) + this.halfWindow, (COOL?.bounds.minValue ?? -Infinity) - this.halfWindow)
-		const high = Math.min((COOL?.bounds.maxValue ?? Infinity) - this.halfWindow, (HEAT?.bounds.maxValue ?? Infinity) + this.halfWindow)
+		// Whole degrees, so the AC reports back exactly the stored target (see onRefresh)
+		const snapped = this.device.usesFahrenheit ? (Math.round(target * 1.8 + 32) - 32) / 1.8 : Math.round(target)
+		const low = Math.max((HEAT?.bounds.minValue ?? -Infinity) + this.halfWindow, COOL?.bounds.minValue ?? -Infinity)
+		const high = Math.min((COOL?.bounds.maxValue ?? Infinity) - this.halfWindow, HEAT?.bounds.maxValue ?? Infinity)
 
 		if (low > high) {
-			return target
+			return snapped
 		}
 
-		return Math.min(Math.max(target, low), high)
+		return Math.min(Math.max(snapped, low), high)
 	}
 
 	/**
@@ -287,8 +298,8 @@ export default class AutoClimateReact {
 	setTarget(target) {
 		const clamped = this.clampTarget(target)
 
-		if (clamped !== target) {
-			this.platform.log.info(`${this.device.name} - Auto: target ${target} moved to ${clamped} to stay within the supported temperatures`)
+		if (Math.abs(clamped - target) > 0.01) {
+			this.platform.log.easyDebug(`${this.device.name} - Auto: target ${target} moved to ${clamped} to stay within the supported temperatures`)
 		}
 
 		this.state.target = clamped

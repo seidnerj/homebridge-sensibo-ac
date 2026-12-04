@@ -304,6 +304,35 @@ describe('climateReactAsAuto integration', () => {
 		assert.equal(auto.state.target, 17)
 	})
 
+	test('the AUTO target stays inside both modes, not just the window', () => {
+		const { ac } = makeAirConditioner({
+			climateReactAsAuto: true,
+			temperatureRanges: {
+				COOL: parseRangeList(['[18,32]'], 'x'),
+				HEAT: parseRangeList(['[10,30]'], 'x')
+			}
+		}, {})
+		const auto = ac.autoClimateReact
+
+		auto.setTarget(17)
+		assert.equal(auto.state.target, 18)
+		auto.setTarget(31)
+		assert.equal(auto.state.target, 30)
+	})
+
+	test('a Fahrenheit AUTO target lands on a whole Fahrenheit degree', () => {
+		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {
+			temperatureUnit: 'F',
+			targetTemperature: 75
+		}, { temperatureUnit: 'F' })
+		const auto = ac.autoClimateReact
+
+		auto.setCoolTo(22.2)
+		const fahrenheit = auto.state.target * 1.8 + 32
+
+		assert.ok(Math.abs(fahrenheit - Math.round(fahrenheit)) < 1e-9)
+	})
+
 	test('a stored AUTO target outside the configured ranges is clamped on start', () => {
 		const { ac } = makeAirConditioner({
 			climateReactAsAuto: true,

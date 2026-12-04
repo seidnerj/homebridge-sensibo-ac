@@ -273,3 +273,56 @@ test('devices entries that match no AC are reported', () => {
 		room: { name: 'Study' }
 	}]), ['Studdy'])
 })
+
+test('Sensibo lists join on their own step, and the native list is used', () => {
+	assert.deepEqual(rangesFromSensiboValues([16, 16.5, 17, 17.5, 18], 'C').map(formatRange), ['[16,18]'])
+
+	const device = sensiboDevice({
+		cool: null,
+		heat: null
+	})
+
+	device.temperatureUnit = 'F'
+	device.remoteCapabilities.modes.cool.temperatures = {
+		C: {
+			isNative: true,
+			values: values(16, 30)
+		},
+		F: {
+			isNative: false,
+			values: [61, 63, 64, 66, 68, 70, 72, 73, 75, 77, 79, 81, 82, 84, 86]
+		}
+	}
+
+	const log = recordingLog()
+	const resolved = resolveTemperatureRanges(platformWith({}), device, log)
+
+	assert.deepEqual(resolved.COOL.ranges.map(formatRange), ['[16,30]'])
+	assert.deepEqual(log.warnings, [])
+})
+
+test('a device ID entry wins over a room name entry', () => {
+	const resolved = resolveTemperatureRanges(platformWith({}, [{
+		room: 'Study',
+		ranges: { HEAT: parseRangeList(['[18,30]'], 'x') }
+	}, {
+		room: 'pod1',
+		ranges: { HEAT: parseRangeList(['[19,30]'], 'x') }
+	}]), sensiboDevice({
+		cool: values(16, 30),
+		heat: values(16, 30)
+	}), recordingLog())
+
+	assert.equal(resolved.HEAT.bounds.minValue, 19)
+})
+
+test('a range touching the published one at an excluded end is reported', () => {
+	const log = recordingLog()
+
+	resolveTemperatureRanges(platformWith({ HEAT: parseRangeList(['[16,20)', '(20,30]'], 'x') }), sensiboDevice({
+		cool: values(16, 30),
+		heat: values(16, 30)
+	}), log)
+
+	assert.deepEqual(log.warnings, ['Study AC - HEAT: [16,20) not offered in HomeKit, only (20,30]'])
+})

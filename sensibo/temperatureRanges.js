@@ -97,7 +97,8 @@ function same(value, other) {
 }
 
 /**
- * Sensibo's per-mode temperature list as closed ranges in Celsius: values one step apart (1 in their unit) join up
+ * Sensibo's per-mode temperature list as closed ranges in Celsius: values one step apart join up, the step being the
+ * smallest gap in the list (1, or 0.5 on ACs with half degrees)
  * @param   {number[]}    values  the temperatures Sensibo lists for a mode
  * @param   {'C'|'F'}     unit
  * @returns {import('../types.js').Range[]}
@@ -113,12 +114,15 @@ export function rangesFromSensiboValues(values, unit) {
 	const sorted = [...new Set(values)].sort((a, b) => {
 		return a - b
 	})
+	const step = Math.min(...sorted.slice(1).map((value, i) => {
+		return value - sorted[i]
+	}))
 	/** @type {import('../types.js').Range[]} */
 	const ranges = []
 	let start = 0
 
 	for (let i = 1; i <= sorted.length; i++) {
-		if (i === sorted.length || !same(sorted[i] - sorted[i - 1], 1)) {
+		if (i === sorted.length || !same(sorted[i] - sorted[i - 1], step)) {
 			ranges.push({
 				low: toCelsius(sorted[start]),
 				lowClosed: true,
@@ -214,18 +218,21 @@ export function homeKitBounds(range, usesFahrenheit) {
  */
 function sensiboRanges(device, mode) {
 	const temperatures = device.remoteCapabilities?.modes?.[mode.toLowerCase()]?.temperatures
+	// The AC's native list: the other unit's list is converted from it and skips values (61, 63, 64, 66 °F...)
 	/** @type {('C'|'F')[]} */
-	const units = device.temperatureUnit === 'F' ? ['F', 'C'] : ['C', 'F']
-	const unit = units.find(candidate => {
+	const units = /** @type {('C'|'F')[]} */ (['C', 'F']).filter(candidate => {
 		return temperatures?.[candidate]?.values?.length
 	})
+	const unit = units.find(candidate => {
+		return temperatures[candidate].isNative
+	}) ?? units[0]
 
 	return unit ? rangesFromSensiboValues(temperatures[unit].values, unit) : []
 }
 
 /**
  * The supported COOL and HEAT ranges of one AC and what HomeKit shows of them. Each mode takes the AC's own entry
- * under `devices` (matched by room name or device ID), then the global setting, then Sensibo's list. A mode with
+ * under `devices` (matched by device ID, else room name), then the global setting, then Sensibo's list. A mode with
  * none of these is left out.
  * @param   {Object}  platform  reads temperatureRanges and deviceTemperatureRanges
  * @param   {Object}  device    the Sensibo device
@@ -236,8 +243,11 @@ export function resolveTemperatureRanges(platform, device, log) {
 	const roomName = device.room?.name ?? device.roomName
 	const name = `${roomName} AC`
 	const usesFahrenheit = device.temperatureUnit === 'F'
+	// A device ID entry wins over a room name entry, since two ACs can share a room name
 	const entry = platform.deviceTemperatureRanges.find(candidate => {
-		return candidate.room === roomName || candidate.room === device.id
+		return candidate.room === device.id
+	}) ?? platform.deviceTemperatureRanges.find(candidate => {
+		return candidate.room === roomName
 	})
 	/** @type {{COOL?: import('../types.js').ResolvedRanges, HEAT?: import('../types.js').ResolvedRanges}} */
 	const resolved = {}
@@ -270,7 +280,7 @@ export function resolveTemperatureRanges(platform, device, log) {
 		}
 
 		const hidden = ranges.filter(range => {
-			return range.high < published.low || range.low > published.high
+			return range.low < published.low || range.high > published.high
 		})
 
 		if (hidden.length) {
