@@ -320,11 +320,12 @@ test('rule 2: with no estimate ARMED keeps d, unless the room guard says reverse
 	assert.equal(target.wanted.climateReact.high, 21)
 	assert.equal(target.wanted.ac.on, false)
 
-	// The room rising past 21.5 (center 20 + band 0.5 + 1) with the AC off: the guard reverses to COOL
+	// The room rising past 22 (center 20 + HEAT's overshoot 1 + 1) with the AC off for 30 minutes: the guard reverses
+	// to COOL
 	const rising = run(memoryWith({
 		phase: 'ARMED',
 		direction: 'HEAT'
-	}), NOW - 15 * MINUTE, NOW, time => {
+	}), NOW - 30 * MINUTE, NOW, time => {
 		return {
 			target: time === NOW ? 20 : 25,
 			room: 22 + (time - NOW + 15 * MINUTE) / HOUR,
@@ -617,11 +618,11 @@ function ramp(start, slope, from) {
 }
 
 test('rule 6: the room guard reverses ARMED at once when the room is well past the other side, the AC off, moving away', () => {
-	const room = ramp(26, 1, NOW - 20 * MINUTE)
+	const room = ramp(26.6, 1, NOW - 40 * MINUTE)
 	const result = run(memoryWith({
 		phase: 'ARMED',
 		direction: 'HEAT'
-	}), NOW - 20 * MINUTE, NOW + 20 * MINUTE, time => {
+	}), NOW - 40 * MINUTE, NOW + 40 * MINUTE, time => {
 		return { room: room(time) }
 	}, settings)
 	const switched = result.history.find(entry => {
@@ -629,14 +630,17 @@ test('rule 6: the room guard reverses ARMED at once when the room is well past t
 	})
 
 	assert.ok(switched)
-	// 26.5 is center + band + 1
-	assert.ok(room(switched.time) > 26.5 && room(switched.time) < 26.6 + 0.1, `room ${room(switched.time)}`)
+	assert.equal(switched.events.find(event => {
+		return event.type === 'phase'
+	}).reason, 'room guard')
+	// In ARMED(HEAT) the reach is 1 past HEAT's stop: 25 + 1 + 1
+	assert.ok(room(switched.time) > 27 && room(switched.time) < 27.1, `room ${room(switched.time)}`)
 
 	// Not while the AC runs
 	const running = run(memoryWith({
 		phase: 'ARMED',
 		direction: 'HEAT'
-	}), NOW - 20 * MINUTE, NOW + 10 * MINUTE, time => {
+	}), NOW - 40 * MINUTE, NOW + 40 * MINUTE, time => {
 		return {
 			room: room(time),
 			reported: {
@@ -648,7 +652,7 @@ test('rule 6: the room guard reverses ARMED at once when the room is well past t
 
 	assert.equal(running.memory.direction, 'HEAT')
 
-	// REST: either side
+	// REST: either side, band + 1 = 1.5 from the center
 	const falling = ramp(24, -1, NOW - 20 * MINUTE)
 	const rest = run(memoryWith({ phase: 'REST' }), NOW - 20 * MINUTE, NOW + 20 * MINUTE, time => {
 		return { room: falling(time) }
@@ -656,6 +660,60 @@ test('rule 6: the room guard reverses ARMED at once when the room is well past t
 
 	assert.equal(rest.memory.phase, 'ARMED')
 	assert.equal(rest.memory.direction, 'HEAT')
+})
+
+test('rule 6: the room guard reads only AC-off readings from 10 minutes after the stop, and stays quiet after a run', () => {
+	// Rising with the AC off, but it stopped only 20 minutes ago: the 15 minute window starts 5 minutes after the stop
+	const room = ramp(27, 1, NOW - 20 * MINUTE)
+	const early = run(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		offSince: NOW - 20 * MINUTE
+	}), NOW - 20 * MINUTE, NOW, time => {
+		return { room: room(time) }
+	}, settings)
+
+	assert.equal(early.memory.direction, 'HEAT')
+
+	// A HEAT run ended 30 minutes ago and the room keeps rising: still the run (or a stop that never reached the AC)
+	const afterRun = run(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		offSince: NOW - 30 * MINUTE,
+		lastStop: {
+			mode: 'HEAT',
+			time: NOW - 30 * MINUTE,
+			temperature: 26
+		}
+	}), NOW - 30 * MINUTE, NOW + 40 * MINUTE, time => {
+		return { room: ramp(27, 1, NOW - 30 * MINUTE)(time) }
+	}, settings)
+	const guarded = afterRun.history.filter(entry => {
+		return entry.events.some(event => {
+			return event.reason === 'room guard'
+		})
+	})
+
+	assert.ok(guarded.every(entry => {
+		return entry.time >= NOW + 30 * MINUTE - READING
+	}), `guard at ${guarded.map(entry => {
+		return (entry.time - NOW) / MINUTE
+	})} min`)
+
+	// The same room with no run before it: the guard fires as soon as it has its 15 minutes
+	const noRun = run(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		offSince: NOW - 30 * MINUTE
+	}), NOW - 30 * MINUTE, NOW, time => {
+		return { room: ramp(27, 1, NOW - 30 * MINUTE)(time) }
+	}, settings)
+
+	assert.ok(noRun.history.some(entry => {
+		return entry.events.some(event => {
+			return event.reason === 'room guard'
+		})
+	}))
 })
 
 /**
@@ -795,7 +853,8 @@ test('rule 9: UNDECIDED takes a fresh estimate at once, UNSURE its lean, and wit
 	const cases = [
 		[estimate(28, 0.3, NOW), 25, 'ARMED', 'COOL'],
 		[estimate(25, 0.2, NOW), 25, 'REST', null],
-		[estimate(25.3, 0.6, NOW), 25, 'ARMED', 'COOL'],
+		[estimate(25.3, 0.6, NOW), 25, 'REST', null],
+		[estimate(25.6, 0.6, NOW), 25, 'ARMED', 'COOL'],
 		[null, 22, 'ARMED', 'HEAT'],
 		[null, 26.5, 'ARMED', 'COOL'],
 		[null, 25.5, 'UNDECIDED', null]
@@ -927,7 +986,7 @@ test('the estimator forms an estimate 25 minutes into an AC-off stretch and AUTO
 	assert.ok(JSON.stringify(result.memory).length < 20000)
 })
 
-test('missed stop: Sensibo reports off but the room keeps going past the last stop, so off is forced, at most every 15 min', () => {
+test('missed stop: within 20 minutes of a stop, the room 0.5 past the stop threshold and moving away forces off once', () => {
 	const room = ramp(24, -3, NOW)
 	const result = run(memoryWith({
 		phase: 'ARMED',
@@ -945,9 +1004,27 @@ test('missed stop: Sensibo reports off but the room keeps going past the last st
 		return entry.wanted.force === 'off'
 	})
 
-	assert.ok(forced.length >= 2, `forced ${forced.length}`)
-	assert.ok(room(forced[0].time) <= 23)
-	assert.ok(forced[1].time - forced[0].time >= 15 * MINUTE)
+	// COOL stops at 24: past 23.5, ten minutes in; the next chance is 15 minutes later, outside the 20 minute window
+	assert.equal(forced.length, 1, `forced ${forced.length}`)
+	assert.ok(room(forced[0].time) < 23.5)
+	assert.ok(forced[0].time - NOW <= 20 * MINUTE)
+
+	// A sun or cooking drift hours after a stop is not a missed stop
+	const later = run(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		lastStop: {
+			mode: 'HEAT',
+			time: NOW - 2 * HOUR,
+			temperature: 26
+		}
+	}), NOW, NOW + 30 * MINUTE, time => {
+		return { room: ramp(26.5, 3, NOW)(time) }
+	}, settings)
+
+	assert.ok(later.history.every(entry => {
+		return entry.wanted.force === null
+	}))
 })
 
 test('missed start: on for 15 minutes with no progress forces the start once', () => {
@@ -969,11 +1046,32 @@ test('missed start: on for 15 minutes with no progress forces the start once', (
 
 	assert.equal(forced.length, 1)
 	assert.ok(forced[0].time - NOW >= 15 * MINUTE)
+
+	// Starved: another pod runs the other way, so the outdoor unit gives this one nothing
+	const starved = run(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT'
+	}), NOW, NOW + 30 * MINUTE, () => {
+		return {
+			room: 24.8,
+			reported: {
+				on: true,
+				mode: 'HEAT'
+			},
+			otherPods: [{
+				on: true,
+				mode: 'COOL',
+				climateReact: null
+			}]
+		}
+	}, settings)
+
+	assert.ok(starved.history.every(entry => {
+		return entry.wanted.force === null
+	}))
 })
 
-// Design finding: rule 5 needs a HEAT estimate (15 min cadence over a 30 min window) and then 30 min of sustain, so the
-// correction lands 60.5 min after the pulse ends (85 min after the wrong flip)
-test('review 6: a wrong ARMED direction after a cooking pulse (base 15) is corrected within 60 minutes', { todo: 'design: estimate cadence + 30 min window + 30 min sustain exceed 60 min' }, () => {
+test('review 6: a wrong ARMED direction after a cooking pulse (base 15) is corrected within 60 minutes', () => {
 	// Heating at base 15; the oven drives the room up to 28.5 with the AC off (the last heat cycle just ended), then
 	// the room falls back toward 15 on its own
 	const pulseStart = NOW
