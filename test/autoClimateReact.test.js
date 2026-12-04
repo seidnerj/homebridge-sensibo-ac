@@ -766,6 +766,74 @@ describe('climateReactAsAuto integration', () => {
 		assert.equal(sends(), before + 2)
 	})
 
+	test('after 30 minutes of refused Climate React, HomeKit shows the target Sensibo has and sending stops', async () => {
+		const {
+			ac, calls
+		} = makeAirConditioner({
+			climateReactAsAuto: true,
+			climateReactRestartDrift: 0
+		}, {
+			on: false,
+			mode: 'heat',
+			targetTemperature: 24
+		})
+		const auto = ac.autoClimateReact
+		const warnings = []
+		const sends = () => {
+			return callsTo(calls, 'setDeviceClimateReactState').length
+		}
+		const refuse = () => {
+			ac.state.update({
+				smartMode: {
+					...ac.state.smartMode,
+					lowTemperatureThreshold: 26,
+					highTemperatureThreshold: 27
+				}
+			})
+		}
+
+		auto.platform.log.warn = message => {
+			warnings.push(message)
+		}
+		Object.assign(auto.state, {
+			active: true,
+			auto: true,
+			direction: 'HEAT',
+			target: 24
+		})
+		auto.apply()
+		await flushCommands()
+
+		const before = sends()
+
+		// Sensibo keeps the thresholds of a target of 26 through every refresh
+		for (let minute = 0; minute < 30; minute += 1.5) {
+			refuse()
+			auto.onRefresh()
+			await flushCommands()
+			mock.timers.tick(1.5 * MINUTE)
+		}
+
+		assert.equal(sends() - before, 10)
+		refuse()
+		auto.onRefresh()
+		await flushCommands()
+
+		assert.equal(auto.state.target, 26)
+		assert.equal(ac.state.targetTemperature, 26)
+		assert.equal(ac.HeaterCoolerService.getCharacteristic(HeatingThresholdTemperature).value, 26)
+		assert.equal(warnings.length, 1)
+		assert.match(warnings[0], /stopped sending it and showing its target 26/)
+
+		// a new target from HomeKit tries again
+		const afterGivingUp = sends()
+
+		auto.setTarget(23)
+		auto.apply()
+		await flushCommands()
+		assert.ok(sends() > afterGivingUp)
+	})
+
 	test('matching Climate React is not sent again on refresh', async () => {
 		const {
 			ac, calls

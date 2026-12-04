@@ -10,10 +10,9 @@ const MIN_SLOPE_PER_HOUR = 0.4
 // How often a failed Sensibo history read is tried again
 const HISTORY_RETRY_MILLISECONDS = 5 * 60 * 1000
 // Climate React settings that Sensibo does not have (a send failed, e.g. during a 429 outage) are sent again this often,
-// and after RESEND_TRIES tries only every RESEND_SLOW_MILLISECONDS
+// for at most RESEND_GIVE_UP_MILLISECONDS; then HomeKit is moved back to what Sensibo has
 const RESEND_MILLISECONDS = 3 * 60 * 1000
-const RESEND_SLOW_MILLISECONDS = 15 * 60 * 1000
-const RESEND_TRIES = 3
+const RESEND_GIVE_UP_MILLISECONDS = 30 * 60 * 1000
 
 /**
  * Least-squares slope of the samples, in degrees per hour
@@ -235,8 +234,15 @@ export default class AutoClimateReact {
 		this.offSince = null
 		/** @type {{time: number, value: number}[]} */
 		this.samples = []
+		this.resetClimateReactResend()
+	}
+
+	resetClimateReactResend() {
 		this.lastClimateReactResend = 0
 		this.climateReactResends = 0
+		/** @type {null|number} */
+		this.climateReactMismatchSince = null
+		this.climateReactGaveUp = false
 	}
 
 	get acState() {
@@ -341,6 +347,8 @@ export default class AutoClimateReact {
 		}
 
 		this.state.target = clamped
+		// A new target gets a fresh 30 minutes of re-sends
+		this.resetClimateReactResend()
 		this.save()
 	}
 
@@ -572,14 +580,24 @@ export default class AutoClimateReact {
 		const mismatch = this.climateReactEnabled() ? this.climateReactMismatch() : null
 
 		if (mismatch === null) {
-			this.climateReactResends = 0
+			this.resetClimateReactResend()
 
 			return
 		}
 
-		const wait = this.climateReactResends < RESEND_TRIES ? RESEND_MILLISECONDS : RESEND_SLOW_MILLISECONDS
+		if (this.climateReactGaveUp) {
+			return
+		}
 
-		if (now - this.lastClimateReactResend < wait) {
+		this.climateReactMismatchSince ??= now
+
+		if (now - this.climateReactMismatchSince >= RESEND_GIVE_UP_MILLISECONDS) {
+			this.giveUpClimateReact(mismatch)
+
+			return
+		}
+
+		if (now - this.lastClimateReactResend < RESEND_MILLISECONDS) {
 			return
 		}
 
@@ -594,6 +612,46 @@ export default class AutoClimateReact {
 		this.climateReactResends++
 		this.lastClimateReactResend = now
 		this.device.stateManager.updateClimateReact()
+	}
+
+	/**
+	 * Sensibo kept refusing the Climate React settings: stop sending them and show in HomeKit the target Sensibo's
+	 * thresholds stand for, so HomeKit matches what the AC actually does. A new target from HomeKit tries again.
+	 * @param {string} mismatch
+	 */
+	giveUpClimateReact(mismatch) {
+		const smartMode = this.acState.smartMode
+		const mode = this.state.auto ? this.state.direction : this.acState.mode
+		const platform = this.platform
+		const degree = this.device.usesFahrenheit ? 1.8 : 1
+		const offset = platform.climateReactAutoSetupOffset ?? 0
+		const sensiboTarget = !smartMode?.enabled || smartMode.lowTemperatureThreshold == null || smartMode.highTemperatureThreshold == null
+			? null
+			: mode === 'HEAT'
+				? smartMode.highTemperatureThreshold - degree * platform.climateReactOvershoot - offset
+				: smartMode.lowTemperatureThreshold + degree * platform.climateReactOvershoot - offset
+
+		this.climateReactGaveUp = true
+
+		if (sensiboTarget === null) {
+			platform.log.warn(`${this.device.name} - Auto: Sensibo did not take Climate React for 30 minutes (${mismatch}), stopped sending it`)
+
+			return
+		}
+
+		const target = Math.round(sensiboTarget * 100) / 100
+
+		platform.log.warn(`${this.device.name} - Auto: Sensibo did not take Climate React for 30 minutes (${mismatch}),`
+			+ ` stopped sending it and showing its target ${target} in HomeKit`)
+
+		if (this.state.auto) {
+			this.state.target = target
+			this.save()
+		}
+
+		// update() changes the plugin's copy without sending anything, and refreshes HomeKit
+		this.acState.update({ targetTemperature: target })
+		this.device.updateHeaterCoolerTarget()
 	}
 
 	/**
