@@ -280,31 +280,31 @@ describe('climateReactAsAuto integration', () => {
 		assert.equal(ac.state.active, false)
 	})
 
-	test('AUTO shows a fixed 2-degree window whose middle is the target', () => {
+	test('AUTO shows the target on both handles and switches direction one degree past it', async () => {
+		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
+		const auto = ac.autoClimateReact
+		const service = ac.HeaterCoolerService
+
+		await pressMode(ac, TargetHeaterCoolerState.AUTO)
+		await settle()
+		auto.setTarget(24)
+		ac.updateHeaterCoolerTarget()
+
+		assert.deepEqual([service.getCharacteristic(HeatingThresholdTemperature).value, service.getCharacteristic(CoolingThresholdTemperature).value], [24, 24])
+		assert.deepEqual([auto.heatBelow, auto.coolAbove], [23, 25])
+	})
+
+	test('an AUTO target outside the supported ranges is clamped', () => {
 		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
 		const auto = ac.autoClimateReact
 
-		assert.equal(auto.heatTo, auto.state.target - 1)
-		assert.equal(auto.coolTo, auto.state.target + 1)
-		auto.setCoolTo(22)
-		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [20, 21, 22])
-		auto.setHeatTo(23)
-		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [23, 24, 25])
+		auto.setTarget(10)
+		assert.equal(auto.state.target, 16)
+		auto.setTarget(31)
+		assert.equal(auto.state.target, 30)
 	})
 
-	test('an AUTO target whose window leaves the supported ranges is clamped', () => {
-		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
-		const auto = ac.autoClimateReact
-
-		auto.setTarget(16)
-		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [16, 17, 18])
-		auto.setCoolTo(31)
-		assert.deepEqual([auto.heatTo, auto.state.target, auto.coolTo], [28, 29, 30])
-		auto.setHeatTo(10)
-		assert.equal(auto.state.target, 17)
-	})
-
-	test('the AUTO target stays inside both modes, not just the window', () => {
+	test('the AUTO target stays inside both modes', () => {
 		const { ac } = makeAirConditioner({
 			climateReactAsAuto: true,
 			temperatureRanges: {
@@ -327,7 +327,7 @@ describe('climateReactAsAuto integration', () => {
 		}, { temperatureUnit: 'F' })
 		const auto = ac.autoClimateReact
 
-		auto.setCoolTo(22.2)
+		auto.setTarget(22.2)
 		const fahrenheit = auto.state.target * 1.8 + 32
 
 		assert.ok(Math.abs(fahrenheit - Math.round(fahrenheit)) < 1e-9)
@@ -339,17 +339,17 @@ describe('climateReactAsAuto integration', () => {
 			temperatureRanges: { HEAT: parseRangeList(['[20,30]'], 'x') }
 		}, { targetTemperature: 18 })
 
-		assert.equal(ac.autoClimateReact.state.target, 21)
+		assert.equal(ac.autoClimateReact.state.target, 20)
 	})
 
-	test('a Fahrenheit AC gets a 2-degree F window', () => {
+	test('a Fahrenheit AC switches direction one Fahrenheit degree past the target', () => {
 		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {
 			temperatureUnit: 'F',
 			targetTemperature: 75
 		}, { temperatureUnit: 'F' })
 		const auto = ac.autoClimateReact
 
-		assert.ok(Math.abs(auto.coolTo - auto.heatTo - 10 / 9) < 1e-9)
+		assert.ok(Math.abs(auto.coolAbove - auto.heatBelow - 10 / 9) < 1e-9)
 	})
 
 	test('setpoints saved by an older version become the window middle', () => {
@@ -380,7 +380,7 @@ describe('climateReactAsAuto integration', () => {
 		})
 	})
 
-	test('setting thresholds in AUTO moves the setpoints without touching the AC target directly', async () => {
+	test('setting a threshold in AUTO sets the target and shows it on the other handle', async () => {
 		const { ac } = autoAc(1, {})
 
 		await pressMode(ac, TargetHeaterCoolerState.AUTO)
@@ -388,13 +388,13 @@ describe('climateReactAsAuto integration', () => {
 		await homeKitSet(ac, 'CoolingThresholdTemperature', 23)
 		await settle()
 
-		assert.equal(ac.autoClimateReact.state.target, 22)
-		assert.equal(ac.state.targetTemperature, 22)
-		assert.equal(await homeKitGet(ac, 'HeatingThresholdTemperature'), 21)
-		assert.equal(ac.HeaterCoolerService.getCharacteristic(HeatingThresholdTemperature).value, 21)
+		assert.equal(ac.autoClimateReact.state.target, 23)
+		assert.equal(ac.state.targetTemperature, 23)
+		assert.equal(await homeKitGet(ac, 'HeatingThresholdTemperature'), 23)
+		assert.equal(ac.HeaterCoolerService.getCharacteristic(HeatingThresholdTemperature).value, 23)
 	})
 
-	test('Home writing both handles keeps a 2-degree window: the moved handle slides it', async () => {
+	test('Home writing both handles: the moved one sets the target, both show it', async () => {
 		const { ac } = autoAc(1, {})
 		const service = ac.HeaterCoolerService
 
@@ -402,13 +402,13 @@ describe('climateReactAsAuto integration', () => {
 		await settle()
 		ac.autoClimateReact.setTarget(22)
 		ac.updateHeaterCoolerTarget()
-		// the cool-to handle dragged from 23 to 25; Home sends the unchanged heat-to along with it
-		service.getCharacteristic(HeatingThresholdTemperature).setValue(21)
+		// the cool-to handle dragged from 22 to 25; Home sends the unchanged heat-to along with it
+		service.getCharacteristic(HeatingThresholdTemperature).setValue(22)
 		service.getCharacteristic(CoolingThresholdTemperature).setValue(25)
 		await settle()
 
-		assert.equal(ac.autoClimateReact.state.target, 24)
-		assert.equal(service.getCharacteristic(HeatingThresholdTemperature).value, 23)
+		assert.equal(ac.autoClimateReact.state.target, 25)
+		assert.equal(service.getCharacteristic(HeatingThresholdTemperature).value, 25)
 		assert.equal(service.getCharacteristic(CoolingThresholdTemperature).value, 25)
 	})
 
@@ -422,7 +422,7 @@ describe('climateReactAsAuto integration', () => {
 		await settle()
 		ac.autoClimateReact.setTarget(22)
 		ac.updateHeaterCoolerTarget()
-		// the live sequence: Home writes 16-20, the plugin answers 17-19, then Home writes cool-to 20 again
+		// Home writes 16-20, the plugin answers 18-18, then Home writes cool-to 20 again, which HAP already holds
 		heat.setValue(16)
 		cool.setValue(20)
 		await settle()
@@ -432,11 +432,11 @@ describe('climateReactAsAuto integration', () => {
 		cool.on('change', change => {
 			notified.push([change.reason, change.newValue])
 		})
-		heat.setValue(17)
+		heat.setValue(18)
 		cool.setValue(20)
 		await settle()
 
-		assert.deepEqual([heat.value, cool.value], [18, 20])
+		assert.deepEqual([heat.value, cool.value], [20, 20])
 		assert.ok(notified.some(([reason, value]) => {
 			return reason === 'event' && value === 20
 		}), JSON.stringify(notified))
@@ -450,13 +450,13 @@ describe('climateReactAsAuto integration', () => {
 		await settle()
 		ac.autoClimateReact.setTarget(22)
 		ac.updateHeaterCoolerTarget()
-		service.getCharacteristic(HeatingThresholdTemperature).setValue(25)
-		service.getCharacteristic(CoolingThresholdTemperature).setValue(25)
+		service.getCharacteristic(HeatingThresholdTemperature).setValue(24)
+		service.getCharacteristic(CoolingThresholdTemperature).setValue(26)
 		await settle()
 
 		assert.equal(ac.autoClimateReact.state.target, 25)
-		assert.equal(service.getCharacteristic(HeatingThresholdTemperature).value, 24)
-		assert.equal(service.getCharacteristic(CoolingThresholdTemperature).value, 26)
+		assert.equal(service.getCharacteristic(HeatingThresholdTemperature).value, 25)
+		assert.equal(service.getCharacteristic(CoolingThresholdTemperature).value, 25)
 	})
 
 	test('manual COOL/HEAT pin the direction and run through Climate React', async () => {
@@ -624,7 +624,7 @@ describe('climateReactAsAuto in v3', () => {
 		}, {})
 
 		await pressMode(first.ac, TargetHeaterCoolerState.HEAT)
-		first.ac.autoClimateReact.setHeatTo(20)
+		first.ac.autoClimateReact.setTarget(21)
 		await settle()
 
 		assert.equal(saved.state.autoClimateReact.pod1.direction, 'HEAT')

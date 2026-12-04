@@ -48,7 +48,7 @@ class AirConditioner extends SensiboAccessory {
 		this.syncButtonInAccessory = platform.syncButtonInAccessory
 
 		this.capabilities = this.Utils.airConditionerCapabilities(device.remoteCapabilities.modes)
-		// COOL and HEAT ranges from the config or Sensibo: HomeKit limits, broken thermostat and the AUTO window use them
+		// COOL and HEAT ranges from the config or Sensibo: HomeKit limits, broken thermostat and the AUTO target use them
 		this.temperatureRanges = resolveTemperatureRanges(platform, device, platform.log)
 
 		this.state = this.cachedState.devices[this.id] = this.Utils.airConditionerStateFromDevice(device)
@@ -640,8 +640,8 @@ class AirConditioner extends SensiboAccessory {
 		const mode = auto ? 'AUTO' : this.state.mode
 
 		this.Utils.updateValue('HeaterCoolerService', 'TargetHeaterCoolerState', Characteristic.TargetHeaterCoolerState[mode])
-		this.Utils.updateValue('HeaterCoolerService', 'HeatingThresholdTemperature', auto ? this.autoClimateReact.heatTo : this.state.targetTemperature)
-		this.Utils.updateValue('HeaterCoolerService', 'CoolingThresholdTemperature', auto ? this.autoClimateReact.coolTo : this.state.targetTemperature)
+		this.Utils.updateValue('HeaterCoolerService', 'HeatingThresholdTemperature', auto ? this.autoClimateReact.state.target : this.state.targetTemperature)
+		this.Utils.updateValue('HeaterCoolerService', 'CoolingThresholdTemperature', auto ? this.autoClimateReact.state.target : this.state.targetTemperature)
 		this.Utils.updateValue('HeaterCoolerService', 'CurrentHeaterCoolerState', this.currentHeaterCoolerState())
 	}
 

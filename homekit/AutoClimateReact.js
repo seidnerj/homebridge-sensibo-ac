@@ -62,11 +62,11 @@ export function driftSlope(samples, offSince, until) {
  * @param {null|string} direction 'COOL', 'HEAT' or null
  * @param {number} temperature
  * @param {null|number} slope
- * @param {number} heatTo
- * @param {number} coolTo
+ * @param {number} heatBelow  target minus the switch margin
+ * @param {number} coolAbove  target plus the switch margin
  * @returns {null|string}
  */
-export function nextDirection(direction, temperature, slope, heatTo, coolTo) {
+export function nextDirection(direction, temperature, slope, heatBelow, coolAbove) {
 	if (slope === null) {
 		return direction
 	}
@@ -82,11 +82,11 @@ export function nextDirection(direction, temperature, slope, heatTo, coolTo) {
 		return falling ? 'HEAT' : null
 	}
 
-	if (direction === 'COOL' && falling && temperature < heatTo) {
+	if (direction === 'COOL' && falling && temperature < heatBelow) {
 		return 'HEAT'
 	}
 
-	if (direction === 'HEAT' && rising && temperature > coolTo) {
+	if (direction === 'HEAT' && rising && temperature > coolAbove) {
 		return 'COOL'
 	}
 
@@ -157,7 +157,7 @@ export function historicalDriftSlope(events, measurements, now) {
 /**
  * Climate React as auto: HomeKit AUTO is implemented by the plugin instead of the AC. Climate React cycles the AC
  * around one target, and the plugin picks cooling or heating from the room's passive drift. HomeKit shows AUTO as a
- * heat-to/cool-to pair, so the target is shown as a fixed window one degree either side of it.
+ * heat-to/cool-to pair, so both handles show the target and moving either one sets it.
  */
 export default class AutoClimateReact {
 
@@ -169,9 +169,10 @@ export default class AutoClimateReact {
 		this.device = device
 		this.platform = platform
 
-		// One degree of the AC's own unit either side of the target, so both window edges are settings the AC accepts
+		// How far past the target the room must drift with the AC off before AUTO switches direction: one degree of the
+		// AC's own unit
 		/** @type {number} */
-		this.halfWindow = device.usesFahrenheit ? 5 / 9 : 1
+		this.switchMargin = device.usesFahrenheit ? 5 / 9 : 1
 
 		const acState = this.acState
 
@@ -199,8 +200,8 @@ export default class AutoClimateReact {
 			COOL, HEAT
 		} = device.temperatureRanges ?? {}
 
-		if (COOL && HEAT && HEAT.bounds.minValue + this.halfWindow > COOL.bounds.maxValue - this.halfWindow) {
-			platform.log.warn(`${device.name} - Auto: the COOL and HEAT ranges leave no target for AUTO's window, targets are not limited`)
+		if (COOL && HEAT && (HEAT.bounds.minValue > COOL.bounds.maxValue || COOL.bounds.minValue > HEAT.bounds.maxValue)) {
+			platform.log.warn(`${device.name} - Auto: the COOL and HEAT ranges share no temperature, targets are not limited`)
 		}
 
 		/** @type {null|Promise<null|number>} */
@@ -260,19 +261,18 @@ export default class AutoClimateReact {
 		this.save()
 	}
 
-	/** The window's lower edge, shown in HomeKit as heat-to */
-	get heatTo() {
-		return this.state.target - this.halfWindow
+	/** Below this, a room falling with the AC off switches AUTO from cooling to heating */
+	get heatBelow() {
+		return this.state.target - this.switchMargin
 	}
 
-	/** The window's upper edge, shown in HomeKit as cool-to */
-	get coolTo() {
-		return this.state.target + this.halfWindow
+	/** Above this, a room rising with the AC off switches AUTO from heating to cooling */
+	get coolAbove() {
+		return this.state.target + this.switchMargin
 	}
 
 	/**
-	 * The nearest target the AC accepts (a whole degree in its unit) whose window fits the ranges HomeKit shows:
-	 * heat-to within HEAT's, cool-to within COOL's, and the target itself within both
+	 * The nearest target the AC accepts (a whole degree in its unit) inside both the COOL and HEAT ranges HomeKit shows
 	 * @param {number} target
 	 * @returns {number}
 	 */
@@ -282,8 +282,8 @@ export default class AutoClimateReact {
 		} = this.device.temperatureRanges ?? {}
 		// Whole degrees, so the AC reports back exactly the stored target (see onRefresh)
 		const snapped = this.device.usesFahrenheit ? (Math.round(target * 1.8 + 32) - 32) / 1.8 : Math.round(target)
-		const low = Math.max((HEAT?.bounds.minValue ?? -Infinity) + this.halfWindow, COOL?.bounds.minValue ?? -Infinity)
-		const high = Math.min((COOL?.bounds.maxValue ?? Infinity) - this.halfWindow, HEAT?.bounds.maxValue ?? Infinity)
+		const low = Math.max(HEAT?.bounds.minValue ?? -Infinity, COOL?.bounds.minValue ?? -Infinity)
+		const high = Math.min(COOL?.bounds.maxValue ?? Infinity, HEAT?.bounds.maxValue ?? Infinity)
 
 		if (low > high) {
 			return snapped
@@ -293,7 +293,7 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * @param {number} target  clamped so the window stays inside the ranges HomeKit shows
+	 * @param {number} target  clamped to the ranges HomeKit shows
 	 */
 	setTarget(target) {
 		const clamped = this.clampTarget(target)
@@ -307,28 +307,10 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Moving the cool-to handle slides the whole window
-	 * @param {number} coolTo
-	 */
-	setCoolTo(coolTo) {
-		this.platform.log.info(`${this.device.name} - Auto: cool-to set to ${coolTo}, target ${coolTo - this.halfWindow}`)
-		this.setTarget(coolTo - this.halfWindow)
-	}
-
-	/**
-	 * Moving the heat-to handle slides the whole window
-	 * @param {number} heatTo
-	 */
-	setHeatTo(heatTo) {
-		this.platform.log.info(`${this.device.name} - Auto: heat-to set to ${heatTo}, target ${heatTo + this.halfWindow}`)
-		this.setTarget(heatTo + this.halfWindow)
-	}
-
-	/**
-	 * A handle written from HomeKit in AUTO. Home sends both handles even when only one moved, so the writes of one
-	 * request are taken together: the handle that moved slides the window, and both moving (e.g. Siri) sets the
-	 * target to their middle. The window is pushed back after HAP has stored the written values, which would
-	 * otherwise overwrite it.
+	 * A handle written from HomeKit in AUTO. Both handles show the target, and Home sends both even when only one
+	 * moved, so the writes of one request are taken together: the handle that moved sets the target, and both moving
+	 * (e.g. Siri) set it to their middle. Both handles are pushed back to the target after HAP has stored the written
+	 * values, which would otherwise overwrite them.
 	 * @param {'heatTo'|'coolTo'} handle
 	 * @param {number} value
 	 * @param {number} shown  what HomeKit showed for this handle before the write
@@ -349,31 +331,34 @@ export default class AutoClimateReact {
 			const {
 				heatTo, coolTo
 			} = this.pendingHandles
+			const moved = [heatTo, coolTo].filter(written => {
+				return written !== undefined
+			})
 
 			this.pendingHandles = {}
 			this.pendingHandlesFlush = false
 
-			if (heatTo !== undefined && coolTo !== undefined) {
-				this.platform.log.info(`${this.device.name} - Auto: window set to ${heatTo}-${coolTo}, target ${(heatTo + coolTo) / 2}`)
-				this.setTarget((heatTo + coolTo) / 2)
-			} else if (coolTo !== undefined) {
-				this.setCoolTo(coolTo)
-			} else if (heatTo !== undefined) {
-				this.setHeatTo(heatTo)
+			if (moved.length) {
+				const target = moved.reduce((sum, written) => {
+					return sum + written
+				}, 0) / moved.length
+
+				this.platform.log.info(`${this.device.name} - Auto: target set to ${target}`)
+				this.setTarget(target)
 			}
 
 			this.apply()
 			this.device.updateHeaterCoolerTarget()
 
 			// HAP sends an update only when the value changed, and it already holds the value Home just wrote, which may
-			// equal the corrected one while Home shows an older window. Notify both handles regardless.
+			// equal the target while Home shows an older one. Notify both handles regardless.
 			const service = this.device.HeaterCoolerService
 			const { Characteristic } = this.platform.api.hap
 
 			for (const characteristic of [Characteristic.HeatingThresholdTemperature, Characteristic.CoolingThresholdTemperature]) {
-				const handle = service?.getCharacteristic(characteristic)
+				const characteristicHandle = service?.getCharacteristic(characteristic)
 
-				handle?.sendEventNotification(handle.value)
+				characteristicHandle?.sendEventNotification(characteristicHandle.value)
 			}
 		})
 	}
@@ -394,7 +379,7 @@ export default class AutoClimateReact {
 		})
 
 		const slope = await this.historyLookup
-		const direction = nextDirection(null, this.acState.currentTemperature, slope, this.heatTo, this.coolTo)
+		const direction = nextDirection(null, this.acState.currentTemperature, slope, this.heatBelow, this.coolAbove)
 
 		if (direction !== null && this.state.active && this.state.auto && this.state.direction === null) {
 			this.switchDirection(direction, slope, 'history')
@@ -500,7 +485,7 @@ export default class AutoClimateReact {
 		}
 
 		const slope = driftSlope(this.samples, this.offSince, now)
-		const direction = nextDirection(this.state.direction, acState.currentTemperature, slope, this.heatTo, this.coolTo)
+		const direction = nextDirection(this.state.direction, acState.currentTemperature, slope, this.heatBelow, this.coolAbove)
 
 		if (direction !== this.state.direction) {
 			this.switchDirection(direction, slope, 'observed')
