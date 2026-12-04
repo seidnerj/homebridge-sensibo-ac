@@ -309,6 +309,12 @@ Some ACs miss an IR command sent by Climate React while Sensibo still believes i
 
 `commandRepeatCount` (1-3) and `commandRepeatDelaySeconds` (1-60) control how many times it is sent and how far apart. Long delays make it more likely that a repeat overrides a change you made in between.
 
+### Known limitations
+
+**ACs sharing one outdoor unit (multi-split or VRF).** In many such systems the indoor units can only all heat or all cool at the same time. What happens when they disagree depends on the system: often the first unit to start sets the mode, and units asking for the other mode stand by or only blow air. With `climateReactAsAuto` each AC picks cooling or heating from its own room, so on mild days one room can ask for cooling while another asks for heating. The plugin does not know which ACs share an outdoor unit and does not prevent this.
+
+**`brokenThermostat` relies on the AC's own sensor not stopping it.** It sends the AC its hottest setting when heating and its coldest when cooling, so the AC keeps running until the plugin stops it. If the AC's sensor reads higher than the room, the AC can still stop heating early: with a sensor 2°C high, sending 30°C stops heating once the room reaches about 28°C, so heating targets above about 28°C may not be reached. A sensor that reads low limits cooling in the same way. Targets well inside the AC's range are not affected. The plugin cannot see whether the AC is really heating or cooling, only that it is on.
+
 ### Filter cleaning indication
 
 If you have the Filter Cleaning notifications feature in Sensibo (from Sensibo "Plus" subscription or via old account) it will appear in the AC settings in the Home app in this form:
