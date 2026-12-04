@@ -251,6 +251,24 @@ test('climateReactAsAuto forces auto setup on and the Climate React switches off
 	assert.equal(without.climateReactSwitchInAccessory, true)
 })
 
+test('climateReactAsAuto ignores AUTO in modesToExclude, with a warning', () => {
+	const withAuto = construct({
+		apiKey: 'k',
+		climateReactAsAuto: true,
+		modesToExclude: ['auto', 'DRY']
+	})
+	const plain = construct({
+		apiKey: 'k',
+		modesToExclude: ['AUTO']
+	})
+
+	assert.deepEqual(withAuto.platform.modesToExclude, ['DRY'])
+	assert.equal(levels(withAuto.log, 'warn').length, 1)
+	assert.match(levels(withAuto.log, 'warn')[0][1], /climateReactAsAuto.*AUTO/)
+	assert.deepEqual(plain.platform.modesToExclude, ['AUTO'])
+	assert.equal(levels(plain.log, 'warn').length, 0)
+})
+
 test('the raw and resolved configs are logged at debug level with apiKey and password redacted', () => {
 	const { log } = construct({
 		apiKey: 'secret-key',

@@ -285,7 +285,7 @@ Many ACs have no real auto mode, or a poor one. With `"climateReactAsAuto": true
 - The two setpoints are kept far enough apart that one band's overshoot can't reach the other setpoint.
 - While Climate React holds the AC off, the Home app shows it on and idle.
 
-Requires both COOL and HEAT. AUTO is shown unless it is listed in `modesToExclude`. The Climate React switches are turned off, since the plugin owns Climate React.
+Requires both COOL and HEAT. AUTO is always shown: if `modesToExclude` lists it, that entry is ignored with a warning. The Climate React switches are turned off, since the plugin owns Climate React.
 
 #### Broken thermostat
 

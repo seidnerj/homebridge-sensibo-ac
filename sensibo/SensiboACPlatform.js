@@ -125,6 +125,14 @@ class SensiboACPlatform {
 			return mode.toUpperCase()
 		}) ?? []
 
+		// Climate React as auto is HomeKit AUTO, so excluding AUTO would leave it with nothing to show
+		if (this.climateReactAsAuto && this.modesToExclude.includes('AUTO')) {
+			this.log.warn('climateReactAsAuto is enabled, so AUTO in modesToExclude is ignored')
+			this.modesToExclude = this.modesToExclude.filter(mode => {
+				return mode !== 'AUTO'
+			})
+		}
+
 		this.disableAirConditioner = ['AUTO', 'COOL', 'HEAT'].every(mode => {
 			return this.modesToExclude.indexOf(mode) !== -1
 		})
