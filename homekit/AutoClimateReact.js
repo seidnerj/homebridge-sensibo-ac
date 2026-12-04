@@ -7,6 +7,8 @@ const SETTLE_MILLISECONDS = 5 * 60 * 1000
 const WINDOW_MILLISECONDS = 30 * 60 * 1000
 // °C per hour; a flatter drift means the room is holding on its own
 const MIN_SLOPE_PER_HOUR = 0.4
+// How often a failed Sensibo history read is tried again
+const HISTORY_RETRY_MILLISECONDS = 5 * 60 * 1000
 
 /**
  * Least-squares slope of the samples, in degrees per hour
@@ -58,7 +60,8 @@ export function driftSlope(samples, offSince, until) {
 
 /**
  * The direction is sticky: being past the opposite setpoint is not enough, the room must also be drifting further
- * past it with the AC off. With no direction yet, the drift alone decides.
+ * past it with the AC off. With no direction yet the drift decides, and a room that is not drifting (or whose drift is
+ * unknown) is judged by where it sits: below heatBelow it needs heat, above coolAbove cooling.
  * @param {null|string} direction 'COOL', 'HEAT' or null
  * @param {number} temperature
  * @param {null|number} slope
@@ -67,19 +70,28 @@ export function driftSlope(samples, offSince, until) {
  * @returns {null|string}
  */
 export function nextDirection(direction, temperature, slope, heatBelow, coolAbove) {
-	if (slope === null) {
-		return direction
-	}
-
-	const rising = slope > MIN_SLOPE_PER_HOUR
-	const falling = slope < -MIN_SLOPE_PER_HOUR
+	const rising = slope !== null && slope > MIN_SLOPE_PER_HOUR
+	const falling = slope !== null && slope < -MIN_SLOPE_PER_HOUR
 
 	if (direction === null) {
 		if (rising) {
 			return 'COOL'
 		}
 
-		return falling ? 'HEAT' : null
+		if (falling) {
+			return 'HEAT'
+		}
+
+		// A steady room settles where it is
+		if (temperature < heatBelow) {
+			return 'HEAT'
+		}
+
+		return temperature > coolAbove ? 'COOL' : null
+	}
+
+	if (slope === null) {
+		return direction
 	}
 
 	if (direction === 'COOL' && falling && temperature < heatBelow) {
@@ -211,6 +223,9 @@ export default class AutoClimateReact {
 
 		/** @type {null|Promise<null|number>} */
 		this.historyLookup = null
+		// A failed history read is retried from onRefresh, at most every HISTORY_RETRY_MILLISECONDS
+		this.historyPending = false
+		this.lastHistoryAttempt = 0
 		/** @type {null|number} */
 		this.offSince = null
 		/** @type {{time: number, value: number}[]} */
@@ -393,6 +408,13 @@ export default class AutoClimateReact {
 			return
 		}
 
+		await this.decideFromHistory()
+	}
+
+	/**
+	 * With no direction yet, decide from Sensibo's history of the room with the AC off, or from where the room sits
+	 */
+	async decideFromHistory() {
 		// HomeKit sends several characteristics at once (Active, mode, setpoints), so share one history lookup
 		this.historyLookup ??= this.historicalSlope().finally(() => {
 			this.historyLookup = null
@@ -410,13 +432,18 @@ export default class AutoClimateReact {
 	 * @returns {Promise<null|number>}
 	 */
 	async historicalSlope() {
+		this.lastHistoryAttempt = Date.now()
+
 		try {
 			const events = await this.platform.sensiboApi.getDeviceEvents(this.device.id)
 			const measurements = await this.platform.sensiboApi.getDeviceHistoricalMeasurements(this.device.id, 1)
 
+			this.historyPending = false
+
 			return historicalDriftSlope(events, measurements.temperature, Date.now())
 		} catch (err) {
-			this.platform.log.warn(`${this.device.name} - Auto: could not read Sensibo history, will watch the room instead: ${err?.message ?? JSON.stringify(err)}`)
+			this.historyPending = true
+			this.platform.log.warn(`${this.device.name} - Auto: could not read Sensibo history, will try again: ${err?.message ?? JSON.stringify(err)}`)
 
 			return null
 		}
@@ -424,12 +451,14 @@ export default class AutoClimateReact {
 
 	/**
 	 * @param {string} direction
-	 * @param {number} slope
+	 * @param {null|number} slope
 	 * @param {string} source
 	 */
 	switchDirection(direction, slope, source) {
+		const drift = slope === null ? 'no drift known' : `drifting ${slope.toFixed(2)}°C/h with the AC off`
+
 		this.platform.log.info(`${this.device.name} - Auto: ${this.state.direction ?? 'undecided'} -> ${direction}`
-			+ ` (${source}: room ${this.acState.currentTemperature}°C, drifting ${slope.toFixed(2)}°C/h with the AC off)`)
+			+ ` (${source}: room ${this.acState.currentTemperature}°C, target ${this.state.target}°C, ${drift})`)
 		this.state.direction = direction
 		this.save()
 		this.apply()
@@ -448,7 +477,17 @@ export default class AutoClimateReact {
 
 		// Setting device.state goes through StateHandler, which sends the command
 		if (this.state.direction === null) {
-			device.state.active = false
+			// Always send off, even when the plugin already thinks the AC is off (it may have missed the IR command):
+			// a plain set of an unchanged value is skipped without allowRepeatedCommands, '_' always sends
+			if (device.state.active === false && !this.platform.allowRepeatedCommands) {
+				device.state._ = {
+					...device.state,
+					active: false
+				}
+			} else {
+				device.state.active = false
+			}
+
 			device.stateManager.updateClimateReact()
 
 			return
@@ -504,6 +543,14 @@ export default class AutoClimateReact {
 
 		if (!this.state.active || !this.state.auto) {
 			return
+		}
+
+		if (this.state.direction === null && this.historyPending && this.historyLookup === null
+			&& now - this.lastHistoryAttempt >= HISTORY_RETRY_MILLISECONDS) {
+			this.decideFromHistory()
+				.catch(error => {
+					this.platform.log.warn(`${this.device.name} - Auto: retrying Sensibo history failed: ${error?.message ?? error}`)
+				})
 		}
 
 		// The AC drifted from what AUTO points it at (e.g. a target migrated from an older version, or a change made

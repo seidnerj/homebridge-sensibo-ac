@@ -90,7 +90,13 @@ describe('nextDirection', () => {
 
 	test('an unknown slope keeps the current direction', () => {
 		assert.equal(nextDirection('COOL', 10, null, 22, 24), 'COOL')
-		assert.equal(nextDirection(null, 10, null, 22, 24), null)
+	})
+
+	test('with no direction and no drift, the room is judged by where it sits', () => {
+		assert.equal(nextDirection(null, 22.4, null, 24, 26), 'HEAT')
+		assert.equal(nextDirection(null, 22.4, 0.1, 24, 26), 'HEAT')
+		assert.equal(nextDirection(null, 27, 0, 24, 26), 'COOL')
+		assert.equal(nextDirection(null, 25, null, 24, 26), null)
 	})
 
 	test('the direction is sticky: COOL at 23 rising stays COOL', () => {
@@ -185,8 +191,8 @@ describe('historicalDriftSlope', () => {
 
 describe('climateReactAsAuto integration', () => {
 	/** An AC in Climate React as auto, whose Sensibo history shows the room drifting `perHour` with the AC off */
-	function autoAc(perHour, acState) {
-		const made = makeAirConditioner({ climateReactAsAuto: true }, acState)
+	function autoAc(perHour, acState, deviceOverrides) {
+		const made = makeAirConditioner({ climateReactAsAuto: true }, acState, deviceOverrides)
 		const off = NOW - 60 * MINUTE
 
 		made.platform.sensiboApi.setEvents([acEvent(off, false)])
@@ -211,10 +217,15 @@ describe('climateReactAsAuto integration', () => {
 		assert.deepEqual(ac.HeaterCoolerService.getCharacteristic(TargetHeaterCoolerState).props.validValues, [TargetHeaterCoolerState.COOL])
 	})
 
-	test('entering AUTO with no usable history keeps the AC off and Climate React disabled', async () => {
+	test('entering AUTO with no usable history and the room at the target keeps the AC off', async () => {
 		const {
 			ac, calls
-		} = autoAc(0, {})
+		} = autoAc(0, {}, {
+			measurements: {
+				temperature: 24,
+				humidity: 50
+			}
+		})
 
 		await pressMode(ac, TargetHeaterCoolerState.AUTO)
 		await settle()
@@ -228,6 +239,88 @@ describe('climateReactAsAuto integration', () => {
 			return call[1].on
 		}), [false])
 		assert.equal(await homeKitGet(ac, 'TargetHeaterCoolerState'), TargetHeaterCoolerState.AUTO)
+	})
+
+	test('undecided AUTO heats a steady room well below the target without waiting for drift', async () => {
+		const { ac } = autoAc(0, { on: false }, {
+			measurements: {
+				temperature: 22.4,
+				humidity: 50
+			}
+		})
+
+		ac.autoClimateReact.setTarget(25)
+		await pressMode(ac, TargetHeaterCoolerState.AUTO)
+		await settle()
+		await flushCommands()
+
+		assert.equal(ac.autoClimateReact.state.direction, 'HEAT')
+		assert.equal(ac.state.active, true)
+	})
+
+	test('a failed history read is retried on a later refresh until it succeeds', async () => {
+		const {
+			ac, platform
+		} = autoAc(-1, { on: false }, {
+			measurements: {
+				temperature: 24,
+				humidity: 50
+			}
+		})
+		let failures = 2
+		const read = platform.sensiboApi.getDeviceHistoricalMeasurements
+
+		platform.sensiboApi.getDeviceHistoricalMeasurements = async (...args) => {
+			if (failures-- > 0) {
+				throw new Error('Request failed with status code 429')
+			}
+
+			return read(...args)
+		}
+
+		await pressMode(ac, TargetHeaterCoolerState.AUTO)
+		await settle()
+		assert.equal(ac.autoClimateReact.state.direction, null)
+		assert.equal(ac.autoClimateReact.historyPending, true)
+
+		// too soon: no retry yet
+		ac.autoClimateReact.onRefresh()
+		await settle()
+		assert.equal(failures, 1)
+
+		mock.timers.tick(5 * MINUTE)
+		ac.autoClimateReact.onRefresh()
+		await settle()
+		assert.equal(ac.autoClimateReact.state.direction, null)
+
+		mock.timers.tick(5 * MINUTE)
+		ac.autoClimateReact.onRefresh()
+		await settle()
+		assert.equal(ac.autoClimateReact.historyPending, false)
+		assert.equal(ac.autoClimateReact.state.direction, 'HEAT')
+	})
+
+	test('undecided AUTO sends AC off even when the AC already looks off', async () => {
+		const {
+			ac, calls
+		} = makeAirConditioner({
+			climateReactAsAuto: true,
+			allowRepeatedCommands: false
+		}, { on: false }, {
+			measurements: {
+				temperature: 24,
+				humidity: 50
+			}
+		})
+
+		ac.autoClimateReact.state.active = true
+		ac.autoClimateReact.state.auto = true
+		ac.autoClimateReact.apply()
+		await flushCommands()
+
+		assert.deepEqual(callsTo(calls, 'setDeviceACState').map(call => {
+			return call[1].on
+		}), [false])
 	})
 
 	test('AUTO with a rising room picks COOL: Climate React bands around cool-to, AC started when already too warm', async () => {
@@ -669,7 +762,12 @@ describe('climateReactAsAuto in v3', () => {
 	})
 
 	test('IDLE, with the HeaterCooler still on, while Climate React as auto holds the AC off', async () => {
-		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
+		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {}, {
+			measurements: {
+				temperature: 24,
+				humidity: 50
+			}
+		})
 
 		await pressMode(ac, TargetHeaterCoolerState.AUTO)
 		await settle()
@@ -683,7 +781,12 @@ describe('climateReactAsAuto in v3', () => {
 	})
 
 	test('horizontal swing does not start an AC that Climate React as auto holds off', async () => {
-		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {})
+		const { ac } = makeAirConditioner({ climateReactAsAuto: true }, {}, {
+			measurements: {
+				temperature: 24,
+				humidity: 50
+			}
+		})
 
 		await pressMode(ac, TargetHeaterCoolerState.AUTO)
 		await settle()
