@@ -7,6 +7,9 @@ import {
 import {
 	quietFanLevel, sensiboFormattedACState, sensiboFormattedClimateReactState
 } from './StateHandler.js'
+import {
+	FAST_DISTANCE, autoSwingPosition, fastFanLevel
+} from '../sensibo/fanSwing.js'
 import { isRefusal } from '../sensibo/SensiboAPI.js'
 
 const MINUTE = 60 * 1000
@@ -351,6 +354,11 @@ export default class AutoClimateReact {
 	setActive(active) {
 		if (active && !this.state.active) {
 			this.userTransition = true
+
+			// AUTO switched back on: its fan and swing are chosen afresh, and the user's changes no longer hold
+			if (this.state.auto) {
+				this.resetFanSwing()
+			}
 		}
 
 		this.state.active = active
@@ -533,6 +541,8 @@ export default class AutoClimateReact {
 	async enterAuto() {
 		if (!this.state.active || !this.state.auto) {
 			this.userTransition = true
+			// AUTO (re-)entered: its fan and swing are chosen afresh, and the user's changes no longer hold
+			this.resetFanSwing()
 		}
 
 		this.state.active = true
@@ -546,6 +556,129 @@ export default class AutoClimateReact {
 	 */
 	climateReactChanged() {
 		this.climateReactDirty = true
+	}
+
+	/**
+	 * The user changed the fan or the vertical swing in HomeKit while in AUTO: theirs wins over AUTO's choice until AUTO
+	 * is switched off and on, or picked again. Saved with the rest of AUTO's state.
+	 * @param {'fan'|'swing'} part
+	 */
+	userChangedFanSwing(part) {
+		this.state.fanSwingOverride = {
+			...this.state.fanSwingOverride,
+			[part]: true
+		}
+		this.save()
+	}
+
+	/**
+	 * Forget AUTO's fan and swing choices and the user's changes to them
+	 */
+	resetFanSwing() {
+		this.state.fanSwing = {}
+		this.state.fanSwingOverride = {}
+	}
+
+	/**
+	 * AUTO's fan level and vertical swing for a run in `mode` (autoFanSpeed, autoSwing): low, or with "fast" high when the
+	 * room is more than 2 °C from the target; down when heating, up when cooling. Null leaves that part as it is.
+	 * @param   {'COOL'|'HEAT'}  mode
+	 * @returns {{fanLevel: null|string, swing: null|string}}
+	 */
+	chooseFanSwing(mode) {
+		const device = this.device
+		const settings = device.fanSwing
+		const fanSpeeds = device.capabilities[mode]?.fanSpeeds
+		let fanLevel = null
+		let swing = null
+
+		if (settings && fanSpeeds && settings.autoFanSpeed !== 'manual') {
+			const { room } = this.reading(Date.now())
+			const far = settings.autoFanSpeed === 'fast' && Number.isFinite(room) && Math.abs(room - this.state.target) > FAST_DISTANCE
+
+			fanLevel = far ? fastFanLevel(fanSpeeds) : quietFanLevel(fanSpeeds)
+		}
+
+		if (settings?.autoSwing) {
+			swing = autoSwingPosition(mode, settings.positions[mode]?.vertical ?? false)
+		}
+
+		if (fanLevel !== null || swing !== null) {
+			this.platform.log.info(`${device.name} - Auto: ${mode} run with fan ${fanLevel ?? 'as set'}, swing ${swing ?? 'as set'}`)
+		}
+
+		return {
+			fanLevel,
+			swing
+		}
+	}
+
+	/**
+	 * AUTO's fan and swing for a run in `mode`, chosen once when the run starts (see chooseFanSwing) and kept until the
+	 * run in that mode ends, so every write of the run carries the same ones. A part the user changed in AUTO is null.
+	 * @param   {string}  mode
+	 * @returns {{fanLevel: null|string, swing: null|string}}
+	 */
+	runFanSwing(mode) {
+		if (!this.autoActive() || !isDirection(mode)) {
+			return {
+				fanLevel: null,
+				swing: null
+			}
+		}
+
+		this.state.fanSwing ??= {}
+
+		let chosen = this.state.fanSwing[mode]
+
+		if (!chosen) {
+			chosen = this.state.fanSwing[mode] = this.chooseFanSwing(mode)
+			this.save()
+		}
+
+		const override = this.state.fanSwingOverride ?? {}
+
+		return {
+			fanLevel: override.fan ? null : chosen.fanLevel,
+			swing: override.swing ? null : chosen.swing
+		}
+	}
+
+	/**
+	 * Puts AUTO's fan and swing for this run into an AC command or a Climate React state, in Sensibo's terms
+	 * @param {Object} fields  changed in place
+	 * @param {string} mode    the mode it runs the AC in
+	 */
+	applyRunFanSwing(fields, mode) {
+		const {
+			fanLevel, swing
+		} = this.runFanSwing(String(mode).toUpperCase())
+
+		if (fanLevel !== null) {
+			fields.fanLevel = fanLevel
+		}
+
+		if (swing !== null) {
+			fields.swing = swing
+		}
+	}
+
+	/**
+	 * A run ends when AUTO no longer runs the AC in its mode (the direction changed, or AUTO rests): the next run in that
+	 * mode chooses its fan and swing again
+	 */
+	endFanSwingRuns() {
+		if (!this.autoActive() || !this.state.fanSwing) {
+			return
+		}
+
+		const live = [this.memory.direction, this.memory.run?.direction]
+
+		for (const mode of Object.keys(this.state.fanSwing)) {
+			if (!live.includes(/** @type {any} */ (mode))) {
+				delete this.state.fanSwing[mode]
+			}
+		}
 	}
 
 	/**
@@ -775,6 +908,7 @@ export default class AutoClimateReact {
 		this.lastStepOn = this.reported.on
 		this.state.memory = persistedMemory(this.memory, now)
 		this.state.direction = legacyDirection(this.memory)
+		this.endFanSwingRuns()
 
 		let important = userTransition || wasOn !== this.reported.on
 
@@ -1284,6 +1418,8 @@ export default class AutoClimateReact {
 			}
 
 			Object.assign(built, device.Utils.sensiboFormattedSwingModes(capabilities, current))
+			// AUTO's fan and swing for this run, the same as its AC writes carry
+			this.applyRunFanSwing(built, mode)
 
 			return built
 		}

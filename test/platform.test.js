@@ -329,6 +329,66 @@ test('an invalid temperature range stops the platform, naming where it is', () =
 	}, /global COOL.*"16-30"/)
 })
 
+test('autoFanSpeed and autoSwing are parsed globally and per AC, with each AC\'s swing positions', () => {
+	const { platform } = construct({
+		apiKey: 'k',
+		autoFanSpeed: 'quiet',
+		autoSwing: true,
+		devices: [{
+			room: '4oE5CRGE',
+			verticalSwing: false,
+			horizontalSwing: false
+		}, {
+			room: 'Study',
+			autoFanSpeed: 'fast',
+			verticalSwing: ['fixedTop', 'fixedBottom', 'rangeFull', 'stopped']
+		}]
+	})
+
+	assert.deepEqual(platform.fanSwing, {
+		autoFanSpeed: 'quiet',
+		autoSwing: true
+	})
+	assert.deepEqual(platform.deviceFanSwing, [{
+		room: '4oE5CRGE',
+		settings: {
+			verticalSwing: false,
+			horizontalSwing: false
+		}
+	}, {
+		room: 'Study',
+		settings: {
+			autoFanSpeed: 'fast',
+			verticalSwing: ['fixedTop', 'fixedBottom', 'rangeFull', 'stopped']
+		}
+	}])
+	assert.deepEqual(construct({ apiKey: 'k' }).platform.fanSwing, {})
+})
+
+test('a bad fan or swing setting stops the platform, naming the AC', () => {
+	assert.throws(() => {
+		return construct({
+			apiKey: 'k',
+			devices: [{
+				room: 'Living Room',
+				verticalSwing: ['fixedTop', 'up']
+			}]
+		})
+	}, /Living Room: verticalSwing has unknown positions "up"/)
+	assert.throws(() => {
+		return construct({
+			apiKey: 'k',
+			autoFanSpeed: 'auto'
+		})
+	}, /global: autoFanSpeed must be "manual", "quiet" or "fast"/)
+	assert.throws(() => {
+		return construct({
+			apiKey: 'k',
+			horizontalSwing: false
+		})
+	}, /global: horizontalSwing is set per AC, in devices/)
+})
+
 test('the raw and resolved configs are logged at debug level with apiKey and password redacted', () => {
 	const { log } = construct({
 		apiKey: 'secret-key',

@@ -1,3 +1,5 @@
+import { gateSwingFields } from '../sensibo/fanSwing.js'
+
 /**
  * The fan level sent instead of 'auto' while Climate React as auto runs AUTO: 'low' (quiet), else the lowest level that
  * is not auto; null when the mode has no other level
@@ -51,6 +53,14 @@ export function sensiboFormattedACState(device, state, brokenThermostat) {
 	if ('light' in device.capabilities[mode]) {
 		acState.light = state.light ? 'on' : 'off'
 	}
+
+	// AUTO's fan and swing for this run (autoFanSpeed, autoSwing), unless the user changed them in AUTO
+	if (auto && state.active) {
+		auto.applyRunFanSwing(acState, mode)
+	}
+
+	// Only swing positions this AC takes in the mode (verticalSwing, horizontalSwing in the config)
+	gateSwingFields(device, mode, acState)
 
 	// device.log.easyDebug(`${device.name} -> sensiboFormattedACState acState: ${JSON.stringify(acState, null, 4)}`)
 
@@ -117,6 +127,9 @@ export function sensiboFormattedClimateReactState(device, state) {
 		if ('light' in smartModeState.highTemperatureState) {
 			climateReactState.highTemperatureState.light = smartModeState.highTemperatureState.light
 		}
+
+		// Only swing positions this AC takes in the state's mode (verticalSwing, horizontalSwing in the config)
+		gateSwingFields(device, climateReactState.highTemperatureState.mode, climateReactState.highTemperatureState)
 	}
 
 	if (smartModeState.lowTemperatureState) {
@@ -144,6 +157,9 @@ export function sensiboFormattedClimateReactState(device, state) {
 		if ('light' in smartModeState.lowTemperatureState) {
 			climateReactState.lowTemperatureState.light = smartModeState.lowTemperatureState.light
 		}
+
+		// Only swing positions this AC takes in the state's mode (verticalSwing, horizontalSwing in the config)
+		gateSwingFields(device, climateReactState.lowTemperatureState.mode, climateReactState.lowTemperatureState)
 	}
 
 	device.log.easyDebug(`${device.name} -> sensiboFormattedClimateReactState end`)

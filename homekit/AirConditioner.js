@@ -1,4 +1,7 @@
 import AutoClimateReact from './AutoClimateReact.js'
+import {
+	homeKitSwing, resolveFanSwing
+} from '../sensibo/fanSwing.js'
 import { resolveTemperatureRanges } from '../sensibo/temperatureRanges.js'
 import StateHandler from './StateHandler.js'
 import StateManager from './StateManager.js'
@@ -50,6 +53,11 @@ class AirConditioner extends SensiboAccessory {
 		this.capabilities = this.Utils.airConditionerCapabilities(device.remoteCapabilities.modes)
 		// COOL and HEAT ranges from the config or Sensibo: HomeKit limits, broken thermostat and the AUTO target use them
 		this.temperatureRanges = resolveTemperatureRanges(platform, device, platform.log)
+		// AUTO's fan and swing choice, and the swing positions this AC takes (every command is limited to them, see
+		// gateSwingFields). An axis the config says the AC lacks, or lists without the full range, gets no HomeKit control.
+		this.fanSwing = resolveFanSwing(platform, device)
+		this.disableHorizontalSwing ||= !homeKitSwing(this.fanSwing, 'horizontal')
+		this.disableVerticalSwing ||= !homeKitSwing(this.fanSwing, 'vertical')
 
 		const previousState = this.cachedState.devices[this.id]
 		const freshState = this.Utils.airConditionerStateFromDevice(device)

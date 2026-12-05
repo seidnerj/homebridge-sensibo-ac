@@ -108,6 +108,8 @@ export function fakePlatform(config) {
 		recreateAccessories: [],
 		temperatureRanges: {},
 		deviceTemperatureRanges: [],
+		fanSwing: {},
+		deviceFanSwing: [],
 		syncButtonInAccessory: false,
 		...config
 	}

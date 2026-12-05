@@ -7,6 +7,7 @@ import storage from 'node-persist'
 import syncHomeKitCache from './syncHomeKitCache.js'
 
 import pjson from '../package.json' with { type: 'json' }
+import { parseFanSwing } from './fanSwing.js'
 import { parseRangeList } from './temperatureRanges.js'
 const PLATFORM_NAME = pjson.config.platformName
 const PLUGIN_NAME = pjson.config.pluginName
@@ -126,6 +127,15 @@ class SensiboACPlatform {
 				ranges: this.parseTemperatureRanges(entry.temperatureRanges, entry.room)
 			}
 		})
+		// AUTO's fan speed and swing, globally and per AC, and the swing positions each AC really has (per AC only); a bad
+		// value throws, which stops the plugin before it touches any AC
+		this.fanSwing = parseFanSwing(config, 'global', false)
+		this.deviceFanSwing = (config['devices'] ?? []).map(entry => {
+			return {
+				room: entry.room,
+				settings: parseFanSwing(entry, entry.room, true)
+			}
+		})
 
 		this.climateReactAsAuto = config['climateReactAsAuto'] ?? false
 		// AUTO shows a 2-degree window around its target instead of the target on both handles
@@ -225,6 +235,8 @@ class SensiboACPlatform {
 			externalHumiditySensor: this.externalHumiditySensor,
 			locationsToInclude: this.locationsToInclude,
 			recreateAccessories: this.recreateAccessories,
+			autoFanSpeed: this.fanSwing.autoFanSpeed ?? 'manual',
+			autoSwing: this.fanSwing.autoSwing ?? false,
 			temperatureRanges: config['temperatureRanges'],
 			devices: config['devices'],
 			modesToExclude: this.modesToExclude,

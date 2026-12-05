@@ -673,7 +673,9 @@ export default (device, platform) => {
 				if (setMode(device, lastMode)) {
 					updateClimateReact(device, enableClimateReactAutoSetup)
 				} else if (device.autoClimateReact?.state.active && device.autoClimateReact.state.auto) {
-					// In AUTO setMode leaves Climate React to the policy: its states carry the fan and swing
+					// In AUTO setMode leaves Climate React to the policy: its states carry the fan and swing. The user's
+					// swing wins over AUTO's (autoSwing) until AUTO is switched off and on.
+					device.autoClimateReact.userChangedFanSwing('swing')
 					device.autoClimateReact.climateReactChanged()
 				}
 
@@ -693,7 +695,9 @@ export default (device, platform) => {
 				if (setMode(device, lastMode)) {
 					updateClimateReact(device, enableClimateReactAutoSetup)
 				} else if (device.autoClimateReact?.state.active && device.autoClimateReact.state.auto) {
-					// In AUTO setMode leaves Climate React to the policy: its states carry the fan and swing
+					// In AUTO setMode leaves Climate React to the policy: its states carry the fan and swing. The user's
+					// fan wins over AUTO's (autoFanSpeed) until AUTO is switched off and on.
+					device.autoClimateReact.userChangedFanSwing('fan')
 					device.autoClimateReact.climateReactChanged()
 				}
 
