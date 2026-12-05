@@ -124,11 +124,25 @@ describe('podOfflineReason', () => {
 		assert.equal(podOfflineReason(device, Date.now()), 'reading 20 min old')
 	})
 
-	test('a missing reading makes a pod offline', () => {
+	test('a missing reading makes a pod offline only when Sensibo does not say it is alive', () => {
 		const now = Date.now()
+		const unknown = { connectionStatus: undefined }
 
-		assert.equal(podOfflineReason(acDevice({}, { measurements: { temperature: 23 } }), now), 'no reading')
-		assert.equal(podOfflineReason(acDevice({}, { measurements: undefined }), now), 'no reading')
+		assert.equal(podOfflineReason(acDevice({}, {
+			...unknown,
+			measurements: { temperature: 23 }
+		}), now), 'no reading')
+		assert.equal(podOfflineReason(acDevice({}, {
+			...unknown,
+			measurements: undefined
+		}), now), 'no reading')
+		assert.match(podOfflineReason(acDevice({}, {
+			connectionStatus: { isAlive: false },
+			measurements: undefined
+		}), now), /not connected, no reading/)
+		// alive with no reading time yet: trusted
+		assert.equal(podOfflineReason(acDevice({}, { measurements: { temperature: 23 } }), now), null)
+		assert.equal(podOfflineReason(acDevice({}, { measurements: undefined }), now), null)
 	})
 
 	test('a reading up to 15 minutes old is live; without secondsAgo its time is used', () => {
@@ -161,6 +175,76 @@ describe('logging', () => {
 		assert.equal(log.warnings.length, 1)
 		assert.equal(log.infos.length, 1)
 		assert.match(log.infos[0], /Study - the Sensibo pod is back online/)
+	})
+})
+
+describe('debounce', () => {
+	/**
+	 * Sensibo calling a pod not alive that it heard from `secondsAgo` seconds ago, with a fresh reading
+	 * @param   {number|undefined}  secondsAgo
+	 * @returns {Object}
+	 */
+	function notAliveDevice(secondsAgo) {
+		return acDevice({}, {
+			connectionStatus: {
+				isAlive: false,
+				...(secondsAgo === undefined ? {} : { lastSeen: { secondsAgo } })
+			}
+		})
+	}
+
+	test('one not alive fetch of a pod seen recently neither marks it offline nor logs; two in a row do', () => {
+		const platform = fakePlatform({})
+		const log = captureLog(platform)
+
+		updatePodConnections(platform, [notAliveDevice(30)], Date.now())
+		assert.equal(isPodOffline(platform, 'pod1'), false)
+		assert.deepEqual(log.warnings, [])
+
+		updatePodConnections(platform, [notAliveDevice(60)], Date.now())
+		assert.equal(isPodOffline(platform, 'pod1'), true)
+		assert.equal(log.warnings.length, 1)
+	})
+
+	test('a healthy fetch in between starts the count again, and no back online line is logged', () => {
+		const platform = fakePlatform({})
+		const log = captureLog(platform)
+
+		for (let i = 0; i < 3; i++) {
+			updatePodConnections(platform, [notAliveDevice(30)], Date.now())
+			updatePodConnections(platform, [freshDevice(22)], Date.now())
+		}
+
+		assert.equal(isPodOffline(platform, 'pod1'), false)
+		assert.deepEqual(log.warnings, [])
+		assert.deepEqual(log.infos, [])
+	})
+
+	test('not alive for over 3 minutes, or a reading over 15 minutes old, is offline at once', () => {
+		const now = Date.now()
+		const platform = fakePlatform({})
+
+		updatePodConnections(platform, [notAliveDevice(181)], now)
+		assert.equal(isPodOffline(platform, 'pod1'), true)
+
+		const stale = fakePlatform({})
+
+		updatePodConnections(stale, [acDevice({}, { measurements: { time: { secondsAgo: 16 * 60 } } })], now)
+		assert.equal(isPodOffline(stale, 'pod1'), true)
+	})
+
+	test('not alive with no lastSeen, or no reading and no connection status, takes two fetches', () => {
+		for (const device of [notAliveDevice(undefined), acDevice({}, {
+			connectionStatus: undefined,
+			measurements: undefined
+		})]) {
+			const platform = fakePlatform({})
+
+			updatePodConnections(platform, [device], Date.now())
+			assert.equal(isPodOffline(platform, 'pod1'), false)
+			updatePodConnections(platform, [device], Date.now())
+			assert.equal(isPodOffline(platform, 'pod1'), true)
+		}
 	})
 })
 
@@ -245,6 +329,32 @@ describe('HomeKit while the pod is offline', () => {
 		assert.equal(fakeGato.length, 2)
 		assert.equal(log.warnings.length, 1)
 		assert.equal(log.infos.length, 1)
+	})
+
+	test('one not alive fetch of a pod seen recently keeps its readings in HomeKit and logs nothing', async () => {
+		const {
+			ac, humiditySensor, fakeGato, log, refresh
+		} = refreshedAc()
+
+		await refresh(acDevice({}, {
+			connectionStatus: {
+				isAlive: false,
+				lastSeen: { secondsAgo: 40 }
+			},
+			measurements: {
+				time: { secondsAgo: 40 },
+				temperature: 23.5,
+				humidity: 48
+			}
+		}))
+
+		assert.deepEqual(await read(ac, 'CurrentTemperature'), {
+			error: null,
+			value: 23.5
+		})
+		assert.equal((await read(humiditySensor, 'CurrentRelativeHumidity')).error, null)
+		assert.equal(fakeGato.length, 2)
+		assert.deepEqual(log.warnings, [])
 	})
 
 	test('a stale reading from a pod Sensibo calls alive also answers No Response', async () => {
@@ -499,6 +609,55 @@ describe('Climate React as auto while the pod is offline', () => {
 
 		assert.equal(gaveUp().length, 1)
 		assert.ok(onlineAfterBack > 13 && onlineAfterBack < 18, `gave up ${onlineAfterBack} minutes after the pod was back`)
+	})
+
+	test('on recovery a refused Climate React goes out once, not as a re-send and again from apply', async () => {
+		const {
+			calls, auto, refuse, goOffline, comeBack
+		} = await heatingAuto()
+
+		goOffline()
+
+		for (let minute = 0; minute < 60; minute += 1.5) {
+			refuse()
+			auto.onRefresh()
+			await flushCommands()
+			mock.timers.tick(1.5 * MINUTE)
+		}
+
+		const before = callsTo(calls, 'setDeviceClimateReactState').length
+
+		comeBack(24)
+		refuse()
+		auto.onRefresh()
+		await flushCommands()
+
+		assert.equal(callsTo(calls, 'setDeviceClimateReactState').length - before, 1)
+	})
+
+	test('on recovery with no direction yet, AUTO sends nothing (no IR off for nothing)', async () => {
+		const {
+			ac, platform, calls
+		} = makeAirConditioner({ climateReactAsAuto: true }, { on: false })
+		const auto = ac.autoClimateReact
+
+		// the room at the target, so watching the drift picks no direction either
+		Object.assign(auto.state, {
+			active: true,
+			auto: true,
+			direction: null,
+			target: 26.5
+		})
+		auto.historyPending = false
+		updatePodConnections(platform, [offlineDevice({})], Date.now())
+		auto.onRefresh()
+		await flushCommands()
+
+		updatePodConnections(platform, [freshDevice(26.5)], Date.now())
+		auto.onRefresh()
+		await flushCommands()
+
+		assert.deepEqual(callsTo(calls, 'setDeviceACState'), [])
 	})
 
 	test('entering AUTO while offline waits for the pod before reading history', async () => {

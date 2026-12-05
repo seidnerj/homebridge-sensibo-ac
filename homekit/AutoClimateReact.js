@@ -720,6 +720,15 @@ export default class AutoClimateReact {
 			this.device.stateManager.updateClimateReact()
 		}
 
+		// After the pod was offline, AUTO points the AC from the fresh reading below (with a direction to point it at:
+		// without one apply() would send off, an IR beep for nothing). That apply() sends Climate React too, so it counts
+		// as this tick's re-send and a single command goes out.
+		const reapply = resumed && this.state.active && this.state.auto && this.state.direction !== null
+
+		if (reapply) {
+			this.lastClimateReactResend = now
+		}
+
 		this.resendClimateReactIfNeeded(now)
 
 		if (!this.state.active || !this.state.auto) {
@@ -737,7 +746,7 @@ export default class AutoClimateReact {
 		// The AC drifted from what AUTO points it at (e.g. a target migrated from an older version, or a change made
 		// outside HomeKit): point it back. After the pod was offline, point it from the fresh reading. Applied after the
 		// re-send check above, so the re-send give-up clock carries on from where it stopped.
-		if (resumed || (this.state.direction !== null
+		if (reapply || (this.state.direction !== null
 			&& (acState.mode !== this.state.direction || Math.abs(acState.targetTemperature - this.state.target) > 0.01))) {
 			this.apply()
 		}
