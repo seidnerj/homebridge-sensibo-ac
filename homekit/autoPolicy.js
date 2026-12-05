@@ -10,7 +10,8 @@
  */
 
 import {
-	breaksSegment, combineEstimates, decide, estimateBase, isFresh, SETTLE_MILLISECONDS, TAU_HOURS, TREND_MILLISECONDS
+	breaksSegment, combineEstimates, decide, DEFAULT_TAU, estimateBase, fitTau, FITS_KEPT, isFresh, projectBase, roomTau, SETTLE_MILLISECONDS,
+	TREND_MILLISECONDS
 } from './baseTemperature.js'
 import { climateReactThresholds } from './climateReactThresholds.js'
 
@@ -43,6 +44,8 @@ const OPPOSITE_OLDEST_MILLISECONDS = 150 * MINUTE
 const OPPOSITE_LAST_MEAN = 0.15
 // Rev 17 item 65: after 12 hours, flat also needs the 8 means within this of each other (°C)
 const OPPOSITE_MEANS_RANGE = 0.25
+// Rev 20 item 86: a learned-tau projection of the stretch counts as evidence this many sigma past the band
+const PROJECTION_SIGMAS = 2
 // Rev 18 item 71: a step between consecutive values of the stretch (the room at the stop that began it, its 15 minute
 // means, the room now) of more than DISTURBANCE_STEP (°C) toward the side being armed is a reading-only disturbance the
 // stretch began in, unless it brings the room back to within REBOUND_WITHIN (°C) of an earlier value after the
@@ -63,6 +66,8 @@ const SEED_LAST_RAN_MILLISECONDS = OPPOSITE_MEMORY_MILLISECONDS + MINUTE
 // mean of this long of readings
 const OFF_BUCKET_MILLISECONDS = 15 * MINUTE
 const OFF_MEANS_KEPT = 12
+// An AC-off stretch keeps this many 15 minute means (12 hours) for fitting the room's time constant (rev 20 item 86)
+const TAU_MEANS_KEPT = 48
 const OFF_CURRENT_MILLISECONDS = 10 * MINUTE
 // Waiting this long for Climate React to be reported for d, the start goes ahead if Sensibo reports it disabled; the
 // warning that it did is logged at most this often (rev 16 item 59)
@@ -147,6 +152,7 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @typedef {'HEAT'|'COOL'|'REST'|'UNSURE'} Decision
  * @typedef {import('./baseTemperature.js').BaseEstimate} BaseEstimate
  * @typedef {import('./baseTemperature.js').Sample} Sample
+ * @typedef {import('./baseTemperature.js').TauFit} TauFit
  *
  * @typedef {Object} ClimateReactState  what Climate React sets the AC to when the room crosses a threshold
  * @property {boolean}      on
@@ -237,6 +243,7 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|number}                      preRunLevel  the room before the run that began this stretch: the last
  *   mean of the stretch before it (rev 18 item 71)
  * @property {{time: number, value: number}[]}  means   the last 12 finished means (time: the bucket's first sample)
+ * @property {{time: number, value: number}[]}  tauMeans  the last 48 finished means, for fitTau (rev 20 item 86)
  *
  * @typedef {Object} Pending  the decision being sustained
  * @property {Decision}     decision
@@ -281,6 +288,8 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {Sample[]}                         segment         the current AC-off stretch past settling, last 30 min
  * @property {null|number}                      segmentStart
  * @property {BaseEstimate[]}                   estimates
+ * @property {TauFit[]}                         tauFits  the room's time constant fits, one per AC-off stretch (rev 20
+ *   item 86; see roomTau)
  * @property {null|AcRun}                       acRun
  * @property {null|Stop}                        lastStop
  * @property {null|number}                      lastForcedOff   the last (would-be) force-off
@@ -379,6 +388,7 @@ export function initialMemory(direction) {
 		segment: [],
 		segmentStart: null,
 		estimates: [],
+		tauFits: [],
 		acRun: null,
 		lastStop: null,
 		lastForcedOff: null
@@ -497,6 +507,14 @@ export function migrateMemory(stored, legacyDirection, lastMode, now) {
 						time: mean.time,
 						value: mean.value
 					}
+				}),
+				tauMeans: list(stretch.tauMeans).filter(mean => {
+					return timer(mean?.time) !== null && timer(mean?.value) !== null
+				}).slice(-TAU_MEANS_KEPT).map(mean => {
+					return {
+						time: mean.time,
+						value: mean.value
+					}
 				})
 			}
 		: null
@@ -552,6 +570,11 @@ export function migrateMemory(stored, legacyDirection, lastMode, now) {
 		segment: list(saved.segment),
 		segmentStart: timer(saved.segmentStart),
 		estimates: list(saved.estimates),
+		tauFits: list(saved.tauFits).filter(fit => {
+			return [fit?.tau, fit?.width, fit?.time, fit?.since].every(value => {
+				return timer(value) !== null
+			}) && fit.tau > 0 && fit.width > 0
+		}).slice(-FITS_KEPT),
 		acRun: saved.acRun && isDirection(saved.acRun.mode) && timer(saved.acRun.since) !== null && Number.isFinite(saved.acRun.startTemperature)
 			? {
 					mode: saved.acRun.mode,
@@ -752,6 +775,39 @@ function sideOf(estimate, ctx) {
 }
 
 /**
+ * Where the current AC-off stretch settles by its whole settling curve (rev 20 item 86): once the room's time constant
+ * is learned, projectBase over the stretch's 15 minute means, when the stretch is shaped like the room settling and
+ * the last 30 minutes' trend read with the same time constant agrees with it (within two sigma of both). A sun or
+ * cooking pulse bends the trend away first: the stretch then counts as disturbed and gives nothing. Used only as
+ * opposite-mode evidence (oppositeAllowed): as the estimate to decide on, it made F2's sun peaks worse (a pulse shows in
+ * the 30 minute trend before the gate trips), and the 30 minute trend keeps the default time constant (a learned one of
+ * 6 hours or more multiplies its slope noise past what it can carry).
+ * @param   {Memory}  memory
+ * @returns {null|BaseEstimate}
+ */
+function settledEstimate(memory) {
+	const tau = roomTau(memory.tauFits)
+	const stretch = memory.offStretch
+
+	if (!tau.learned || !stretch || memory.offSince === null || stretch.since !== memory.offSince) {
+		return null
+	}
+
+	const projected = projectBase(stretch.tauMeans ?? [], tau)
+	const trend = estimateBase(memory.segment, tau)
+
+	if (!projected || !trend || Math.abs(trend.base - projected.base) > 2 * Math.hypot(trend.sigma, projected.sigma)) {
+		return null
+	}
+
+	return {
+		...trend,
+		...projected,
+		source: 'projection'
+	}
+}
+
+/**
  * The estimate to decide on. The current AC-off stretch gives a live estimate every refresh once it spans 15 minutes.
  * Of the fresh estimates, one on the other side of the center from a newer one is dropped (a transient loses to what
  * followed it); of the rest, an estimate formed before the AC last stopped in the mode opposite its side is stale, and
@@ -764,7 +820,7 @@ function sideOf(estimate, ctx) {
  */
 export function currentEstimate(memory, ctx, now) {
 	// After a stop the live estimate waits while the room still moves the way the run pushed it
-	const live = memory.segment.length && !pushedByRun(memory, now) ? estimateBase(memory.segment, TAU_HOURS) : null
+	const live = memory.segment.length && !pushedByRun(memory, now) ? estimateBase(memory.segment, DEFAULT_TAU) : null
 	const fresh = memory.estimates.filter(estimate => {
 		return isFresh(estimate, now) && !estimate.stale
 	})
@@ -864,7 +920,7 @@ function closeSegment(memory, events) {
 	const made = memory.estimates[memory.estimates.length - 1]
 
 	if (last && !(made && made.time === last.time)) {
-		const estimate = estimateBase(memory.segment, TAU_HOURS)
+		const estimate = estimateBase(memory.segment, DEFAULT_TAU)
 
 		if (estimate) {
 			addEstimate(memory, estimate, events)
@@ -941,12 +997,32 @@ function levelOf(stretch) {
 }
 
 /**
+ * Fit the room's time constant on the stretch so far (rev 20 item 86); a stretch's fit replaces its earlier one, so a
+ * long stretch counts once, with all its means
+ * @param   {Memory}      memory
+ * @param   {OffStretch}  stretch
+ */
+function learnTau(memory, stretch) {
+	const fit = fitTau(stretch.tauMeans ?? [], stretch.since)
+
+	if (!fit) {
+		return
+	}
+
+	memory.tauFits = [...memory.tauFits.filter(kept => {
+		return kept.since !== fit.since
+	}), fit].slice(-FITS_KEPT)
+}
+
+/**
  * Add an AC-off sample past settling to the stretch's 15 minute means
  * @param   {OffStretch}  stretch
  * @param   {Sample}      sample
+ * @returns {boolean}  a mean finished
  */
 function feedStretch(stretch, sample) {
 	const bucket = stretch.bucket
+	let finished = false
 
 	if (bucket && sample.time - bucket.start >= OFF_BUCKET_MILLISECONDS) {
 		const mean = bucket.sum / bucket.count
@@ -966,6 +1042,11 @@ function feedStretch(stretch, sample) {
 			time: bucket.start,
 			value: mean
 		}].slice(-OFF_MEANS_KEPT)
+		stretch.tauMeans = [...stretch.tauMeans ?? [], {
+			time: bucket.start,
+			value: mean
+		}].slice(-TAU_MEANS_KEPT)
+		finished = true
 		stretch.bucket = null
 	}
 
@@ -976,6 +1057,8 @@ function feedStretch(stretch, sample) {
 	}
 	stretch.bucket.sum += sample.value
 	stretch.bucket.count++
+
+	return finished
 }
 
 /**
@@ -1158,7 +1241,8 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 			highAtLow: null,
 			lowAtHigh: null,
 			preRunLevel: levelOf(memory.offStretch),
-			means: []
+			means: [],
+			tauMeans: []
 		}
 	}
 
@@ -1171,7 +1255,9 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 		value: observation.room
 	}
 
-	feedStretch(memory.offStretch, sample)
+	if (feedStretch(memory.offStretch, sample)) {
+		learnTau(memory, memory.offStretch)
+	}
 
 	if (breaksSegment(memory.segment[memory.segment.length - 1], sample)) {
 		closeSegment(memory, events)
@@ -1188,7 +1274,7 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 	}).pop()
 
 	if (!madeHere || sample.time - madeHere.time >= ESTIMATE_INTERVAL_MILLISECONDS) {
-		const estimate = estimateBase(memory.segment, TAU_HOURS)
+		const estimate = estimateBase(memory.segment, DEFAULT_TAU)
 
 		if (estimate) {
 			addEstimate(memory, estimate, events)
@@ -1412,7 +1498,8 @@ function ranWithinMemory(memory, mode, now) {
  * items 71 and 72: a room coming back from a dip has moved off the dip's low, not further from the target). After a
  * step of more than 0.5 °C toward the side among the stop, the means and the room now, out of a level or receding room
  * (rev 19 item 76, one-interval steps included) and not a rebound (a stretch that began inside a reading-only bump or
- * dip), moved counts only from the means after it.
+ * dip), moved counts only from the means after it. Rev 20 item 86: once the room's time constant is learned, a room
+ * coming back from that side whose undisturbed stretch settles past the center by the band and two sigma counts too.
  * @param   {Memory}     memory
  * @param   {Context}    ctx
  * @param   {Direction}  side  the direction about to be armed
@@ -1501,6 +1588,16 @@ function oppositeAllowed(memory, ctx, side, now) {
 	}) && (!stopBegan || toward * (current - stop.temperature) > 0)
 
 	if (moved >= OPPOSITE_MOVED - 1e-9 && !jumped && past) {
+		return true
+	}
+
+	// Rev 20 item 86: once the room's time constant is learned, the stretch's own undisturbed settling curve is evidence
+	// when the room is coming back from that side toward a base still past the center by the band and two sigma (the
+	// last run's push wearing off, F5). A room rising toward a base on that side is left to the rules below: a sun pulse
+	// looks like that, and its base lasts only as long as the sun (MG)
+	const projected = jumped ? null : settledEstimate(memory)
+
+	if (projected && toward * (current - projected.base) >= 0 && toward * (projected.base - ctx.center) > ctx.band + PROJECTION_SIGMAS * projected.sigma) {
 		return true
 	}
 
@@ -1632,7 +1729,7 @@ function shortTermRunDue(memory, observation, settings, ctx, estimate, decision,
 	}
 
 	// 1R1C: where the room is in 30 minutes on its own
-	const projected = estimate.base + (observation.room - estimate.base) * Math.exp(-SHORT_TERM_HORIZON_HOURS / TAU_HOURS)
+	const projected = estimate.base + (observation.room - estimate.base) * Math.exp(-SHORT_TERM_HORIZON_HOURS / roomTau(memory.tauFits).hours)
 	const stopD = climateReactThresholds(d, observation.target, settings.thresholds).stop
 
 	if (d === 'HEAT' ? projected <= stopD : projected >= stopD) {

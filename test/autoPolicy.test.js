@@ -2612,6 +2612,148 @@ test('rev 16 item 55b: offStretch keeps its last 12 means, through migration', (
 	}, 'HEAT', null, NOW + 4 * HOUR).offStretch.means, [])
 })
 
+/**
+ * Step AC-off readings of a room settling from 25 toward 22 with time constant tauHours, rounded to 0.1
+ * @returns {Object} the memory after `hours`
+ */
+function settle(memory, tauHours, hours) {
+	let next = memory
+
+	for (let time = NOW; time <= NOW + hours * HOUR; time += READING) {
+		const room = Math.round((22 + 3 * Math.exp(-(time - NOW) / HOUR / tauHours)) * 10) / 10
+
+		next = step(next, observation(time, { room }), settings, time).memory
+	}
+
+	return next
+}
+
+const AC_OFF = {
+	phase: 'ARMED',
+	direction: 'HEAT',
+	offSince: NOW - 10 * MINUTE,
+	lastStep: NOW - READING
+}
+
+test('rev 20 item 86: a long AC-off stretch gives one time constant fit, kept through migration and saves', () => {
+	const memory = settle(memoryWith(AC_OFF), 5, 6)
+
+	assert.equal(memory.tauFits.length, 1, JSON.stringify(memory.tauFits))
+	assert.ok(Math.abs(Math.log(memory.tauFits[0].tau / 5)) < Math.log(1.2), JSON.stringify(memory.tauFits))
+	assert.equal(memory.tauFits[0].since, memory.offStretch.since)
+	assert.ok(memory.offStretch.tauMeans.length > 12 && memory.offStretch.tauMeans.length <= 48)
+
+	const saved = JSON.parse(JSON.stringify(persistedMemory(memory, NOW + 6 * HOUR)))
+	const migrated = migrateMemory(saved, 'HEAT', null, NOW + 6 * HOUR)
+
+	assert.deepEqual(migrated.tauFits, memory.tauFits)
+	assert.deepEqual(migrated.offStretch.tauMeans, memory.offStretch.tauMeans)
+})
+
+test('rev 20 item 86: migration drops invalid time constant fits, keeps the last 12, and starts with none', () => {
+	const fit = index => {
+		return {
+			tau: 5 + index,
+			width: 0.4,
+			time: NOW + index * HOUR,
+			since: NOW + index * HOUR
+		}
+	}
+	const valid = Array.from({ length: 14 }, (_, index) => {
+		return fit(index)
+	})
+	const stored = {
+		...initialMemory('HEAT'),
+		tauFits: [...valid, null, {
+			...fit(20),
+			tau: 'slow'
+		}, {
+			...fit(21),
+			width: 0
+		}, {
+			...fit(22),
+			since: undefined
+		}]
+	}
+
+	assert.deepEqual(migrateMemory(stored, 'HEAT', null, NOW).tauFits, valid.slice(-12))
+	assert.deepEqual(migrateMemory({
+		...stored,
+		tauFits: 'none'
+	}, 'HEAT', null, NOW).tauFits, [])
+	assert.deepEqual(migrateMemory(null, 'HEAT', null, NOW).tauFits, [])
+	assert.deepEqual(initialMemory(null).tauFits, [])
+	assert.deepEqual(migrateMemory({
+		...stored,
+		offStretch: {
+			since: NOW,
+			means: [],
+			tauMeans: [{
+				time: NOW,
+				value: 24
+			}, {
+				time: 'x',
+				value: 1
+			}]
+		}
+	}, 'HEAT', null, NOW).offStretch.tauMeans, [{
+		time: NOW,
+		value: 24
+	}])
+})
+
+test('rev 20 item 86: with the room\'s time constant learned, a room coming back from a HEAT run toward a base above the target arms COOL within 2 hours; unlearned, it waits', () => {
+	const fits = [0, 1, 2].map(index => {
+		return {
+			tau: 10,
+			width: 0.3,
+			time: NOW - (index + 1) * 24 * HOUR,
+			since: NOW - (index + 1) * 24 * HOUR
+		}
+	})
+	const afterHeat = {
+		...AC_OFF,
+		lastRan: {
+			COOL: null,
+			HEAT: NOW - 20 * MINUTE
+		},
+		lastRunEnd: {
+			COOL: null,
+			HEAT: NOW - 20 * MINUTE
+		}
+	}
+	/**
+	 * When AUTO first arms COOL, with the room settling from 25 toward 23 (tau 10 h) at target 21
+	 * @returns {null|number} hours after NOW
+	 */
+	const armsCool = memory => {
+		let next = memory
+
+		for (let time = NOW; time <= NOW + 4 * HOUR; time += READING) {
+			const room = Math.round((23 + 2 * Math.exp(-(time - NOW) / HOUR / 10)) * 10) / 10
+
+			next = step(next, observation(time, {
+				room,
+				target: 21
+			}), settings, time).memory
+
+			if (next.phase === 'ARMED' && next.direction === 'COOL') {
+				return (time - NOW) / HOUR
+			}
+		}
+
+		return null
+	}
+	const learned = armsCool(memoryWith({
+		...afterHeat,
+		tauFits: fits
+	}))
+	const unlearned = armsCool(memoryWith(afterHeat))
+
+	assert.ok(learned !== null && learned <= 2, `learned: ${learned}`)
+	assert.equal(unlearned, null)
+})
+
 test('rev 16 item 55e, rev 17 item 66a: migration with no stored memory counts the stored direction as the mode the AC last ran in, 12 h 1 min ago', () => {
 	assert.deepEqual(migrateMemory(null, 'HEAT', null, NOW).lastRan, {
 		COOL: null,

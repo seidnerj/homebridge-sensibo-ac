@@ -1,7 +1,8 @@
 /**
  * A room's base temperature: where it settles with the AC off. The room follows Newton's law of cooling,
- * dT/dt = (base - T) / tau, so base = T + tau * dT/dt, with tau fixed at TAU_HOURS. Each estimate reads the trend over
- * up to 30 minutes of one AC-off stretch; recent estimates are combined.
+ * dT/dt = (base - T) / tau, so base = T + tau * dT/dt. tau is TAU_HOURS until the room's own is learned from AC-off
+ * stretches of at least 2 hours (fitTau, roomTau). Each estimate reads the trend over up to 30 minutes of one AC-off
+ * stretch; recent estimates are combined.
  */
 
 // The room recovers quickly from the last cycle right after the AC stops; only what follows tells where it settles
@@ -13,8 +14,37 @@ export const MAX_JUMP = 1
 // The trend is read over this long, and needs at least MIN_SPAN of it
 export const TREND_MILLISECONDS = 30 * 60 * 1000
 export const MIN_SPAN_MILLISECONDS = 15 * 60 * 1000
-// The room's time constant, hours
+// The room's time constant, hours, until the room's own is learned (see roomTau)
 export const TAU_HOURS = 3
+// How uncertain that default is, as a fraction of it
+export const TAU_ERROR = 0.5
+// The room's time constant before it is learned (see roomTau)
+export const DEFAULT_TAU = Object.freeze({
+	hours: TAU_HOURS,
+	error: TAU_ERROR,
+	learned: false
+})
+// A learned time constant is clamped to this range, hours
+export const MIN_TAU_HOURS = 1
+export const MAX_TAU_HOURS = 40
+// A fit needs an AC-off stretch at least this long
+export const MIN_FIT_MILLISECONDS = 2 * 60 * 60 * 1000
+// Fits kept per room, and how many must agree before the room's own time constant is used
+export const FITS_KEPT = 12
+export const MIN_CONSISTENT_FITS = 3
+// A fit agrees with the room's time constant within this factor
+const CONSISTENT_FACTOR = 1.5
+// A fit's residuals above this (°C, RMS) are a disturbance, not the room settling
+const MAX_FIT_RESIDUAL = 0.08
+// The 15 minute means are this noisy at least (0.1 °C quantization and jitter over about ten readings)
+const MIN_MEAN_NOISE = 0.02
+// The time constants a fit tries, hours: log spaced, wider than the clamp so a clamped value is still pinned
+const TAU_GRID = Array.from({ length: 161 }, (_, index) => {
+	return 0.5 * 160 ** (index / 160)
+})
+// A learned time constant is never trusted closer than this fraction
+const MIN_TAU_ERROR = 0.1
+
 // An estimate is used for this long, counting only time the AC is not running in its direction
 export const FRESH_MILLISECONDS = 3 * 60 * 60 * 1000
 // A steeper slope is clamped to this (°C per hour) for the base; the clipped part widens sigma instead
@@ -32,7 +62,7 @@ const QUANTUM = 0.1
  * @property {number} base
  * @property {number} sigma           one standard deviation, °C
  * @property {number} statVariance    from the level and slope noise
- * @property {number} tauTerm         half the extrapolation: tau being uncertain by about half
+ * @property {number} tauTerm         the extrapolation times tau's relative error (half until tau is learned)
  * @property {number} slope           °C per hour
  * @property {number} time            the last sample's time
  * @property {number} paused          milliseconds the AC ran in this estimate's direction since (see isFresh)
@@ -144,12 +174,264 @@ function clampSigma(sigma) {
 }
 
 /**
+ * @typedef {{tau: number, width: number, time: number, since: number}} TauFit  tau in hours; width is ln(high / low)
+ *   of the range the stretch allows at about two sigma; time is the last mean's; since identifies the stretch
+ * @typedef {{hours: number, error: number, learned: boolean}} RoomTau  error is a fraction of hours
+ */
+
+/**
+ * The least squares fit of T = base + amplitude * e^(-t / tau) for one tau: its sum of squared residuals
+ * @param   {number[]}  hours   since the first mean
+ * @param   {number[]}  values
+ * @param   {number}    tau
+ * @returns {number}
+ */
+function exponentialResiduals(hours, values, tau) {
+	const n = hours.length
+	const xs = hours.map(hour => {
+		return Math.exp(-hour / tau)
+	})
+	const xMean = xs.reduce((sum, x) => {
+		return sum + x
+	}, 0) / n
+	const yMean = values.reduce((sum, y) => {
+		return sum + y
+	}, 0) / n
+	let sxx = 0
+	let sxy = 0
+	let syy = 0
+
+	for (let i = 0; i < n; i++) {
+		sxx += (xs[i] - xMean) ** 2
+		sxy += (xs[i] - xMean) * (values[i] - yMean)
+		syy += (values[i] - yMean) ** 2
+	}
+
+	return sxx > 0 ? Math.max(syy - sxy ** 2 / sxx, 0) : syy
+}
+
+/**
+ * The room's time constant from one AC-off stretch's 15 minute means, by fitting T = base + (T0 - base) e^(-t / tau).
+ * Null when the stretch is under MIN_FIT_MILLISECONDS, is not shaped like the room settling (a disturbance), or does
+ * not curve enough to pin tau within a factor of 2 either way (a straight or flat stretch).
+ * @param   {{time: number, value: number}[]}  means  sorted by time, 15 minutes apart
+ * @param   {number}                           since  the stretch's identity, kept on the fit
+ * @returns {null|TauFit}
+ */
+export function fitTau(means, since) {
+	const n = means.length
+
+	if (n < 5 || means[n - 1].time - means[0].time < MIN_FIT_MILLISECONDS - 15 * 60 * 1000) {
+		return null
+	}
+
+	const hours = means.map(mean => {
+		return (mean.time - means[0].time) / HOUR
+	})
+	const values = means.map(mean => {
+		return mean.value
+	})
+	const profile = TAU_GRID.map(tau => {
+		return exponentialResiduals(hours, values, tau)
+	})
+	let best = 0
+
+	for (let i = 1; i < profile.length; i++) {
+		if (profile[i] < profile[best]) {
+			best = i
+		}
+	}
+
+	if (Math.sqrt(profile[best] / n) > MAX_FIT_RESIDUAL) {
+		return null
+	}
+
+	// The range of tau whose fit is within about two sigma of the best (a rise of 4 sigma squared)
+	const limit = profile[best] + 4 * Math.max(profile[best] / (n - 3), MIN_MEAN_NOISE ** 2)
+	let low = best
+	let high = best
+
+	while (low > 0 && profile[low - 1] <= limit) {
+		low--
+	}
+
+	while (high < profile.length - 1 && profile[high + 1] <= limit) {
+		high++
+	}
+
+	const clamp = (/** @type {number} */ tau) => {
+		return Math.min(MAX_TAU_HOURS, Math.max(MIN_TAU_HOURS, tau))
+	}
+	// A range running off the grid is open on that side; clamped, it still pins tau at the clamp
+	const lowTau = low === 0 ? MIN_TAU_HOURS : clamp(TAU_GRID[low])
+	const highTau = high === profile.length - 1 ? MAX_TAU_HOURS : clamp(TAU_GRID[high])
+	const width = Math.log(highTau / lowTau)
+
+	if (width > Math.log(4)) {
+		return null
+	}
+
+	return {
+		tau: clamp(TAU_GRID[best]),
+		width: Math.max(width, Math.log(1 + 2 * MIN_TAU_ERROR)),
+		time: means[n - 1].time,
+		since
+	}
+}
+
+/**
+ * Where an AC-off stretch settles, from all its 15 minute means and a known time constant: the least squares fit of
+ * T = base + amplitude * e^(-t / tau) for that tau. sigma counts the fit's noise and tau's error (the base moved by tau
+ * at its error either way). Null for fewer than 4 means or a stretch not shaped like the room settling.
+ * @param   {{time: number, value: number}[]}  means  sorted by time
+ * @param   {RoomTau}                          tau
+ * @returns {null|{base: number, sigma: number, statVariance: number, tauTerm: number}}
+ */
+export function projectBase(means, tau) {
+	const n = means.length
+
+	if (n < 4) {
+		return null
+	}
+
+	const hours = means.map(mean => {
+		return (mean.time - means[n - 1].time) / HOUR
+	})
+	const values = means.map(mean => {
+		return mean.value
+	})
+	/**
+	 * @param   {number}  tauHours
+	 * @returns {null|{base: number, error: number, residuals: number}}
+	 */
+	const fit = tauHours => {
+		// x is 1 at the last mean and grows into the past, so base sits at x = 0
+		const xs = hours.map(hour => {
+			return Math.exp(-hour / tauHours)
+		})
+		const xMean = xs.reduce((sum, x) => {
+			return sum + x
+		}, 0) / n
+		const yMean = values.reduce((sum, y) => {
+			return sum + y
+		}, 0) / n
+		let sxx = 0
+		let sxy = 0
+
+		for (let i = 0; i < n; i++) {
+			sxx += (xs[i] - xMean) ** 2
+			sxy += (xs[i] - xMean) * (values[i] - yMean)
+		}
+
+		if (sxx <= 0) {
+			return null
+		}
+
+		const slope = sxy / sxx
+		let residuals = 0
+
+		for (let i = 0; i < n; i++) {
+			residuals += (values[i] - yMean - slope * (xs[i] - xMean)) ** 2
+		}
+
+		const variance = Math.max(residuals / (n - 2), MIN_MEAN_NOISE ** 2)
+
+		return {
+			base: yMean - slope * xMean,
+			error: Math.sqrt(variance * (1 / n + xMean ** 2 / sxx)),
+			residuals
+		}
+	}
+	const center = fit(tau.hours)
+	const low = fit(tau.hours * (1 - tau.error))
+	const high = fit(tau.hours * (1 + tau.error))
+
+	if (!center || !low || !high || Math.sqrt(center.residuals / n) > MAX_FIT_RESIDUAL) {
+		return null
+	}
+
+	const tauTerm = Math.abs(high.base - low.base) / 2
+
+	return {
+		base: center.base,
+		sigma: clampSigma(Math.sqrt(center.error ** 2 + tauTerm ** 2)),
+		statVariance: center.error ** 2,
+		tauTerm
+	}
+}
+
+/**
+ * The room's time constant from its fits: the weighted median of ln tau (weights 1 / width squared), used once at least
+ * MIN_CONSISTENT_FITS fits agree with it within a factor of 1.5; TAU_HOURS before that
+ * @param   {TauFit[]}  fits
+ * @returns {RoomTau}
+ */
+export function roomTau(fits) {
+	const fallback = DEFAULT_TAU
+
+	if (fits.length < MIN_CONSISTENT_FITS) {
+		return fallback
+	}
+
+	const weighted = fits.map(fit => {
+		return {
+			log: Math.log(fit.tau),
+			weight: 1 / fit.width ** 2
+		}
+	}).sort((a, b) => {
+		return a.log - b.log
+	})
+	const total = weighted.reduce((sum, fit) => {
+		return sum + fit.weight
+	}, 0)
+	let running = 0
+	let median = weighted[weighted.length - 1].log
+
+	for (const fit of weighted) {
+		running += fit.weight
+
+		if (running >= total / 2) {
+			median = fit.log
+			break
+		}
+	}
+
+	const consistent = weighted.filter(fit => {
+		return Math.abs(fit.log - median) <= Math.log(CONSISTENT_FACTOR)
+	})
+
+	if (consistent.length < MIN_CONSISTENT_FITS) {
+		return fallback
+	}
+
+	const weights = consistent.reduce((sum, fit) => {
+		return sum + fit.weight
+	}, 0)
+	const log = consistent.reduce((sum, fit) => {
+		return sum + fit.weight * fit.log
+	}, 0) / weights
+	// How far the agreeing fits spread, and how well they pin it together; the larger counts
+	const spread = Math.sqrt(consistent.reduce((sum, fit) => {
+		return sum + fit.weight * (fit.log - log) ** 2
+	}, 0) / weights)
+	// A width spans about four sigma of ln tau
+	const pinned = 1 / Math.sqrt(weights) / 4
+
+	return {
+		hours: Math.exp(log),
+		error: Math.min(TAU_ERROR, Math.max(MIN_TAU_ERROR, spread, pinned)),
+		learned: true
+	}
+}
+
+/**
  * Where the room settles, from the trend over the last 30 minutes of one AC-off stretch
  * @param   {Sample[]}  segment
- * @param   {number}    tauHours
+ * @param   {RoomTau}   tau  the room's time constant (see roomTau)
  * @returns {null|BaseEstimate}
  */
-export function estimateBase(segment, tauHours) {
+export function estimateBase(segment, tau) {
+	const tauHours = tau.hours
 	const end = segment[segment.length - 1]?.time
 	const recent = segment.filter(sample => {
 		return sample.time >= end - TREND_MILLISECONDS
@@ -181,7 +463,7 @@ export function estimateBase(segment, tauHours) {
 	// base = mean + slope * (tau - xMean), and the mean and slope of a least squares fit are independent
 	const base = fit.mean + slope * (tauHours - fit.xMean)
 	const statVariance = meanError ** 2 + ((tauHours - fit.xMean) * slopeError) ** 2 + clampTerm ** 2
-	const tauTerm = Math.abs(tauHours * slope) / 2
+	const tauTerm = Math.abs(tauHours * slope) * tau.error
 
 	return {
 		base,

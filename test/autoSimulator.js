@@ -104,7 +104,42 @@ export function prng(seed) {
  * @property {null|{min: number, max: number}}  coupling  neighboring rooms exchange air at a rate in [min, max] per
  *   hour (each pair its own, seeded)
  * @property {number[]}  [startTemperatures]
+ * @property {null|number}  [learnedTau]  every room starts with its time constant learned at this many hours (three
+ *   agreeing fits from earlier days, rev 20 item 86); the room's true one is about effectiveTau(wallHours)
  */
+
+/**
+ * The settling time constant of a simulated room once its air and walls move together, hours: the slow eigenvalue of
+ * the 2-node model (the air holds 1, the walls WALL_RATIO; air to walls AIR_WALL_HOURS, walls to base wallHours)
+ * @param {number} wallHours
+ * @returns {number}
+ */
+export function effectiveTau(wallHours) {
+	const a = 1 / AIR_WALL_HOURS
+	const b = a / WALL_RATIO + 1 / wallHours
+	const trace = a + b
+	const det = a / wallHours
+
+	return 2 / (trace - Math.sqrt(trace ** 2 - 4 * det))
+}
+
+/**
+ * Three agreeing time constant fits at `tau` hours from the days before START, or none
+ * @param {null|number} tau
+ * @returns {Object[]}
+ */
+function learnedFits(tau) {
+	return tau === null
+		? []
+		: [3, 2, 1].map(days => {
+				return {
+					tau,
+					width: 0.3,
+					time: START - days * 24 * HOUR + 6 * HOUR,
+					since: START - days * 24 * HOUR
+				}
+			})
+}
 
 /**
  * @param {SimOptions} options
@@ -142,7 +177,10 @@ export function simulate(options) {
 			manualMode: null,
 			pendingUserTransition: true,
 			// Rev 17 item 70: optionally from a stored state.direction and state.lastMode with no memory
-			memory: migrateMemory(null, options.legacy?.direction ?? null, options.legacy?.lastMode ?? null, START),
+			memory: {
+				...migrateMemory(null, options.legacy?.direction ?? null, options.legacy?.lastMode ?? null, START),
+				tauFits: learnedFits(options.learnedTau ?? null)
+			},
 			// state.lastMode, written on every 'lastMode' event (rev 17 item 66b)
 			lastMode: options.legacy?.lastMode ?? null,
 			// Sensibo rejected a stop-only write since the last step (rev 17 item 69)
