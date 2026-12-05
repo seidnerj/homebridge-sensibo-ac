@@ -22,6 +22,10 @@ function options(base, overrides) {
 		shortTermRun: false,
 		seed: 1,
 		hours: 24,
+		wallHours: 2,
+		baseDrift: null,
+		failures: [],
+		armForces: false,
 		pulses: [],
 		doors: [],
 		missed: [],
@@ -71,7 +75,7 @@ function minutes(starts) {
 
 /**
  * What the plugin guarantees in every scenario: it never starts the AC within the gap, never sends after a user
- * Active off, and ARMED starts within one refresh once past start
+ * Active off, and ARMED asks to start within one refresh once past start
  * @param {Object} sim
  */
 function assertPlugin(sim) {
@@ -81,6 +85,24 @@ function assertPlugin(sim) {
 		assert.deepEqual(gaps, [], `plugin started within the gap: ${minutes(gaps)} ${describe(pod)}`)
 		assert.deepEqual(sendsAfterActiveOff(pod), [], `sent after a user Active off: ${describe(pod)}`)
 		assert.deepEqual(pod.lateStarts, [], `ARMED did not start within one refresh once past start: ${describe(pod)}`)
+	}
+}
+
+/**
+ * Rev 9 item 12: no "would force" (or force) on a pod unless a loss was injected for it
+ * @param {Object} sim
+ */
+function assertNoFalseForces(sim) {
+	for (const pod of sim.pods) {
+		const lost = sim.missed.some(entry => {
+			return entry.pod === pod.index && entry.lostAt !== undefined
+		})
+
+		if (!lost) {
+			assert.deepEqual(pod.wouldForces.map(force => {
+				return `${force.reason} at ${(force.time - START) / MINUTE}m`
+			}), [], `would force with no loss injected: ${describe(pod)}`)
+		}
 	}
 }
 
@@ -130,21 +152,73 @@ function sendsBetween(pod, from, to) {
 	})
 }
 
-for (const [base, direction] of [[15, 'HEAT'], [18, 'HEAT'], [23, 'HEAT'], [27, 'COOL'], [32, 'COOL']]) {
-	test(`base ${base} at target 25: AUTO ${direction}s, holds the room, and sends nothing over 6 steady hours`, () => {
-		const sim = simulate(options(base, {}))
-		const pod = sim.pods[0]
+/**
+ * No plugin send on any pod in [from, to)
+ * @param {Object} sim
+ * @param {number} from
+ * @param {number} to
+ */
+function assertQuiet(sim, from, to) {
+	for (const pod of sim.pods) {
+		assert.deepEqual(sendsBetween(pod, from, to).map(send => {
+			return `${send.what} at ${(send.time - START) / MINUTE}m`
+		}), [], describe(pod))
+	}
+}
 
-		assertPlugin(sim)
-		assertLoop(sim)
-		assert.equal(pod.memory.phase, 'ARMED', describe(pod))
-		assert.equal(pod.memory.direction, direction, describe(pod))
+// Design finding (rev 9 item 21, walls 5 h against tau 3 h): the estimator reads base + 3 h * slope, which puts a room
+// whose walls settle in 5 h only 3/5 of the way to its base. Base 27 reads 25.99 on average (24.3 to 27.0), base 23
+// reads 24.04 (and 78 of its 79 estimates go stale by item 16 as every heat cycle passes 25), so both reach REST and
+// alternate with ARMED: base 23 changes phase 9 times a day (REST at 182, 494, 692, 1087 min), base 27 8 times (REST at
+// 386, 730, 1117, 1372 min), each change sending Climate React and the AC
+const tauMismatch = { todo: 'design: fixed tau 3 h vs 5 h walls; estimates 3/5 of the way to the base, REST/ARMED alternate (8-9 a day)' }
+const knownMisses = {
+	'5 23': tauMismatch,
+	'5 27': tauMismatch
+}
 
-		const [low, high] = direction === 'HEAT' ? [24, 26.5] : [23.5, 26]
+for (const wallHours of [2, 5]) {
+	for (const [base, direction] of [[15, 'HEAT'], [18, 'HEAT'], [23, 'HEAT'], [27, 'COOL'], [32, 'COOL']]) {
+		const sim = once(options(base, { wallHours }))
+		const miss = knownMisses[`${wallHours} ${base}`] ?? {}
 
-		assert.ok(shareWithin(pod, START + 4 * HOUR, low, high) >= 0.9, `${shareWithin(pod, START + 4 * HOUR, low, high)} within ${low}-${high}`)
-		assert.deepEqual(sendsBetween(pod, START + 4 * HOUR, START + 10 * HOUR), [], describe(pod))
-	})
+		test(`base ${base} at target 25, walls ${wallHours} h: AUTO ${direction}s, holds the room, and the plugin keeps its guarantees`, miss, () => {
+			const pod = sim().pods[0]
+
+			assertPlugin(sim())
+			assertNoFalseForces(sim())
+			assertLoop(sim())
+			assert.equal(pod.memory.phase, 'ARMED', describe(pod))
+			assert.equal(pod.memory.direction, direction, describe(pod))
+
+			const [low, high] = direction === 'HEAT' ? [24, 26.5] : [23.5, 26]
+
+			assert.ok(shareWithin(pod, START + 4 * HOUR, low, high) >= 0.9, `${shareWithin(pod, START + 4 * HOUR, low, high)} within ${low}-${high}`)
+			assert.deepEqual(sendsBetween(pod, START + 4 * HOUR, START + 10 * HOUR), [], describe(pod))
+		})
+
+		test(`base ${base} at target 25, walls ${wallHours} h: no pod sends anything over 6 steady hours`, miss, () => {
+			assertQuiet(sim(), START + 4 * HOUR, START + 10 * HOUR)
+		})
+	}
+
+	for (const base of [18, 27]) {
+		test(`base ${base} drifting 1 °C either way over a day, walls ${wallHours} h: guarantees, gap and flip bound hold`, () => {
+			const sim = simulate(options(base, {
+				wallHours,
+				hours: 36,
+				baseDrift: {
+					amplitude: 1,
+					periodHours: 24
+				}
+			}))
+
+			assertPlugin(sim)
+			assertNoFalseForces(sim)
+			assertLoop(sim)
+			assert.equal(sim.pods[0].memory.direction, base < 25 ? 'HEAT' : 'COOL', describe(sim.pods[0]))
+		})
+	}
 }
 
 const rest = once(options(25, {}))
@@ -163,6 +237,7 @@ function firstRest() {
 
 test('base 25 at target 25: REST is reachable', () => {
 	assertPlugin(rest())
+	assertNoFalseForces(rest())
 	assertLoop(rest())
 	assert.ok(firstRest() !== null, describe(rest().pods[0]))
 })
@@ -175,17 +250,32 @@ test('base 25 at target 25: REST within 2 hours', () => {
 const cookFrom = START + 6 * HOUR
 const cookTo = cookFrom + 40 * MINUTE
 const cooking = once(options(15, {
+	wallHours: 5,
 	pulses: [{
 		pod: 0,
 		from: cookFrom,
 		to: cookTo,
 		rate: 36
+	}],
+	// The plugin restarts mid-pulse, from a save up to 15 minutes old
+	actions: [{
+		pod: 0,
+		action: 'restart',
+		time: cookFrom + 25 * MINUTE
 	}]
 }))
 
 test('a cooking pulse at base 15: the plugin keeps the gap, sends nothing after Active off, starts on time', () => {
 	assertPlugin(cooking())
 	assert.equal(cooking().pods[0].memory.direction, 'HEAT', describe(cooking().pods[0]))
+})
+
+// Design finding (rev 9 item 21, readings 1-3 min late): Climate React stops the heat at 361.5 min (26.4), but the
+// plugin's refresh still sees the 24.9 reading from 358.5, finds the room past start and sends on HEAT at 363 (26.7),
+// then off at 364.5. That 1.5 minute "run" leaves a HEAT stop at 26.7 with a 12 °C/h run slope, and the cooking pulse
+// (27.9 at 378, rising) then reads as a missed stop: "would force off" at 377.3
+test('a cooking pulse at base 15: no "would force" without a loss', { todo: 'design: a late reading restarts the AC Climate React just stopped (363 min); the pulse then reads as a missed stop' }, () => {
+	assertNoFalseForces(cooking())
 })
 
 // Rev 6: Climate React started HEAT by a crossing 7.5 min after AUTO stopped a COOL run; fixed by rev 7 item 1
@@ -208,12 +298,26 @@ const sun = once(options(18, {
 		from: sunFrom,
 		to: sunTo,
 		rate: 15
+	}],
+	// The plugin restarts as the sun leaves, from a save up to 15 minutes old
+	actions: [{
+		pod: 0,
+		action: 'restart',
+		time: sunTo + 10 * MINUTE
 	}]
 }))
 
 test('a sun pulse at base 18: the plugin keeps the gap, sends nothing after Active off, starts on time', () => {
 	assertPlugin(sun())
 	assert.equal(sun().pods[0].memory.direction, 'HEAT', describe(sun().pods[0]))
+})
+
+// Design finding (rev 9 item 12): the COOL run after the sun ends at 805.5 min; its stop is recorded at 24.4 (a late
+// reading) with the run's average slope, -2.0 °C/h, over a run that mostly held the room against the sun. The room
+// then falls toward its base (18) faster than half of that, so "would force off" fires at 816.8 and 846.8 with nothing
+// lost. Half the run's average slope is too low a bar after a long holding run
+test('a sun pulse at base 18: no "would force" without a loss', { todo: 'design: room falling to base 18 after a COOL run passes "half the run\'s average slope" (-2 °C/h); 816.8, 846.8 min' }, () => {
+	assertNoFalseForces(sun())
 })
 
 test('a sun pulse at base 18: no flapping (rev 6 flapped three times in 6 minutes at 901.5 min)', () => {
@@ -242,6 +346,7 @@ test('a door opened for 5 minutes at base 15 does not flip AUTO', () => {
 	const pod = sim.pods[0]
 
 	assertPlugin(sim)
+	assertNoFalseForces(sim)
 	assertLoop(sim)
 	assert.deepEqual(pod.flips, [], describe(pod))
 })
@@ -260,8 +365,10 @@ test('a restart while the AC runs keeps the direction and sends nothing extra', 
 	const restart = sim.actions[0].firedAt
 
 	assertPlugin(sim)
+	assertNoFalseForces(sim)
 	assertLoop(sim)
 	assert.ok(restart, 'never restarted')
+	assert.ok(pod.restarts[0].savedAge <= 15 * 60 * 1000, JSON.stringify(pod.restarts))
 	assert.deepEqual(pod.flips, [], describe(pod))
 	assert.deepEqual(sendsBetween(pod, restart, restart + 6 * HOUR), [], describe(pod))
 })
@@ -272,6 +379,7 @@ test('Fahrenheit: base 15 heats between the thresholds climateReactThresholds bu
 	const pod = fahrenheit().pods[0]
 
 	assertPlugin(fahrenheit())
+	assertNoFalseForces(fahrenheit())
 	assert.equal(pod.memory.direction, 'HEAT', describe(pod))
 	// climateReactThresholds turns a 1 °F overshoot into 1.8 °C (see the hand-back): HEAT works between 25 and 26.8
 	assert.ok(shareWithin(pod, START + 4 * HOUR, 24, 27.3) >= 0.9, `${shareWithin(pod, START + 4 * HOUR, 24, 27.3)}`)
@@ -282,7 +390,9 @@ test('Fahrenheit: at most 6 flips a day and no flapping', () => {
 	assertLoop(fahrenheit())
 })
 
+// Force-sends are armed here (alpha.18 only logs them, see the log-only test below)
 const missed = once(options(18, {
+	armForces: true,
 	missed: [{
 		pod: 0,
 		kind: 'start',
@@ -305,6 +415,7 @@ test('a missed IR start is recovered by a force-send', () => {
 	})
 
 	assertPlugin(sim)
+	assertNoFalseForces(sim)
 	assert.ok(start.lostAt, 'the injector lost nothing')
 	assert.ok(pod.forces.some(force => {
 		return force.what === 'start' && force.time > start.lostAt
@@ -320,6 +431,7 @@ test('a missed IR start and a missed IR stop are recovered by force-sends', () =
 	const [start, stop] = sim.missed
 
 	assertPlugin(sim)
+	assertNoFalseForces(sim)
 	assert.ok(start.lostAt && stop.lostAt, 'the injector lost nothing')
 
 	const onAgain = pod.readings.find(reading => {
@@ -342,6 +454,76 @@ test('a missed IR stop does not flip AUTO', () => {
 	assert.deepEqual(missed().pods[0].flips, [], describe(missed().pods[0]))
 })
 
+for (const kind of ['start', 'stop']) {
+	test(`alpha.18 log-only: a missed IR ${kind} is logged as "would force", nothing is force-sent`, () => {
+		// Unarmed, a lost start is never recovered by the plugin: the AC stays off while Sensibo reports it on
+		const sim = simulate(options(18, {
+			missed: [{
+				pod: 0,
+				kind,
+				from: START + 7 * HOUR,
+				count: 1
+			}]
+		}))
+		const pod = sim.pods[0]
+		const lost = sim.missed[0].lostAt
+
+		assertPlugin(sim)
+		assertNoFalseForces(sim)
+		assert.ok(lost, 'the injector lost nothing')
+		assert.deepEqual(pod.forces, [])
+		assert.ok(pod.wouldForces.some(force => {
+			return force.type === 'wouldForce' && force.reason === `missed ${kind}` && force.time - lost <= 45 * MINUTE
+		}), JSON.stringify(pod.wouldForces))
+	})
+}
+
+const throttledFrom = START + 6 * HOUR
+const throttled = once(options(18, {
+	failures: [{
+		// Sensibo throttles a fifth of all commands all day
+		from: START,
+		to: START + 24 * HOUR,
+		rate: 0.2,
+		kinds: ['ac', 'climateReact']
+	}, {
+		// and for 20 minutes every Climate React write fails while the AC writes land
+		pod: 0,
+		from: throttledFrom,
+		to: throttledFrom + 20 * MINUTE,
+		rate: 1,
+		kinds: ['climateReact']
+	}],
+	actions: [{
+		pod: 0,
+		action: 'target',
+		time: throttledFrom + 5 * MINUTE,
+		value: 23
+	}, {
+		pod: 0,
+		action: 'restart',
+		time: throttledFrom + 10 * MINUTE
+	}]
+}))
+
+test('429s: the plugin keeps its guarantees when commands fail, Climate React writes included', () => {
+	assertPlugin(throttled())
+	assertNoFalseForces(throttled())
+	assertLoop(throttled())
+})
+
+test('429s: Sensibo has the new target\'s Climate React within 6 minutes of the writes landing again', () => {
+	const pod = throttled().pods[0]
+	const landed = pod.sends.find(send => {
+		return send.time >= throttledFrom + 20 * MINUTE && send.ok && send.what.startsWith('climateReact')
+	})
+
+	assert.ok(landed && landed.time - (throttledFrom + 20 * MINUTE) <= 6 * MINUTE, JSON.stringify(pod.sends.filter(send => {
+		return send.time >= throttledFrom
+	}).slice(0, 12)))
+	assert.equal(pod.sensibo.climateReact.low, 23)
+})
+
 test('a 20 minute outage changes nothing for good', () => {
 	const sim = simulate(options(18, {
 		outages: [{
@@ -352,6 +534,7 @@ test('a 20 minute outage changes nothing for good', () => {
 	const pod = sim.pods[0]
 
 	assertPlugin(sim)
+	assertNoFalseForces(sim)
 	assertLoop(sim)
 	assert.deepEqual(pod.flips, [], describe(pod))
 	assert.ok(shareWithin(pod, START + 4 * HOUR, 24, 26.5) >= 0.9)
@@ -388,6 +571,7 @@ test('a target change with a fresh estimate changes the wanted state within one 
 	const around = aroundTransition(pod, at)
 
 	assertPlugin(sim)
+	assertNoFalseForces(sim)
 	assertLoop(sim)
 	assert.ok(pod.memory.estimates.some(estimate => {
 		return estimate.time > at - 3 * HOUR && estimate.time <= at
@@ -410,6 +594,7 @@ test('a target change with no estimate yet changes the wanted state within one r
 	const around = aroundTransition(pod, at)
 
 	assertPlugin(sim)
+	assertNoFalseForces(sim)
 	assertLoop(sim)
 	assert.equal(pod.memory.estimates.filter(estimate => {
 		return estimate.time <= at
@@ -431,6 +616,7 @@ test('Active off while the AC runs: no plugin send afterwards', () => {
 	const pod = sim.pods[0]
 
 	assertPlugin(sim)
+	assertNoFalseForces(sim)
 	assertLoop(sim)
 	assert.ok(pod.activeOffAt)
 	assert.equal(pod.physical.on, false)
@@ -451,6 +637,7 @@ test('Active off right after a start: no plugin send afterwards', () => {
 	const pod = sim.pods[0]
 
 	assertPlugin(sim)
+	assertNoFalseForces(sim)
 	assertLoop(sim)
 	assert.ok(pod.activeOffAt)
 	assert.equal(pod.physical.on, false)
@@ -467,15 +654,23 @@ test('alpha.19 preview: with the short-term run on, a cooking pulse at base 15 k
 		}]
 	}))
 
+	// The pulse's "would force" is the cooking finding above
 	assertPlugin(sim)
 })
 
 test('five ACs at mixed bases (23 to 27) on one outdoor unit keep the gap and the flip bound', () => {
 	const sim = simulate(options(25, {
 		seed: 7,
-		hours: 36
+		hours: 36,
+		wallHours: 5,
+		actions: [{
+			pod: 0,
+			action: 'restart',
+			time: START + 20 * HOUR
+		}]
 	}))
 
 	assertPlugin(sim)
+	assertNoFalseForces(sim)
 	assertLoop(sim)
 })
