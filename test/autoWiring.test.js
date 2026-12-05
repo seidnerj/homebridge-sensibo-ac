@@ -677,6 +677,41 @@ describe('AUTO wiring: fan and swing changes in AUTO', () => {
 	})
 })
 
+describe('AUTO wiring: leaving AUTO for COOL', () => {
+	for (const refreshed of [false, true]) {
+		test(`COOL after AUTO starts from the AUTO target${refreshed ? ', also after a refresh reported the old one' : ''}`, async () => {
+			const ac = autoAc({}, {
+				on: false,
+				mode: 'cool',
+				room: 23
+			})
+
+			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+			ac.auto.setTarget(22)
+
+			if (refreshed) {
+				await ac.refresh()
+				assert.equal(ac.sensibo.targetTemperature, 24)
+				assert.ok(ac.acSends().every(acState => {
+					return acState.targetTemperature !== 22
+				}), JSON.stringify(ac.acSends()))
+			}
+
+			await pressMode(ac.ac, TargetHeaterCoolerState.COOL)
+			await flushCommands()
+			await ac.auto.queue
+
+			const climateReact = ac.climateReactSends().at(-1)
+
+			assert.equal(ac.acSends().at(-1).targetTemperature, 22)
+			assert.equal(ac.acSends().at(-1).mode, 'cool')
+			assert.equal(climateReact.highTemperatureState.targetTemperature, 22)
+			assert.equal(climateReact.lowTemperatureThreshold, 21)
+			assert.equal(climateReact.highTemperatureThreshold, 23)
+		})
+	}
+})
+
 describe('AUTO wiring: what Sensibo answers', () => {
 	for (const [name, refused] of [['a 400', 'badRequest'], ['a 200 whose status is not success', 'failure']]) {
 		test(`a stop-only Climate React Sensibo answers with ${name} is disabled at the next step, not after 6 minutes`, async () => {

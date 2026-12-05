@@ -324,6 +324,12 @@ export default class AutoClimateReact {
 			this.userTransition = true
 		}
 
+		// From AUTO: the COOL/HEAT command and Climate React that follow are built from the device's target, which a
+		// refresh may have reset to what Sensibo holds
+		if (this.state.auto) {
+			this.cacheTarget(this.state.target)
+		}
+
 		this.state.active = true
 		this.state.auto = false
 		this.state.manualMode = mode
@@ -366,6 +372,19 @@ export default class AutoClimateReact {
 	}
 
 	/**
+	 * The AUTO target into the plugin's cached copy of the device (not the proxy, which would send or refresh), so a
+	 * switch to COOL or HEAT starts from it
+	 * @param {number} target
+	 */
+	cacheTarget(target) {
+		const cached = this.platform.cachedState.devices?.[this.device.id]
+
+		if (cached) {
+			cached.targetTemperature = target
+		}
+	}
+
+	/**
 	 * A changed target is a user transition (rev 9 item 22)
 	 * @param {number} target  clamped to the ranges HomeKit shows
 	 */
@@ -381,6 +400,13 @@ export default class AutoClimateReact {
 		}
 
 		this.state.target = clamped
+
+		// Not in manual COOL/HEAT: the caller writes the target through the proxy next, which sends nothing for a value
+		// already cached
+		if (this.state.auto) {
+			this.cacheTarget(clamped)
+		}
+
 		// A new target gets a fresh 30 minutes of re-sends
 		this.resetClimateReactResend()
 		this.climateReactSent = null
@@ -976,6 +1002,7 @@ export default class AutoClimateReact {
 
 		log.warn(`${this.device.name} - Auto: Sensibo did not take Climate React for 30 minutes, showing its target ${target} in HomeKit`)
 		this.state.target = target
+		this.cacheTarget(target)
 		this.climateReactSent = null
 		this.save()
 		this.device.updateHeaterCoolerTarget()
