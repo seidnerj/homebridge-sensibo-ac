@@ -224,7 +224,8 @@ export default class AutoClimateReact {
 		// reported.climateReact is what the plugin last wrote, not yet what Sensibo reported (cleared by observe): a
 		// match then proves nothing, so the re-send clocks keep running
 		this.climateReactAssumed = false
-		// Set by a fan, swing or light change in AUTO: the next refresh writes Climate React with them
+		// Set by a fan, swing or light change in AUTO: the next refresh writes Climate React with them; cleared only by a
+		// write that landed
 		this.climateReactDirty = false
 		// A force-off that failed is sent again at the next refresh while the AC is still wanted off and reported off
 		this.forceOffPending = false
@@ -914,8 +915,6 @@ export default class AutoClimateReact {
 			return null
 		}
 
-		this.climateReactDirty = false
-
 		const key = JSON.stringify(climateReact)
 		const sent = this.climateReactSent
 
@@ -1220,6 +1219,13 @@ export default class AutoClimateReact {
 		const device = this.device
 
 		return this.enqueue(async () => {
+			// The payload carries the fan, swing and light as they are now; a change after this point marks it dirty again
+			const dirty = climateReact.enabled && this.climateReactDirty
+
+			if (dirty) {
+				this.climateReactDirty = false
+			}
+
 			const payload = this.climateReactPayload(climateReact)
 			const log = this.platform.log
 
@@ -1231,6 +1237,8 @@ export default class AutoClimateReact {
 				await this.platform.sensiboApi.setDeviceClimateReactState(device.id, payload)
 			} catch (error) {
 				log.warn(`${device.name} - Auto: sending Climate React failed: ${error?.message ?? error}`)
+				// The fan, swing or light change is still to be written
+				this.climateReactDirty ||= dirty
 
 				if (climateReact.stopOnly && isRefusal(error)) {
 					this.stopOnlyRejected = true

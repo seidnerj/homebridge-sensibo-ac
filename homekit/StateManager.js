@@ -672,6 +672,9 @@ export default (device, platform) => {
 
 				if (setMode(device, lastMode)) {
 					updateClimateReact(device, enableClimateReactAutoSetup)
+				} else if (device.autoClimateReact?.state.active && device.autoClimateReact.state.auto) {
+					// In AUTO setMode leaves Climate React to the policy: its states carry the fan and swing
+					device.autoClimateReact.climateReactChanged()
 				}
 
 				callback()
@@ -689,6 +692,9 @@ export default (device, platform) => {
 
 				if (setMode(device, lastMode)) {
 					updateClimateReact(device, enableClimateReactAutoSetup)
+				} else if (device.autoClimateReact?.state.active && device.autoClimateReact.state.auto) {
+					// In AUTO setMode leaves Climate React to the policy: its states carry the fan and swing
+					device.autoClimateReact.climateReactChanged()
 				}
 
 				callback()

@@ -622,6 +622,61 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 	})
 })
 
+describe('AUTO wiring: fan and swing changes in AUTO', () => {
+	for (const [characteristic, value] of [['ACRotationSpeed', 75], ['ACSwing', hap.Characteristic.SwingMode.SWING_ENABLED]]) {
+		test(`${characteristic} from HomeKit in AUTO rewrites Climate React at the next refresh`, async () => {
+			const ac = autoAc({}, {
+				on: false,
+				mode: 'cool',
+				room: 20
+			})
+
+			ac.auto.setTarget(25)
+			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+			await ac.refresh()
+			mock.timers.tick(1.5 * MINUTE)
+			await ac.refresh()
+
+			const writes = ac.climateReactSends().length
+
+			await homeKitSet(ac.ac, characteristic, value)
+			await flushCommands()
+			mock.timers.tick(1.5 * MINUTE)
+			await ac.refresh()
+
+			assert.equal(ac.climateReactSends().length, writes + 1)
+			assert.equal(ac.climateReactSends().at(-1).lowTemperatureState.mode, 'heat')
+		})
+	}
+
+	test('a fan change whose Climate React write failed is written again', async () => {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'cool',
+			room: 20
+		})
+
+		ac.auto.setTarget(25)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await ac.refresh()
+		mock.timers.tick(1.5 * MINUTE)
+		await ac.refresh()
+
+		const writes = ac.climateReactSends().length
+
+		ac.auto.climateReactChanged()
+		ac.failures.push(rejections.tooMany)
+		mock.timers.tick(1.5 * MINUTE)
+		await ac.refresh()
+		assert.equal(ac.climateReactSends().length, writes + 1)
+		assert.equal(ac.auto.climateReactDirty, true)
+
+		await run(ac, 4.5, 0)
+		assert.equal(ac.climateReactSends().length, writes + 2)
+		assert.equal(ac.auto.climateReactDirty, false)
+	})
+})
+
 describe('AUTO wiring: what Sensibo answers', () => {
 	for (const [name, refused] of [['a 400', 'badRequest'], ['a 200 whose status is not success', 'failure']]) {
 		test(`a stop-only Climate React Sensibo answers with ${name} is disabled at the next step, not after 6 minutes`, async () => {
