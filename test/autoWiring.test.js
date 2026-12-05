@@ -9,7 +9,7 @@ import AutoClimateReact, {
 } from '../homekit/AutoClimateReact.js'
 import SensiboApi from '../sensibo/SensiboAPI.js'
 import {
-	acDevice, callsTo, fakePlatform, homeKitSet, makeAirConditioner, pressMode, settle
+	acDevice, callsTo, fakePlatform, homeKitGet, homeKitSet, makeAirConditioner, pressMode, settle
 } from './helpers.js'
 
 const { TargetHeaterCoolerState } = hap.Characteristic
@@ -969,6 +969,120 @@ describe('AUTO wiring: what Sensibo answers', () => {
 			return smartMode.enabled
 		}))
 		assert.equal(ac.auto.memory.stopOnlyRejected, false)
+	})
+})
+
+describe('AUTO wiring: guards around the user\'s commands', () => {
+	/**
+	 * An AC heating in AUTO: Climate React for HEAT set up and the AC on in HEAT
+	 * @returns {Promise<Object>}  from autoAc
+	 */
+	async function heating() {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'cool',
+			room: 20
+		})
+
+		ac.auto.setTarget(25)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await ac.refresh()
+		assert.equal(ac.sensibo.on, true)
+		assert.equal(ac.sensibo.mode, 'heat')
+
+		return ac
+	}
+
+	test('after the user\'s Active off, a remaining Climate React repeat of an "on" is not allowed', async () => {
+		const ac = await heating()
+
+		await homeKitSet(ac.ac, 'ACActive', 0)
+
+		assert.deepEqual(ac.auto.wanted.ac, {
+			on: false,
+			mode: null
+		})
+		assert.equal(ac.auto.repeatAllowed({
+			active: true,
+			mode: 'HEAT'
+		}), false)
+		assert.equal(ac.auto.repeatAllowed({
+			active: false,
+			mode: 'HEAT'
+		}), true)
+	})
+
+	test('an offline pod is no neighbor: its frozen report does not count for the other pods', async () => {
+		const ac = await heating()
+
+		assert.equal(ac.auto.asOtherPod(1).on, true)
+
+		ac.platform.offlinePods = new Map([['pod1', 'reading 20 min old']])
+		assert.equal(ac.auto.asOtherPod(1), null)
+	})
+
+	test('ACActive reads 1 while AUTO is on, even when Sensibo last reported FAN or DRY', async () => {
+		for (const mode of ['fan', 'dry']) {
+			const ac = await heating()
+
+			ac.sensibo.mode = mode
+			mock.timers.tick(1.5 * MINUTE)
+			await ac.refresh()
+
+			assert.equal(ac.auto.state.active, true)
+			assert.equal(ac.ac.state.mode, mode.toUpperCase())
+			assert.equal(await homeKitGet(ac.ac, 'ACActive'), 1, mode)
+		}
+	})
+
+	test('a StateHandler command scheduled while another is in flight still holds the queue after the first lands', async () => {
+		const ac = await heating()
+		const auto = ac.auto
+
+		auto.noteStateHandlerScheduled()
+		auto.noteStateHandlerSend({
+			on: true,
+			mode: 'heat'
+		})
+		auto.noteStateHandlerScheduled()
+		auto.stateHandlerSendDone()
+
+		assert.equal(auto.stateHandlerPending, true)
+		assert.equal(auto.stateHandlerInFlight, 0)
+
+		auto.noteStateHandlerSend({
+			on: true,
+			mode: 'heat'
+		})
+		auto.stateHandlerSendDone()
+		assert.equal(auto.stateHandlerPending, false)
+	})
+
+	test('FAN picked while an AUTO AC send waits in the queue: the queued send is dropped', async () => {
+		const ac = await heating()
+		const before = ac.acSends().length
+
+		ac.platform.autoNextSend = Date.now() + 500
+
+		const queued = ac.auto.sendAc({
+			on: true,
+			mode: 'HEAT',
+			force: false,
+			key: 'on HEAT'
+		}, Date.now())
+
+		await homeKitSet(ac.ac, 'FanActive', 1)
+		assert.equal(ac.auto.wanted, null)
+		mock.timers.tick(500)
+		await settle()
+
+		assert.equal(await queued, false)
+		assert.equal(ac.acSends().length, before)
+
+		await flushCommands()
+		assert.deepEqual(ac.acSends().slice(before).map(acState => {
+			return acState.mode
+		}), ['fan'])
 	})
 })
 

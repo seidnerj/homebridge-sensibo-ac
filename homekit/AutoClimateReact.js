@@ -372,6 +372,8 @@ export default class AutoClimateReact {
 	leave() {
 		this.state.active = false
 		this.memory.lastActive = false
+		// An AC send already queued finds nothing wanted and is dropped (see sendAc)
+		this.wanted = null
 		this.save()
 	}
 
@@ -687,6 +689,8 @@ export default class AutoClimateReact {
 	 * @param {{on: boolean, mode: string}} acState  as sent to Sensibo
 	 */
 	noteStateHandlerSend(acState) {
+		// The debounce fired; a change made while this send is in flight schedules a new one (noteStateHandlerScheduled)
+		this.stateHandlerPending = false
 		this.stateHandlerSends++
 		this.stateHandlerInFlight++
 		this.acSent = {
@@ -707,17 +711,17 @@ export default class AutoClimateReact {
 
 	stateHandlerSendDone() {
 		this.stateHandlerInFlight = Math.max(0, this.stateHandlerInFlight - 1)
-		this.stateHandlerPending = false
 	}
 
 	/**
-	 * Whether a repeat of a Climate React action (repeatClimateReactAction) may still go out: in AUTO, not when it
-	 * turns the AC to something other than what the policy wants (the fire-time guard)
+	 * Whether a repeat of a Climate React action (repeatClimateReactAction) may still go out: not when it turns the AC
+	 * to something other than what the policy wants (the fire-time guard). That includes the off the user's Active off
+	 * holds, so a remaining repeat of an "on" cannot restart the AC.
 	 * @param   {{active: boolean, mode: string}}  state  the state the repeat sends
 	 * @returns {boolean}
 	 */
 	repeatAllowed(state) {
-		const ac = this.state.active && this.state.auto ? this.wanted?.ac : null
+		const ac = this.wanted?.ac
 
 		if (!ac) {
 			return true
@@ -832,7 +836,8 @@ export default class AutoClimateReact {
 	 * @returns {null|import('./autoPolicy.js').OtherPod}
 	 */
 	asOtherPod(pass) {
-		if (!this.reported) {
+		// An offline pod's last report is frozen: it says nothing about what its AC does now
+		if (!this.reported || this.device.podOffline()) {
 			return null
 		}
 
@@ -1277,8 +1282,9 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Queues an AC write. At fire time it is dropped if StateHandler sent a command for this pod since it was queued, or
-	 * if the policy now wants something else (forces excepted). The send time is recorded when queued.
+	 * Queues an AC write. At fire time it is dropped while a StateHandler command for this pod waits for its debounce or
+	 * is in flight, and (forces excepted) if StateHandler sent a command since it was queued or the policy now wants
+	 * something else. The send time is recorded when queued.
 	 * @param   {{on: boolean, mode: null|string, force: boolean, key: string}}  ac
 	 * @param   {number}  now
 	 * @returns {Promise<boolean>}  whether it landed
@@ -1293,6 +1299,11 @@ export default class AutoClimateReact {
 		}
 
 		return this.enqueue(async () => {
+			// The user's command wins
+			if (this.stateHandlerPending || this.stateHandlerInFlight > 0) {
+				return false
+			}
+
 			if (!ac.force && (this.stateHandlerSends !== stamp || !this.wanted?.ac || acKey(this.wanted.ac) !== ac.key)) {
 				return false
 			}
