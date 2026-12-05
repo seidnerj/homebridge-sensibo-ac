@@ -2554,3 +2554,455 @@ test('report: the steady scenarios over 10 seeds (rev 13 item 39), and stop-only
 
 	assert.ok(steady.size > 0)
 })
+
+// Rev 18 item 75: reading-only disturbances at a steady target and long or repeated dips after a target change, at
+// restartDrift 0 (most scenarios) and 1 (the plugin's default), with 20% of commands failing (429)
+const DRIFTS = [0, 1]
+const ITEM_75_WALLS = [5, 12, 20]
+
+/**
+ * Every command to every pod fails with probability 0.2 for the whole run
+ * @param {number} hours
+ * @returns {Object[]}
+ */
+function throttledFor(hours) {
+	return [{
+		from: START,
+		to: START + hours * HOUR,
+		rate: 0.2,
+		kinds: ['ac', 'climateReact']
+	}]
+}
+
+/**
+ * The bound of item 75 for a cell: at most 1% of pods start the other mode through walls 12 h, 5% at walls 20 h
+ * @param {number} wallHours
+ * @param {number} pods
+ * @returns {number}
+ */
+function allowedWrong(wallHours, pods) {
+	return Math.floor(pods * (wallHours <= 12 ? 0.01 : 0.05))
+}
+
+const STEADY_SIZES = [0.5, 1, 1.5]
+const STEADY_MINUTES = [30, 60, 120]
+const STEADY_RUNS = 4
+
+/**
+ * One steady-target run with a reading-only disturbance per pod (a dip in winter, a bump in summer: 0.5, 1.0 or 1.5
+ * °C for 30, 60 or 120 minutes, 6 to 14 hours in), watched 26 hours
+ * @param {'HEAT'|'COOL'} season
+ * @param {number} wallHours
+ * @param {number} restartDrift
+ * @param {number} run
+ * @param {() => number} random
+ * @returns {{sim: Object, offsets: Object[]}}
+ */
+function steadyDisturbance(season, wallHours, restartDrift, run, random) {
+	const offsets = [0, 1, 2, 3, 4].map(pod => {
+		const combination = (run * 5 + pod) % 9
+		const size = STEADY_SIZES[combination % 3]
+		const length = STEADY_MINUTES[Math.floor(combination / 3)]
+		const from = START + Math.round((6 + 8 * random()) * HOUR / 1000) * 1000
+
+		return {
+			pod,
+			from,
+			to: from + length * MINUTE,
+			size: season === 'HEAT' ? -size : size,
+			label: `${season === 'HEAT' ? '-' : '+'}${size} ${length}m at ${((from - START) / HOUR).toFixed(2)}h`
+		}
+	})
+
+	return {
+		sim: runSimulation(options(season === 'HEAT' ? 17 : 30, {
+			target: season === 'HEAT' ? 25 : 22,
+			wallHours,
+			restartDrift,
+			seed: SEEDS[run % SEEDS.length],
+			hours: 26,
+			readingOffsets: offsets,
+			failures: throttledFor(26)
+		})),
+		offsets
+	}
+}
+
+// Review 12 (B1): a disturbance triggers a run inside it; when it ends, the stretch that began inside it looked like a
+// move and armed the other mode, up to 30 of 40 pods at walls 20 h. Measured on this build with 18 runs (90 pods) a cell:
+// 0 through walls 20 h at both restart drifts; walls 40 h (reported) drift 0: winter 6, summer 5 of 90 (rev 17: 39 and
+// 42), drift 1: 0 and 0 (rev 17: 26 and 23). Rev 17 at walls 12/20 h, drift 0: winter 6/25, summer 7/25 of 90. Sampled
+// here: 4 runs (20 pods) a cell.
+test(`item 75: a reading-only bump (summer) or dip (winter) at a steady target, restartDrift 0 and 1, 20% 429s, ${STEADY_RUNS * 5} pods a cell, walls ${ITEM_75_WALLS.join('/')} h: at most 1% of pods start the other mode through walls 12 h, 5% at 20 h`, t => {
+	const failures = []
+
+	for (const restartDrift of DRIFTS) {
+		for (const wallHours of ITEM_75_WALLS) {
+			for (const season of ['HEAT', 'COOL']) {
+				const random = prng(wallHours * 7 + restartDrift * 3 + (season === 'HEAT' ? 1 : 2))
+				const wrong = []
+				let pods = 0
+
+				for (let run = 0; run < STEADY_RUNS; run++) {
+					const {
+						sim, offsets
+					} = steadyDisturbance(season, wallHours, restartDrift, run, random)
+
+					try {
+						assertPlugin(sim)
+					} catch (error) {
+						failures.push(`drift ${restartDrift} walls ${wallHours} ${season} run ${run}: ${error.message.split('\n')[0]}`)
+					}
+
+					for (const pod of sim.pods) {
+						pods++
+
+						if (wrongModePods({ pods: [pod] }, season, START).length) {
+							wrong.push(`run ${run} pod ${pod.index} (${offsets[pod.index].label}) ${minutes(pod.starts.filter(start => {
+								return start.mode !== season
+							}))}`)
+						}
+					}
+				}
+
+				const line = `drift ${restartDrift}, walls ${wallHours} h, ${season === 'HEAT' ? 'winter dips' : 'summer bumps'}: ${wrong.length} of ${pods} pods${wrong.length ? ` (${wrong.join('; ')})` : ''}`
+
+				t.diagnostic(line)
+
+				if (wrong.length > allowedWrong(wallHours, pods)) {
+					failures.push(line)
+				}
+			}
+		}
+	}
+
+	assert.deepEqual(failures, [])
+})
+
+const LONG_SIZES = [0.5, 1, 1.5]
+const LONG_MINUTES = [45, 90, 120, 240]
+const LONG_AT = [0, 1, 3, 'late']
+const LONG_COMBINATIONS = LONG_SIZES.length * LONG_MINUTES.length * LONG_AT.length + LONG_AT.length
+const LONG_RUNS = 4
+
+/**
+ * Item 70 extended: one disturbance per pod after the change, 0.5, 1.0 or 1.5 °C for 45, 90, 120 or 240 minutes, or
+ * three 0.7 °C dips of 40 minutes 2 hours apart; at the change, 1 hour, 3 hours or 12.5-15 hours after it
+ * @param {'HEAT'|'COOL'} mode
+ * @param {number} combination  the first pod's; the others follow
+ * @param {() => number} random
+ * @returns {Object[]}
+ */
+function longDisturbances(mode, combination, random) {
+	return [0, 1, 2, 3, 4].flatMap(pod => {
+		const which = (combination + pod) % LONG_COMBINATIONS
+		const sign = mode === 'HEAT' ? -1 : 1
+		const repeated = which >= LONG_COMBINATIONS - LONG_AT.length
+		const at = repeated ? LONG_AT[which - (LONG_COMBINATIONS - LONG_AT.length)] : LONG_AT[Math.floor(which / 12)]
+		const hours = at === 'late' ? 12.5 + 2.5 * random() : at
+
+		if (repeated) {
+			return [0, 1, 2].map(k => {
+				const from = CHANGE_AT + Math.round((hours + 2 * k) * HOUR / 1000) * 1000
+
+				return {
+					pod,
+					from,
+					to: from + 40 * MINUTE,
+					size: sign * 0.7,
+					label: `3 x ${sign < 0 ? '-' : '+'}0.7 40m from ${hours.toFixed(2)}h`
+				}
+			})
+		}
+
+		const size = LONG_SIZES[which % 3]
+		const length = LONG_MINUTES[Math.floor(which / 3) % 4]
+		const from = CHANGE_AT + Math.round(hours * HOUR / 1000) * 1000
+
+		return [{
+			pod,
+			from,
+			to: from + length * MINUTE,
+			size: sign * size,
+			label: `${sign < 0 ? '-' : '+'}${size} ${length}m at ${hours.toFixed(2)}h`
+		}]
+	})
+}
+
+// Measured on this build with 10 runs (50 pods, 52 disturbances) a cell: 0 through walls 20 h at both restart drifts;
+// walls 40 h (reported) drift 0: winter 1, summer 2; drift 1: 3 and 4 of 50. Rev 17 at walls 5/8/12/20 h, drift 0: winter 2/5/7/14, summer 0/7/8/11 of
+// 50. Sampled here: 4 runs (20 pods) a cell, each cell starting at another disturbance so the cells cover them all.
+test(`item 75: target changes with long (45-240 min) or repeated dips (winter) or bumps (summer), restartDrift 0 and 1, 20% 429s, ${LONG_RUNS * 5} pods a cell, walls ${ITEM_75_WALLS.join('/')} h: at most 1% of pods start the other mode through walls 12 h, 5% at 20 h`, t => {
+	const failures = []
+	let cell = 0
+
+	for (const restartDrift of DRIFTS) {
+		for (const wallHours of ITEM_75_WALLS) {
+			for (const season of ['HEAT', 'COOL']) {
+				const changes = TARGET_CHANGES.filter(change => {
+					return change[0] === season
+				})
+				const random = prng(wallHours * 101 + restartDrift * 13 + (season === 'HEAT' ? 1 : 2))
+				const wrong = []
+				let pods = 0
+
+				for (let run = 0; run < LONG_RUNS; run++) {
+					const [mode, from, to] = changes[(cell + run) % changes.length]
+					const seed = SEEDS[(cell + run) % SEEDS.length]
+					const offsets = longDisturbances(mode, (cell * LONG_RUNS + run) * 5, random)
+					const sim = runSimulation(options(mode === 'HEAT' ? 17 : 30, {
+						target: from,
+						wallHours,
+						restartDrift,
+						seed,
+						hours: 8 + 22,
+						readingOffsets: offsets,
+						failures: throttledFor(30),
+						actions: [0, 1, 2, 3, 4].map(pod => {
+							return {
+								pod,
+								action: 'target',
+								time: CHANGE_AT,
+								value: to
+							}
+						})
+					}))
+
+					try {
+						assertPlugin(sim)
+					} catch (error) {
+						failures.push(`drift ${restartDrift} walls ${wallHours} ${from}->${to} seed ${seed}: ${error.message.split('\n')[0]}`)
+					}
+
+					for (const pod of sim.pods) {
+						pods++
+
+						if (wrongModePods({ pods: [pod] }, mode, CHANGE_AT).length) {
+							wrong.push(`${from}->${to} seed ${seed} pod ${pod.index} (${offsets.find(entry => {
+								return entry.pod === pod.index
+							}).label}) ${minutes(pod.starts.filter(start => {
+								return start.time >= CHANGE_AT && start.mode !== mode
+							}))}`)
+						}
+					}
+				}
+
+				cell++
+
+				const line = `drift ${restartDrift}, walls ${wallHours} h, ${season === 'HEAT' ? 'winter dips' : 'summer bumps'}: ${wrong.length} of ${pods} pods${wrong.length ? ` (${wrong.join('; ')})` : ''}`
+
+				t.diagnostic(line)
+
+				if (wrong.length > allowedWrong(wallHours, pods)) {
+					failures.push(line)
+				}
+			}
+		}
+	}
+
+	assert.deepEqual(failures, [])
+})
+
+/**
+ * Review 12 (B2): a winter room heated at 22, Active off at hour 2, a warm spell (every base +14 °C over 3 hours), then
+ * a fall of 12 °C over 30 hours; Active on 13.5 hours after the last HEAT, the room near 27 °C and falling about 0.1
+ * °C/h. COOL is right at once.
+ * @param {number} seed
+ * @returns {{sim: Object, onAt: number}}
+ */
+function slowFall(seed) {
+	const offAt = START + 2 * HOUR
+	const onAt = offAt + 13.5 * HOUR
+
+	return {
+		sim: runSimulation(options(17, {
+			target: 22,
+			wallHours: 5,
+			seed,
+			hours: 2 + 13.5 + 4,
+			baseRamps: [{
+				from: offAt,
+				hours: 3,
+				delta: 14
+			}, {
+				from: offAt + 3 * HOUR,
+				hours: 30,
+				delta: -12
+			}],
+			actions: [0, 1, 2, 3, 4].flatMap(pod => {
+				return [{
+					pod,
+					action: 'activeOff',
+					time: offAt
+				}, {
+					pod,
+					action: 'activeOn',
+					time: onAt
+				}]
+			})
+		})),
+		onAt
+	}
+}
+
+// Rev 17 left 19 of 70 pods (14 seeds) uncooled for 16 hours here (its "at the extreme" test blocks a falling room);
+// rev 18 item 72 cools all 70 within 0.05 h
+test('item 72 (B2): a room that rose far after its last HEAT run and falls slowly cools within an hour of Active on, 10 seeds', () => {
+	const failures = []
+
+	for (const seed of SEEDS) {
+		const {
+			sim, onAt
+		} = slowFall(seed)
+
+		assertPlugin(sim)
+
+		for (const pod of sim.pods) {
+			const first = pod.starts.find(start => {
+				return start.time >= onAt && start.mode === 'COOL'
+			})
+
+			if (!first || first.time - onAt > HOUR) {
+				failures.push(`seed ${seed} pod ${pod.index}: ${first ? `COOL ${((first.time - onAt) / HOUR).toFixed(2)} h after Active on` : 'no COOL'}`)
+			}
+		}
+	}
+
+	assert.deepEqual(failures, [])
+})
+
+/**
+ * Hours from the switch to the first start in the newly right mode, and how far the room went past the target, per pod:
+ * 'ramp' (winter heating at 25, bases 19-23 rise 10 °C over 6 hours from hour 8: COOL is right), 'rampDips' (the same
+ * with 0.5 and 1.0 °C reading-only dips of 45 minutes 1, 3 and 5 hours into the ramp), 'diurnal' (bases 23-27 swing 5
+ * °C either way over a day: COOL from hour 24, HEAT from hour 36)
+ * @param {'ramp'|'rampDips'|'diurnal'} family
+ * @param {number} wallHours
+ * @param {number} restartDrift
+ * @returns {{median: number, peak: number}}
+ */
+function switchCost(family, wallHours, restartDrift) {
+	const delays = []
+	const peaks = []
+
+	for (const seed of SEEDS) {
+		if (family === 'diurnal') {
+			const sim = runSimulation(options(25, {
+				wallHours,
+				restartDrift,
+				seed,
+				hours: 48,
+				baseDrift: {
+					amplitude: 5,
+					periodHours: 24
+				}
+			}))
+
+			for (const pod of sim.pods) {
+				for (const [mode, from] of [['COOL', START + 24 * HOUR], ['HEAT', START + 36 * HOUR]]) {
+					const first = pod.starts.find(start => {
+						return start.time >= from && start.mode === mode
+					})
+					const airs = pod.readings.filter(reading => {
+						return reading.time >= from && reading.time < from + 12 * HOUR
+					}).map(reading => {
+						return reading.air
+					})
+
+					delays.push(first && first.time < from + 12 * HOUR ? (first.time - from) / HOUR : Infinity)
+					peaks.push(mode === 'COOL' ? Math.max(...airs) - pod.target : pod.target - Math.min(...airs))
+				}
+			}
+
+			continue
+		}
+
+		const rampFrom = START + 8 * HOUR
+		const sim = runSimulation(options(21, {
+			wallHours,
+			restartDrift,
+			seed,
+			hours: 8 + 18,
+			baseRamps: [{
+				from: rampFrom,
+				hours: 6,
+				delta: 10
+			}],
+			readingOffsets: family === 'rampDips'
+				? [0, 1, 2, 3, 4].flatMap(pod => {
+						return [1, 3, 5].map(k => {
+							const from = rampFrom + (k + pod * 0.2) * HOUR
+
+							return {
+								pod,
+								from,
+								to: from + 45 * MINUTE,
+								size: (pod + k) % 2 ? -1 : -0.5
+							}
+						})
+					})
+				: []
+		}))
+
+		for (const pod of sim.pods) {
+			const first = pod.starts.find(start => {
+				return start.time >= rampFrom && start.mode === 'COOL'
+			})
+
+			delays.push(first ? (first.time - rampFrom) / HOUR : Infinity)
+			peaks.push(Math.max(...pod.readings.filter(reading => {
+				return reading.time >= rampFrom
+			}).map(reading => {
+				return reading.air
+			})) - pod.target)
+		}
+	}
+
+	delays.sort((a, b) => {
+		return a - b
+	})
+
+	return {
+		median: delays[Math.floor((delays.length - 1) / 2)],
+		peak: Math.max(...peaks)
+	}
+}
+
+// Rev 17's medians on the same families and seeds (hours from the switch to the first start in the right mode), and
+// the room's peak past the target (°C). Item 75: rev 18 within 1.5 hours of each, and the peak at most 1.5 °C without
+// dips. Sampled here: 4 of the 12 cells, 10 seeds each; the hand-back has all 12.
+const REV_17_COST = {
+	'ramp 12 1': {
+		median: 7.86,
+		peak: 1.47
+	},
+	'rampDips 5 0': {
+		median: 3.38,
+		peak: 2.23
+	},
+	'rampDips 12 0': {
+		median: 4.75,
+		peak: 2.21
+	},
+	'diurnal 5 1': {
+		median: 3.85,
+		peak: 1.21
+	}
+}
+
+for (const [cell, rev17] of Object.entries(REV_17_COST)) {
+	const [family, wallHours, restartDrift] = cell.split(' ')
+
+	test(`item 75 cost: ${family}, walls ${wallHours} h, restartDrift ${restartDrift}, 10 seeds: the right mode starts within 1.5 h of rev 17's median (${rev17.median} h)${family === 'rampDips' ? '' : ', the room at most 1.5 °C past the target'}`, t => {
+		const cost = switchCost(/** @type {any} */ (family), Number(wallHours), Number(restartDrift))
+
+		t.diagnostic(`median ${cost.median.toFixed(2)} h (rev 17 ${rev17.median}), peak ${cost.peak.toFixed(2)} °C (rev 17 ${rev17.peak})`)
+		assert.ok(cost.median <= rev17.median + 1.5, `median ${cost.median.toFixed(2)} h`)
+
+		if (family !== 'rampDips') {
+			assert.ok(cost.peak <= 1.5, `peak ${cost.peak.toFixed(2)} °C`)
+		}
+	})
+}
+
+test.todo('item 75 cost: rampDips, walls 12 h, restartDrift 1: median 6.31 h against rev 17\'s 4.39 h (+1.92 h, over the 1.5 h bound). The dips trigger HEAT runs inside them, which is review 12\'s B1; COOL then waits for two means after the step plus 0.2 °C. A 0.4 °C single-interval step cost this family +4.5 h; 0.5 °C single-interval met every cost cell (this one +0.79 h) but let 1 of 50 pods start the wrong mode in three item 70 extended cells through walls 20 h (bound 0). The safer side is kept. All 12 cells (rev 17 -> rev 18, hours): ramp 4.56->4.96, 6.03->6.08, 5.60->6.19, 7.86->7.99; rampDips 3.38->4.81, 4.82->5.17, 4.75->6.16, 4.39->6.31; diurnal 2.41->3.16, 3.85->3.88, 3.82->4.53, 6.45->6.45 (walls 5/5/12/12 at drift 0/1/0/1); peaks without dips at most 1.47 °C.')

@@ -72,6 +72,9 @@ export function prng(seed) {
  * @property {number}    hours
  * @property {number}    wallHours  walls to base, hours (tau is 3 h in the estimator)
  * @property {null|{amplitude: number, periodHours: number}}  baseDrift  every base moves by amplitude * sin over the period
+ * @property {Object[]}  [baseRamps]  {from, hours, delta}: every base moves linearly by delta °C over that many hours
+ *   from `from`, and stays moved (rev 18 item 75's ramps)
+ * @property {number}    [restartDrift]  settings.thresholds.restartDrift (default 0; the plugin's default is 1)
  * @property {Object[]}  failures   {pod?, from, to, rate, kinds: ('ac'|'climateReact')[]}: each such command fails (429)
  *   with probability rate
  * @property {boolean}   armForces  settings.armForces
@@ -117,7 +120,8 @@ export function simulate(options) {
 		thresholds: {
 			usesFahrenheit: options.usesFahrenheit,
 			overshoot: 1,
-			restartDrift: 0,
+			// The plugin's default is 1; most scenarios run 0 (rev 18 item 75 runs both)
+			restartDrift: options.restartDrift ?? 0,
 			offset: 0
 		},
 		shortTermRun: options.shortTermRun,
@@ -795,6 +799,9 @@ export function simulate(options) {
 		const drift = options.baseDrift
 			? options.baseDrift.amplitude * Math.sin(2 * Math.PI * (now - START) / HOUR / options.baseDrift.periodHours)
 			: 0
+		const ramped = (options.baseRamps ?? []).reduce((sum, ramp) => {
+			return sum + ramp.delta * Math.min(Math.max((now - ramp.from) / (ramp.hours * HOUR), 0), 1)
+		}, 0)
 		const exchanged = pods.map(pod => {
 			return couplings.reduce((sum, rate, pair) => {
 				const other = pair === pod.index ? pods[pair + 1] : pair + 1 === pod.index ? pods[pair] : null
@@ -819,7 +826,7 @@ export function simulate(options) {
 			const exchange = (pod.wall - pod.air) / AIR_WALL_HOURS
 
 			pod.air += hours * (exchange + power + pulse + door + exchanged[pod.index])
-			pod.wall += hours * (-exchange / WALL_RATIO + (pod.base + drift - pod.wall) / options.wallHours)
+			pod.wall += hours * (-exchange / WALL_RATIO + (pod.base + drift + ramped - pod.wall) / options.wallHours)
 		}
 
 		// Readings, staggered by 15 s per pod; Climate React acts on them in Sensibo at once

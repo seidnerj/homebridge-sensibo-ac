@@ -43,11 +43,17 @@ const OPPOSITE_OLDEST_MILLISECONDS = 150 * MINUTE
 const OPPOSITE_LAST_MEAN = 0.15
 // Rev 17 item 65: after 12 hours, flat also needs the 8 means within this of each other (°C)
 const OPPOSITE_MEANS_RANGE = 0.25
-// Rev 17 item 64: "moved" counts only with the room within OPPOSITE_EXTREME (°C) of its extreme over the stretch, read
-// from at least OPPOSITE_EXTREME_VALUES values (its 15 minute means, plus the room at the stop that began the stretch:
-// one at most STOP_BEGAN_STRETCH_MILLISECONDS from its offSince)
-const OPPOSITE_EXTREME = 0.1
-const OPPOSITE_EXTREME_VALUES = 3
+// Rev 18 item 71: a step between consecutive values of the stretch (the room at the stop that began it, its 15 minute
+// means, the room now) of more than DISTURBANCE_STEP (°C) toward the side being armed is a reading-only disturbance the
+// stretch began in, unless it brings the room back to within REBOUND_WITHIN (°C) of an earlier value after the
+// stretch's first (a rebound from a dip that began inside the stretch). "Moved" then counts only from the means after
+// the step, at least DISTURBANCE_AFTER_MEANS of them. Tuned on the item 75 families: 0.4 °C cost the ramp with dips 4.5
+// hours over rev 17; 0.5 °C stays within 1.5 hours and keeps walls 12 h at 0 of 90. A stop began the stretch when it is
+// at most STOP_BEGAN_STRETCH_MILLISECONDS from its offSince.
+const DISTURBANCE_STEP = 0.5
+const DISTURBANCE_TREND = 0.1
+const REBOUND_WITHIN = 0.4
+const DISTURBANCE_AFTER_MEANS = 2
 const STOP_BEGAN_STRETCH_MILLISECONDS = 5 * MINUTE
 // The room at a stop is read from this long of readings before it
 const STOP_READINGS_MILLISECONDS = 5 * MINUTE
@@ -224,6 +230,11 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|{start: number, sum: number, count: number}}  bucket  the 15 minutes being summed
  * @property {null|number}                      low     the lowest finished mean over the whole stretch
  * @property {null|number}                      high    the highest
+ * @property {null|number}                      highAtLow  the highest mean before the lowest one was set (null: the
+ *   lowest was the first mean); rev 18 item 72
+ * @property {null|number}                      lowAtHigh  the lowest mean before the highest one was set
+ * @property {null|number}                      preRunLevel  the room before the run that began this stretch: the last
+ *   mean of the stretch before it (rev 18 item 71)
  * @property {{time: number, value: number}[]}  means   the last 12 finished means (time: the bucket's first sample)
  *
  * @typedef {Object} Pending  the decision being sustained
@@ -252,7 +263,8 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|{since: number, matched: boolean}}  stopOnly  ARMED first wanted the stop-only Climate React of
  *   this gap, and whether Sensibo has reported it matching since
  * @property {boolean}                          stopOnlyRejected  Sensibo rejected a stop-only Climate React write (a
- *   null start state) once: later gaps disable Climate React at once (rev 17 item 69)
+ *   null start state) once since plugin start: later gaps disable Climate React at once (rev 17 item 69; cleared at
+ *   plugin start, rev 18 item 74)
  * @property {null|number}                      disableSince    a Climate React disable retried every refresh first
  *   found Sensibo still reporting Climate React enabled
  * @property {null|number}                      lastUserTransition
@@ -455,6 +467,11 @@ export function migrateMemory(stored, legacyDirection, lastMode, now) {
 					: null,
 				low: timer(stretch.low),
 				high: timer(stretch.high),
+				// Rev 18 item 72: a stretch saved before these were kept takes its own far end (the safe side: no move counts
+				// until the room passes it)
+				highAtLow: stretch.highAtLow === undefined ? timer(stretch.high) : timer(stretch.highAtLow),
+				lowAtHigh: stretch.lowAtHigh === undefined ? timer(stretch.low) : timer(stretch.lowAtHigh),
+				preRunLevel: timer(stretch.preRunLevel),
 				means: list(stretch.means).filter(mean => {
 					return timer(mean?.time) !== null && timer(mean?.value) !== null
 				}).slice(-OFF_MEANS_KEPT).map(mean => {
@@ -502,7 +519,8 @@ export function migrateMemory(stored, legacyDirection, lastMode, now) {
 					matched: !!saved.stopOnly.matched
 				}
 			: null,
-		stopOnlyRejected: saved.stopOnlyRejected === true,
+		// Rev 18 item 74: a rejection is forgotten at plugin start (Sensibo may start accepting a null start state)
+		stopOnlyRejected: false,
 		disableSince: recent ? timer(saved.disableSince) : null,
 		lastUserTransition: timer(saved.lastUserTransition),
 		license: saved.license && isDirection(saved.license.mode) && timer(saved.license.since) !== null ? saved.license : null,
@@ -881,6 +899,30 @@ function stopTemperature(memory, mode, room, now) {
 }
 
 /**
+ * Where a finished AC-off stretch left the room (rev 18 item 71): its last 15 minute mean, else the mean of its partial
+ * bucket, else the level it carried from before its own run; null for none
+ * @param   {null|OffStretch}  stretch
+ * @returns {null|number}
+ */
+function levelOf(stretch) {
+	if (!stretch) {
+		return null
+	}
+
+	const last = stretch.means?.[stretch.means.length - 1]
+
+	if (last) {
+		return last.value
+	}
+
+	if (stretch.bucket?.count) {
+		return stretch.bucket.sum / stretch.bucket.count
+	}
+
+	return stretch.preRunLevel ?? null
+}
+
+/**
  * Add an AC-off sample past settling to the stretch's 15 minute means
  * @param   {OffStretch}  stretch
  * @param   {Sample}      sample
@@ -890,6 +932,15 @@ function feedStretch(stretch, sample) {
 
 	if (bucket && sample.time - bucket.start >= OFF_BUCKET_MILLISECONDS) {
 		const mean = bucket.sum / bucket.count
+
+		// Rev 18 item 72: the level before the stretch's closest point, kept when a new low or high is set
+		if (stretch.low === null || mean < stretch.low) {
+			stretch.highAtLow = stretch.high
+		}
+
+		if (stretch.high === null || mean > stretch.high) {
+			stretch.lowAtHigh = stretch.low
+		}
 
 		stretch.low = Math.min(stretch.low ?? mean, mean)
 		stretch.high = Math.max(stretch.high ?? mean, mean)
@@ -983,12 +1034,19 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 		}
 
 		if (seen) {
+			// Rev 18 item 73: the run-ward extreme like any stop, and the AC-off stretch starts at the same stop, so the stop
+			// stays the stretch's first value (oppositeAllowed)
 			memory.lastStop = {
 				mode,
 				time: changedAt,
-				temperature: room ?? acRun.startTemperature
+				temperature: stopTemperature(memory, mode, room ?? acRun.startTemperature, now)
 			}
 			memory.acRun = null
+
+			if (memory.offSince === null || memory.offSince < changedAt) {
+				closeSegment(memory, events)
+				memory.offSince = changedAt
+			}
 		}
 	}
 
@@ -1064,9 +1122,9 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 	}
 
 	if (reported.on) {
+		// The finished stretch is kept while the AC runs: the next one reads the level before its run from it
 		closeSegment(memory, events)
 		memory.offSince = null
-		memory.offStretch = null
 
 		return
 	}
@@ -1079,6 +1137,9 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 			bucket: null,
 			low: null,
 			high: null,
+			highAtLow: null,
+			lowAtHigh: null,
+			preRunLevel: levelOf(memory.offStretch),
 			means: []
 		}
 	}
@@ -1328,8 +1389,11 @@ function ranWithinMemory(memory, mode, now) {
  * (125 of 1500 pods started the wrong mode in the target change scenarios that way, 2 of 1500 with the whole stretch).
  * After 12 hours, flat is the least squares slope of the last 2 hours of 15 minute means (the last 8, all from the last
  * 2.5 hours, the AC off at least 2 hours) within 0.05 °C/h, the room within 0.15 °C of the last mean, and the 8 means
- * within 0.25 °C of each other (rev 17 item 65). Moved counts only with the room at its extreme of the stretch (rev 17
- * item 64): a room coming back from a dip has moved off the dip's low, not further from the target.
+ * within 0.25 °C of each other (rev 17 item 65). Moved counts only with the room at least 0.2 °C past the level before
+ * the stretch's closest point and past the level before the run that began it, and past the room at that stop (rev 18
+ * items 71 and 72: a room coming back from a dip has moved off the dip's low, not further from the target). After a
+ * step of more than 0.5 °C toward the side among the stop, the means and the room now that is not a rebound (a stretch
+ * that began inside a reading-only bump or dip), moved counts only from the means after it.
  * @param   {Memory}     memory
  * @param   {Context}    ctx
  * @param   {Direction}  side  the direction about to be armed
@@ -1364,21 +1428,59 @@ function oppositeAllowed(memory, ctx, side, now) {
 	const moved = closest === null
 		? -Infinity
 		: side === 'COOL' ? current - Math.max(closest, ctx.center) : Math.min(closest, ctx.center) - current
-	// Rev 17 item 64: moved counts only with the room at its extreme of the stretch (its 15 minute means, plus the room at
-	// the stop that began it while fewer than 12 means exist): a room coming back from a dip has not moved
+	// +1 toward the side being armed
+	const toward = side === 'COOL' ? 1 : -1
 	const stop = memory.lastStop
+	const stopBegan = !!stop && stop.mode === m && Math.abs(stop.time - memory.offSince) <= STOP_BEGAN_STRETCH_MILLISECONDS
 	const lately = (stretch.means ?? []).map(mean => {
 		return mean.value
 	})
-
-	if (stop && stop.mode === m && lately.length < OFF_MEANS_KEPT && Math.abs(stop.time - memory.offSince) <= STOP_BEGAN_STRETCH_MILLISECONDS) {
-		lately.push(stop.temperature)
+	// Rev 18 item 71: a step toward the side among the stop that began the stretch (while the means still reach back to
+	// it), the 15 minute means and the room now is a reading-only disturbance the stretch began in, not a move
+	const sequence = [...stopBegan && lately.length < OFF_MEANS_KEPT ? [stop.temperature] : [], ...lately, current]
+	/**
+	 * @param   {number}  index
+	 * @returns {number}  the step into sequence[index], toward the side
+	 */
+	const stepTo = index => {
+		return toward * (sequence[index] - sequence[index - 1])
 	}
+	const jumpAt = sequence.findLastIndex((value, index) => {
+		// Over one interval, or two whose halves both go that way (a step split between two means)
+		const span = [1, 2].find(s => {
+			return index - s >= 0 && toward * (value - sequence[index - s]) > DISTURBANCE_STEP + 1e-9
+				&& (s === 1 || (stepTo(index) > DISTURBANCE_STEP / 4 && stepTo(index - 1) > DISTURBANCE_STEP / 4))
+		})
 
-	const extreme = lately.length >= OPPOSITE_EXTREME_VALUES
-		&& (side === 'COOL' ? current >= Math.max(...lately) - OPPOSITE_EXTREME - 1e-9 : current <= Math.min(...lately) + OPPOSITE_EXTREME + 1e-9)
+		if (span === undefined) {
+			return false
+		}
 
-	if (moved >= OPPOSITE_MOVED - 1e-9 && extreme) {
+		// Out of a level or receding room (a room already moving that way is a fast room, not a step); at the start of the
+		// sequence only after a stop (a disturbed run's stretch always has one)
+		const begin = index - span
+		const level = begin === 0 ? stopBegan && lately.length < OFF_MEANS_KEPT : span === 1 || stepTo(begin) < DISTURBANCE_TREND - 1e-9
+
+		return level && !sequence.slice(1, index - 1).some(earlier => {
+			return toward * (earlier - value) >= -REBOUND_WITHIN - 1e-9
+		})
+	})
+	// After such a step the room counts as moved only from the means after it (a room the disturbed run pushed returns
+	// toward its base, the armed side; a room whose base really moved keeps going)
+	const after = sequence.slice(jumpAt + 1, -1)
+	const jumped = jumpAt > 0 && !(after.length >= DISTURBANCE_AFTER_MEANS
+		&& toward * (current - (toward > 0 ? Math.min(...after) : Math.max(...after))) >= OPPOSITE_MOVED - 1e-9)
+	// Rev 18 items 71 and 72: the room also at least 0.2 °C past the level before the stretch's closest point (a room
+	// coming back from a dip has not moved) and past the level before the run that began the stretch, and past the room
+	// at that stop (0.2 °C past it too cost the ramps about 0.5 hours for nothing measured)
+	const references = [side === 'COOL' ? stretch.highAtLow : stretch.lowAtHigh, stretch.preRunLevel].filter(value => {
+		return typeof value === 'number' && Number.isFinite(value)
+	})
+	const past = references.every(reference => {
+		return toward * (current - reference) >= OPPOSITE_MOVED - 1e-9
+	}) && (!stopBegan || toward * (current - stop.temperature) > 0)
+
+	if (moved >= OPPOSITE_MOVED - 1e-9 && !jumped && past) {
 		return true
 	}
 

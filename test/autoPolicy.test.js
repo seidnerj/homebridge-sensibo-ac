@@ -2158,16 +2158,19 @@ test('rev 15 item 46: within 12 h of a HEAT run, rule 5 arms COOL only once the 
 	const rebound = at(afterHeat(24.7, {
 		low: 24.4,
 		high: 25.4,
+		// Rev 18 item 72: the level before the lowest point
+		highAtLow: 25.4,
 		means: offMeans(6, k => {
 			return [24.6, 24.5, 24.4, 24.6, 25.0, 25.4][k - 1]
 		})
 	}, {}), 24.7)
 
 	assert.equal(rebound.memory.direction, 'HEAT', JSON.stringify(rebound.events))
-	// With no means and no stop to read the stretch's extreme from, "moved" does not count either
+	// Rev 18 item 72: with no means left, the level before the lowest point still says it: no COOL either
 	assert.equal(at(afterHeat(24.7, {
 		low: 24.4,
-		high: 25.4
+		high: 25.4,
+		highAtLow: 25.4
 	}, {}), 24.7).memory.direction, 'HEAT')
 
 	// Rising 0.3 °C past the stretch's lowest point and at its highest: the room wants COOL
@@ -2189,7 +2192,8 @@ test('rev 15 item 46: within 12 h of a HEAT run, rule 5 arms COOL only once the 
 		})
 	}, {}), 24.5).memory.direction, 'HEAT')
 
-	// Two means are too few to know the extreme; the room at the stop that began the stretch is the third value
+	// Rev 18 item 72 replaces rev 17's three values: a room 0.3 °C over the stretch's first and lowest mean with nothing
+	// before it has moved; the room at the stop that began the stretch is a level it must pass too
 	const stopped = {
 		mode: 'HEAT',
 		time: NOW - 3 * HOUR,
@@ -2203,10 +2207,10 @@ test('rev 15 item 46: within 12 h of a HEAT run, rule 5 arms COOL only once the 
 		})
 	}
 
-	assert.equal(at(afterHeat(24.7, twoMeans, {}), 24.7).memory.direction, 'HEAT')
+	assert.equal(at(afterHeat(24.7, twoMeans, {}), 24.7).memory.direction, 'COOL')
 	assert.equal(at(afterHeat(24.7, twoMeans, { lastStop: stopped }), 24.7).memory.direction, 'COOL')
-	// A stop that ended at a higher room keeps the extreme above it; one from another mode, or one that did not begin
-	// the stretch, does not count
+	// A stop that ended at a higher room holds COOL back until the room passes it; one from another mode, or one that did
+	// not begin the stretch, is not a level of this stretch
 	assert.equal(at(afterHeat(24.7, twoMeans, {
 		lastStop: {
 			...stopped,
@@ -2216,15 +2220,17 @@ test('rev 15 item 46: within 12 h of a HEAT run, rule 5 arms COOL only once the 
 	assert.equal(at(afterHeat(24.7, twoMeans, {
 		lastStop: {
 			...stopped,
-			mode: 'COOL'
+			mode: 'COOL',
+			temperature: 25.4
 		}
-	}), 24.7).memory.direction, 'HEAT')
+	}), 24.7).memory.direction, 'COOL')
 	assert.equal(at(afterHeat(24.7, twoMeans, {
 		lastStop: {
 			...stopped,
-			time: NOW - 3 * HOUR - 6 * MINUTE
+			time: NOW - 3 * HOUR - 6 * MINUTE,
+			temperature: 25.4
 		}
-	}), 24.7).memory.direction, 'HEAT')
+	}), 24.7).memory.direction, 'COOL')
 
 	// Flat within 0.2 °C over the whole 3 h stretch
 	assert.equal(at(afterHeat(24.45, {
@@ -2477,6 +2483,8 @@ test('rev 16 item 55: more than 12 h after a HEAT run, a user transition and the
 				bucket: null,
 				low: 26.5,
 				high: 28,
+				// Rev 18 item 72: the level before the lowest point
+				highAtLow: 28,
 				means: offMeans(3, k => {
 					return [27, 26.5, 28][k - 1]
 				})
@@ -3072,8 +3080,9 @@ test('rev 16 item 60: a run Sensibo stopped during a refresh gap that no refresh
 		return made.time === segment[11].time
 	}), JSON.stringify(result.estimates))
 
-	// A run a refresh saw keeps its own stop handling
-	assert.equal(step(memoryWith({
+	// Rev 18 item 73: a run a refresh saw starts its AC-off stretch at Sensibo's stop too, and the stop (the run-ward
+	// extreme of the readings) stays the stretch's first value
+	const seen = step(memoryWith({
 		phase: 'ARMED',
 		direction: 'HEAT',
 		lastStep: NOW - 25 * MINUTE,
@@ -3093,7 +3102,15 @@ test('rev 16 item 60: a run Sensibo stopped during a refresh gap that no refresh
 			mode: 'HEAT',
 			changedAt: NOW - 8 * MINUTE
 		}
-	}), settings, NOW).memory.offSince, NOW)
+	}), settings, NOW).memory
+
+	assert.equal(seen.offSince, NOW - 8 * MINUTE)
+	assert.equal(seen.offStretch.since, NOW - 8 * MINUTE)
+	assert.deepEqual(seen.lastStop, {
+		mode: 'HEAT',
+		time: NOW - 8 * MINUTE,
+		temperature: 25.8
+	})
 })
 
 test('rev 15 item 51: migration drops an Active off latch saved more than 5 minutes ago', () => {
@@ -3466,18 +3483,15 @@ test('rev 17 item 69: once Sensibo rejects a stop-only write, the pod remembers 
 	assert.equal(rejected.memory.stopOnlyRejected, true)
 	assert.equal(rejected.wanted.climateReact.enabled, false)
 
-	// Persisted, whatever the save's age; a later gap disables at its first refresh
-	const restored = migrateMemory(JSON.parse(JSON.stringify({
+	// Kept while the plugin runs; a later gap disables at its first refresh
+	const restored = {
 		...rejected.memory,
 		lastRunEnd: {
 			COOL: NOW + 5 * HOUR - 10 * MINUTE,
 			HEAT: null
 		},
 		stopOnly: null
-	})), 'HEAT', null, NOW + 5 * HOUR)
-
-	assert.equal(restored.stopOnlyRejected, true)
-
+	}
 	const later = step(restored, observation(NOW + 5 * HOUR, {
 		room: 25.5,
 		reported: full
@@ -3491,4 +3505,224 @@ test('rev 17 item 69: once Sensibo rejects a stop-only write, the pod remembers 
 	}), settings, NOW + 7 * HOUR)
 
 	assert.deepEqual([outside.wanted.climateReact.enabled, outside.wanted.climateReact.stopOnly], [true, false])
+
+	// Rev 18 item 74: a plugin start forgets the rejection (Sensibo may accept a null start state by then): the next gap
+	// tries stop-only again
+	const started = migrateMemory(JSON.parse(JSON.stringify(restored)), 'HEAT', null, NOW + 5 * HOUR)
+
+	assert.equal(started.stopOnlyRejected, false)
+
+	const retried = step(started, observation(NOW + 5 * HOUR, {
+		room: 25.5,
+		reported: full
+	}), settings, NOW + 5 * HOUR)
+
+	assert.deepEqual([retried.wanted.climateReact.enabled, retried.wanted.climateReact.stopOnly], [true, true])
+})
+
+/**
+ * Rule 5 at target 22 three hours after a HEAT run (afterHeat): the stretch's 15 minute means oldest first
+ * @param {number} current
+ * @param {number[]} values
+ * @param {Object} stretch  low, high, highAtLow, lowAtHigh, preRunLevel
+ * @param {Object} overrides
+ * @returns {Object}
+ */
+function afterHeatMeans(current, values, stretch, overrides) {
+	return step(afterHeat(current, {
+		means: offMeans(values.length, k => {
+			return values[values.length - k]
+		}),
+		...stretch
+	}, overrides), observation(NOW, {
+		target: 22,
+		room: current
+	}), settings, NOW)
+}
+
+test('rev 18 item 71: a stretch that began inside a reading-only dip does not arm COOL when the dip ends; a room that keeps rising after it does', () => {
+	// A HEAT run inside a dip stopped at 24.0 (the reading 0.9 °C low); the dip ends with a 0.9 °C step up
+	const stop = {
+		lastStop: {
+			mode: 'HEAT',
+			time: NOW - 3 * HOUR,
+			temperature: 24.0
+		}
+	}
+	const stretch = {
+		low: 23.8,
+		high: 24.7,
+		highAtLow: 23.9,
+		lowAtHigh: 23.8
+	}
+
+	// At the step: moved 0.9 °C, past every level, but the step is the disturbance ending
+	assert.equal(afterHeatMeans(24.7, [23.9, 23.8, 24.7], stretch, stop).memory.direction, 'HEAT')
+	// Two means after it, the room falls back toward its base (the disturbed run pushed it): still HEAT
+	assert.equal(afterHeatMeans(24.4, [23.9, 23.8, 24.7, 24.6, 24.5], stretch, stop).memory.direction, 'HEAT')
+	// One that keeps rising 0.2 °C past the means after the step has really moved
+	const rising = afterHeatMeans(25.1, [23.9, 23.8, 24.7, 24.8, 24.9], {
+		...stretch,
+		high: 24.9
+	}, stop)
+
+	assert.equal(rising.memory.direction, 'COOL', JSON.stringify(rising.events))
+	// A step split over two means (0.45 °C each) is one step
+	assert.equal(afterHeatMeans(24.7, [23.9, 23.8, 24.25, 24.7], stretch, stop).memory.direction, 'HEAT')
+	// A dip that began inside the stretch and its rebound are no disturbance: back past the level before the dip, COOL
+	const rebound = afterHeatMeans(24.9, [24.5, 24.6, 23.9, 24.8], {
+		low: 23.9,
+		high: 24.8,
+		highAtLow: 24.6,
+		lowAtHigh: 23.9
+	}, {
+		lastStop: {
+			mode: 'HEAT',
+			time: NOW - 3 * HOUR,
+			temperature: 24.3
+		}
+	})
+
+	assert.equal(rebound.memory.direction, 'COOL', JSON.stringify(rebound.events))
+})
+
+test('rev 18 item 71: each stretch records the level before its run, and moved must pass it by 0.2 °C', () => {
+	// The AC starts: the finished stretch is kept; when it stops, the new stretch reads the old one's last mean
+	const before = memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		offSince: NOW - 2 * HOUR,
+		offStretch: {
+			since: NOW - 2 * HOUR,
+			bucket: null,
+			low: 23.4,
+			high: 23.9,
+			highAtLow: 23.9,
+			lowAtHigh: null,
+			preRunLevel: null,
+			means: offMeans(2, k => {
+				return [23.4, 23.9][k - 1]
+			})
+		},
+		lastStep: NOW - READING
+	})
+	const running = step(before, observation(NOW, {
+		room: 23.4,
+		reported: {
+			on: true,
+			mode: 'HEAT'
+		}
+	}), settings, NOW)
+
+	assert.equal(running.memory.offSince, null)
+
+	const stopped = step(running.memory, observation(NOW + 30 * MINUTE, {
+		room: 25.5,
+		reported: {
+			on: false,
+			mode: 'HEAT'
+		}
+	}), settings, NOW + 30 * MINUTE)
+
+	assert.equal(stopped.memory.offStretch.since, NOW + 30 * MINUTE)
+	assert.equal(stopped.memory.offStretch.preRunLevel, 23.4)
+
+	// Rising 0.3 °C off the stretch's lowest mean (item 46's rising room) arms COOL, unless the room before the run was
+	// higher than 0.2 °C under it
+	const values = [24.4, 24.45, 24.5, 24.55, 24.6, 24.65]
+	const rising = {
+		low: 24.4,
+		high: 24.65,
+		highAtLow: null
+	}
+
+	assert.equal(afterHeatMeans(24.7, values, rising, {}).memory.direction, 'COOL')
+	assert.equal(afterHeatMeans(24.7, values, {
+		...rising,
+		preRunLevel: 24.6
+	}, {}).memory.direction, 'HEAT')
+})
+
+test('rev 18 item 72: a room that rose far after a HEAT run and now falls slowly arms COOL (rev 17 blocked it); a rebound still does not', () => {
+	// The stretch began at 22.4 (its first, lowest mean), rose to 26.0, and falls 0.4 °C/h; the last 12 means
+	const values = [25.0, 25.2, 25.4, 25.6, 25.8, 26.0, 26.0, 25.9, 25.8, 25.7, 25.6, 25.5]
+	const falling = afterHeatMeans(25.45, values, {
+		low: 22.4,
+		high: 26.0,
+		highAtLow: null,
+		lowAtHigh: 22.4
+	}, {
+		lastStop: {
+			mode: 'HEAT',
+			time: NOW - 3 * HOUR,
+			temperature: 22.5
+		}
+	})
+
+	assert.equal(falling.memory.direction, 'COOL', JSON.stringify(falling.events))
+
+	// The level before the lowest point: a room that fell from 25.4 to 24.4 and is back at 24.7 has not moved
+	assert.equal(afterHeatMeans(24.7, [25.4, 25.0, 24.6, 24.4, 24.5, 24.6], {
+		low: 24.4,
+		high: 25.4,
+		highAtLow: 25.4
+	}, {}).memory.direction, 'HEAT')
+})
+
+test('rev 18 item 72: the stretch keeps the level before its lowest and highest means, through migration', () => {
+	// A bucket of 23.0 finishes under the stretch's low: the high before it is kept
+	const fed = step(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		offSince: NOW - 3 * HOUR,
+		offStretch: {
+			since: NOW - 3 * HOUR,
+			bucket: {
+				start: NOW - 16 * MINUTE,
+				sum: 230,
+				count: 10
+			},
+			low: 23.5,
+			high: 24.5,
+			highAtLow: 24.0,
+			lowAtHigh: 23.5,
+			preRunLevel: null,
+			means: []
+		},
+		readings: offReadings(3, () => {
+			return 23.1
+		}),
+		lastStep: NOW - READING
+	}), observation(NOW, { room: 23.1 }), settings, NOW).memory.offStretch
+
+	assert.deepEqual([fed.low, fed.high, fed.highAtLow, fed.lowAtHigh], [23, 24.5, 24.5, 23.5])
+
+	/**
+	 * @param {Object} stretch
+	 * @returns {Object}
+	 */
+	const migrated = stretch => {
+		return migrateMemory({
+			...initialMemory('HEAT'),
+			offStretch: {
+				since: NOW - HOUR,
+				bucket: null,
+				low: 23.5,
+				high: 24.5,
+				means: [],
+				...stretch
+			}
+		}, 'HEAT', null, NOW).offStretch
+	}
+
+	assert.deepEqual([migrated({}).highAtLow, migrated({}).lowAtHigh, migrated({}).preRunLevel], [24.5, 23.5, null])
+	assert.deepEqual([migrated({
+		highAtLow: null,
+		lowAtHigh: 23.7,
+		preRunLevel: 23.9
+	}).highAtLow, migrated({
+		highAtLow: null,
+		lowAtHigh: 23.7,
+		preRunLevel: 23.9
+	}).lowAtHigh, migrated({ preRunLevel: 23.9 }).preRunLevel], [null, 23.7, 23.9])
 })
