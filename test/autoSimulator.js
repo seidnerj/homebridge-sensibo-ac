@@ -76,11 +76,18 @@ export function prng(seed) {
  * @property {Object[]}  doors     {pod, from, to}
  * @property {Object[]}  missed    {pod, kind: 'start'|'stop', from, count}: the next IR commands of that kind are lost
  * @property {Object[]}  outages   {from, to}: the plugin can neither refresh nor send
- * @property {Object[]}  actions   {time, pod, action: 'target'|'activeOff'|'activeOn'|'restart'|'remote', value?}, or
- *   with `when(pod, now)` instead of time: fires at the first refresh it returns true. A restart resumes all pods from
- *   their last save. A remote change's value is {on, mode, via: 'app'|'ir'}: the Sensibo app changes what Sensibo
- *   reports, the AC's own remote only the AC. The user's Active off sends the AC off and Climate React off, and either
- *   can fail like any command.
+ * @property {Object[]}  [silences]  {pod, from, to}: the pod takes no readings (offline); Sensibo's Climate React, which
+ *   acts on them, does nothing meanwhile
+ * @property {boolean}   [rejectStopOnly]  Sensibo rejects a Climate React write whose start side is null (rev 16 item
+ *   57): the write fails and Sensibo keeps what it held
+ * @property {Object[]}  actions   {time, pod, action: 'target'|'activeOff'|'activeOn'|'restart'|'remote'|'manual'|'auto',
+ *   value?}, or with `when(pod, now)` instead of time: fires at the first refresh it returns true. A restart resumes all
+ *   pods from their last save; with value {lost: true} every saved memory is lost and the plugin starts from
+ *   state.direction alone (rev 16 item 55e). A remote change's value is {on, mode, via: 'app'|'ir'}: the Sensibo app
+ *   changes what Sensibo reports, the AC's own remote only the AC. The user's Active off sends the AC off and Climate
+ *   React off, and either can fail like any command. 'manual' (value 'HEAT'|'COOL') is the user picking that mode in
+ *   HomeKit: as shipped, StateHandler sends the AC on in it and pins Climate React to it at the pod's target (each can
+ *   fail); 'auto' picks AUTO again (a user transition).
  * @property {number}    repeatClimateReactAction  re-sends of each Climate React action (0: off); the plugin sends
  *   them at the first refresh 45 s after the action, each dropped at fire time if the AUTO sender sent the AC anything
  *   in that refresh or AUTO wants the AC otherwise
@@ -121,6 +128,7 @@ export function simulate(options) {
 			target: options.targets ? options.targets[index] : options.target,
 			active: true,
 			auto: true,
+			manualMode: null,
 			pendingUserTransition: true,
 			memory: migrateMemory(null, null, START),
 			saved: null,
@@ -344,7 +352,9 @@ export function simulate(options) {
 			const everyRefresh = !climateReactWanted.enabled && wanted.climateReactEveryRefresh
 
 			if (everyRefresh || due(pod, 'climateReact', key, now)) {
-				const ok = !fails(pod, 'climateReact', now)
+				// Rev 16 item 57: Sensibo may reject a start side of null
+				const rejected = options.rejectStopOnly && climateReactWanted.enabled && climateReactWanted.stopOnly
+				const ok = !rejected && !fails(pod, 'climateReact', now)
 
 				pod.sends.push({
 					time: now,
@@ -470,6 +480,37 @@ export function simulate(options) {
 				pod.active = true
 				pod.activeOffAt = null
 				pod.pendingUserTransition = true
+			} else if (action.action === 'manual') {
+				// As shipped: the AC on in the mode, Climate React pinned to it at the pod's target; either can fail
+				const {
+					low, high
+				} = climateReactThresholds(action.value, pod.target, settings.thresholds)
+
+				pod.auto = false
+				pod.manualMode = action.value
+				// The user's own pick: exempt from the gap like a user transition
+				pod.userTransitions.push(now)
+
+				if (!fails(pod, 'climateReact', now)) {
+					pod.sensibo = {
+						...pod.sensibo,
+						climateReact: climateReactSetup(pod, {
+							enabled: true,
+							direction: action.value,
+							stopOnly: false,
+							low,
+							high
+						})
+					}
+				}
+
+				if (!fails(pod, 'ac', now)) {
+					setAc(pod, true, action.value, 'user', now)
+				}
+			} else if (action.action === 'auto') {
+				pod.auto = true
+				pod.manualMode = null
+				pod.pendingUserTransition = true
 			} else if (action.action === 'remote') {
 				// Outside HomeKit: no user transition
 				if (action.value.via === 'app') {
@@ -483,13 +524,18 @@ export function simulate(options) {
 			} else if (action.action === 'restart') {
 				// The plugin restarts: every pod resumes from its last save, after 2 minutes down
 				for (const each of pods) {
-					const saved = each.saved ?? {
-						time: now,
-						json: 'null'
-					}
+					const lost = !!action.value?.lost
+					const saved = !lost && each.saved
+						? each.saved
+						: {
+								time: now,
+								json: 'null'
+							}
 					const memory = JSON.parse(saved.json)
+					// state.direction is written on every step: a lost memory still has it
+					const direction = memory ? legacyDirection(memory) : lost ? legacyDirection(each.memory) : null
 
-					each.memory = migrateMemory(memory, memory ? legacyDirection(memory) : null, now + 2 * MINUTE)
+					each.memory = migrateMemory(memory, direction, now + 2 * MINUTE)
 					each.skipUntil = now + 2 * MINUTE
 					each.attempts = {
 						ac: null,
@@ -575,7 +621,7 @@ export function simulate(options) {
 		const observation = {
 			active: pod.active,
 			auto: pod.auto,
-			manualMode: null,
+			manualMode: pod.manualMode,
 			target: pod.target,
 			room: reading.value,
 			readingTime: reading.time,
@@ -663,7 +709,7 @@ export function simulate(options) {
 		// a late start only with sharedOutdoorUnit on.
 		const d = pod.memory.direction
 
-		if (pod.memory.phase === 'ARMED' && pod.active) {
+		if (pod.memory.phase === 'ARMED' && pod.active && pod.auto) {
 			const { start } = climateReactThresholds(d, pod.target, settings.thresholds)
 			const pastStart = d === 'COOL' ? reading.value > start : reading.value < start
 			// Sensibo changing the AC after the reading holds every start and stop until a newer reading
@@ -737,6 +783,12 @@ export function simulate(options) {
 		// Readings, staggered by 15 s per pod; Climate React acts on them in Sensibo at once
 		for (const pod of pods) {
 			if ((now - START - pod.index * TICK) % READING !== 0 || now - START < pod.index * TICK) {
+				continue
+			}
+
+			if ((options.silences ?? []).some(entry => {
+				return entry.pod === pod.index && now >= entry.from && now < entry.to
+			})) {
 				continue
 			}
 

@@ -24,19 +24,37 @@ const GAP_MILLISECONDS = 60 * MINUTE
 // blip is not an hour without heat)
 const SHORT_RUN_MILLISECONDS = 10 * MINUTE
 const SHORT_GAP_MILLISECONDS = 15 * MINUTE
-// Opposite-mode memory: within this long of the AC running in one mode, AUTO arms the other mode from an estimate only
-// once the room moved OPPOSITE_MOVED (°C) further from the target on that side over the current AC-off stretch, or the
-// stretch lasted OPPOSITE_FLAT_MILLISECONDS with the room within OPPOSITE_FLAT (°C) (tau 3 h over-reads a slow room that
-// is still falling or rising from its last run)
+// Opposite-mode memory (rev 16 item 55): the mode the AC last ran in is remembered until the other mode runs. AUTO arms
+// the other mode from an estimate or the room guard only on evidence: the room moved OPPOSITE_MOVED (°C) further from
+// the target on that side over the current AC-off stretch, or it is flat. Within OPPOSITE_MEMORY_MILLISECONDS of the
+// run, flat is the whole stretch, at least OPPOSITE_FLAT_MILLISECONDS long, within OPPOSITE_FLAT (°C); after it, the
+// least squares slope of the last OPPOSITE_MEANS 15 minute means (2 hours of them; the newest started at most
+// OPPOSITE_NEWEST_MILLISECONDS ago and the oldest at most OPPOSITE_OLDEST_MILLISECONDS ago, so no gap hides in them)
+// within OPPOSITE_SLOPE (°C/h), and the room within OPPOSITE_LAST_MEAN (°C) of the last mean (tau 3 h over-reads a slow
+// room that is still falling or rising from its last run)
 const OPPOSITE_MEMORY_MILLISECONDS = 12 * HOUR
 const OPPOSITE_MOVED = 0.2
 const OPPOSITE_FLAT = 0.2
 const OPPOSITE_FLAT_MILLISECONDS = 2 * HOUR
-// The AC-off stretch is followed as means of this long, and the room now is the mean of this long of readings
+const OPPOSITE_SLOPE = 0.05
+const OPPOSITE_MEANS = 8
+const OPPOSITE_NEWEST_MILLISECONDS = 30 * MINUTE
+const OPPOSITE_OLDEST_MILLISECONDS = 150 * MINUTE
+const OPPOSITE_LAST_MEAN = 0.15
+// The AC-off stretch is followed as means of this long (the last OFF_MEANS_KEPT of them kept), and the room now is the
+// mean of this long of readings
 const OFF_BUCKET_MILLISECONDS = 15 * MINUTE
+const OFF_MEANS_KEPT = 12
 const OFF_CURRENT_MILLISECONDS = 10 * MINUTE
-// Waiting this long for Climate React to be reported for d, the start goes ahead if Sensibo reports it disabled
+// Waiting this long for Climate React to be reported for d, the start goes ahead if Sensibo reports it disabled; the
+// warning that it did is logged at most this often (rev 16 item 59)
 const CLIMATE_REACT_WAIT_MILLISECONDS = 6 * MINUTE
+const WAIT_WARNING_MILLISECONDS = HOUR
+// Rev 16 item 57: a stop-only Climate React Sensibo has not reported matching this long after the gap opened is replaced
+// by a disable for the rest of the gap
+const STOP_ONLY_LAND_MILLISECONDS = 6 * MINUTE
+// Rev 16 item 58: a failing Climate React disable is retried every refresh for this long, then every 3 minutes
+const DISABLE_EVERY_REFRESH_MILLISECONDS = 10 * MINUTE
 // A Climate React setup Sensibo reports matches the wanted one when its thresholds are this close (°C)
 const MATCH_CELSIUS = 0.05
 const MATCH_FAHRENHEIT = 0.3
@@ -82,8 +100,10 @@ const MISSED_STOP_AWAY = 1
 const MISSED_STOP_SLOPE_MILLISECONDS = 10 * MINUTE
 // A missed stop or start is checked again this often while the room keeps moving away
 const FORCE_RECHECK_MILLISECONDS = 30 * MINUTE
-// More than this between refreshes restarts the sustain clock and the AC run's timing
+// More than this between refreshes restarts the AC run's timing, and pauses the sustain clock
 const STEP_GAP_MILLISECONDS = 5 * MINUTE
+// Rev 16 item 56: a refresh gap this long or longer restarts the sustain clock (a shorter one only pauses it)
+const SUSTAIN_RESET_MILLISECONDS = 15 * MINUTE
 // A reading older than this (or not a number) is not acted on
 const READING_MAX_AGE_MILLISECONDS = 10 * MINUTE
 // The room guard reads only AC-off readings this long after the AC stopped, and stays quiet this long after a run
@@ -190,6 +210,7 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|{start: number, sum: number, count: number}}  bucket  the 15 minutes being summed
  * @property {null|number}                      low     the lowest finished mean over the whole stretch
  * @property {null|number}                      high    the highest
+ * @property {{time: number, value: number}[]}  means   the last 12 finished means (time: the bucket's first sample)
  *
  * @typedef {Object} Pending  the decision being sustained
  * @property {Decision}     decision
@@ -213,7 +234,11 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  *   that mode (the plugin's start or Climate React's)
  * @property {null|OffStretch}                  offStretch
  * @property {null|number}                      waitSince       ARMED first waited for Climate React to be reported
- * @property {boolean}                          waitWarned      the warning for this wait was logged
+ * @property {null|number}                      waitWarnedAt    the last warning that a start went ahead without it
+ * @property {null|{since: number, matched: boolean}}  stopOnly  ARMED first wanted the stop-only Climate React of
+ *   this gap, and whether Sensibo has reported it matching since
+ * @property {null|number}                      disableSince    a Climate React disable retried every refresh first
+ *   found Sensibo still reporting Climate React enabled
  * @property {null|number}                      lastUserTransition
  * @property {null|{mode: Direction, since: number}}  license  the mode a user transition chose: exempt from the gap until
  *   a run in the other mode starts
@@ -310,7 +335,9 @@ export function initialMemory(direction) {
 		},
 		offStretch: null,
 		waitSince: null,
-		waitWarned: false,
+		waitWarnedAt: null,
+		stopOnly: null,
+		disableSince: null,
 		lastUserTransition: null,
 		license: null,
 		lastActive: null,
@@ -330,7 +357,8 @@ export function initialMemory(direction) {
 
 /**
  * Memory as persisted, made safe to step: anything missing or invalid is reset (timers to expired), and memory from
- * before this version starts from the stored direction
+ * before this version starts from the stored direction. With no usable memory, the stored direction counts as the mode
+ * the AC last ran in, now (rev 16 item 55e): the other mode then needs the room's evidence, as after a run.
  * @param   {unknown}      stored
  * @param   {null|string}  legacyDirection  state.direction of alpha.17
  * @param   {number}       now
@@ -342,6 +370,10 @@ export function migrateMemory(stored, legacyDirection, now) {
 	const saved = stored
 
 	if (!saved || typeof saved !== 'object' || saved.version !== 1 || !PHASES.includes(saved.phase)) {
+		if (isDirection(legacyDirection) && timer(now) !== null) {
+			fresh.lastRan[legacyDirection] = now
+		}
+
 		return fresh
 	}
 
@@ -384,8 +416,9 @@ export function migrateMemory(stored, legacyDirection, now) {
 		return Array.isArray(value) ? value : []
 	}
 	const lastStep = timer(saved.lastStep)
-	// Saved too long ago: the sustain clock restarts (the AC run's timing restarts at the first step, see track)
-	const recent = lastStep !== null && lastStep <= now && now - lastStep <= STEP_GAP_MILLISECONDS
+	const age = lastStep !== null && lastStep <= now ? now - lastStep : Infinity
+	// Saved too long ago: the latch is dropped (the AC run's timing restarts at the first step, see track)
+	const recent = age <= STEP_GAP_MILLISECONDS
 	const pending = saved.pending
 	const stretch = saved.offStretch
 	const bucket = stretch?.bucket
@@ -401,7 +434,15 @@ export function migrateMemory(stored, legacyDirection, now) {
 						}
 					: null,
 				low: timer(stretch.low),
-				high: timer(stretch.high)
+				high: timer(stretch.high),
+				means: list(stretch.means).filter(mean => {
+					return timer(mean?.time) !== null && timer(mean?.value) !== null
+				}).slice(-OFF_MEANS_KEPT).map(mean => {
+					return {
+						time: mean.time,
+						value: mean.value
+					}
+				})
 			}
 		: null
 
@@ -411,7 +452,8 @@ export function migrateMemory(stored, legacyDirection, now) {
 		direction: phase === 'REST' || phase === 'UNDECIDED' ? null : direction,
 		heldUntil: timer(saved.heldUntil),
 		run: phase === 'RUN' ? run : null,
-		pending: recent && pending && ['HEAT', 'COOL', 'REST', 'UNSURE'].includes(pending.decision) && timer(pending.since) !== null
+		// Rev 16 item 56: saved less than 15 minutes ago, the sustain clock is kept (the first step pauses it for the gap)
+		pending: age < SUSTAIN_RESET_MILLISECONDS && pending && ['HEAT', 'COOL', 'REST', 'UNSURE'].includes(pending.decision) && timer(pending.since) !== null
 			? {
 					decision: pending.decision,
 					since: pending.since,
@@ -426,7 +468,14 @@ export function migrateMemory(stored, legacyDirection, now) {
 		lastRan: pair(saved.lastRan),
 		offStretch,
 		waitSince: timer(saved.waitSince),
-		waitWarned: !!saved.waitWarned,
+		waitWarnedAt: timer(saved.waitWarnedAt),
+		stopOnly: saved.stopOnly && timer(saved.stopOnly.since) !== null
+			? {
+					since: saved.stopOnly.since,
+					matched: !!saved.stopOnly.matched
+				}
+			: null,
+		disableSince: timer(saved.disableSince),
 		lastUserTransition: timer(saved.lastUserTransition),
 		license: saved.license && isDirection(saved.license.mode) && timer(saved.license.since) !== null ? saved.license : null,
 		lastActive: typeof saved.lastActive === 'boolean' ? saved.lastActive : null,
@@ -790,6 +839,10 @@ function feedStretch(stretch, sample) {
 
 		stretch.low = Math.min(stretch.low ?? mean, mean)
 		stretch.high = Math.max(stretch.high ?? mean, mean)
+		stretch.means = [...stretch.means ?? [], {
+			time: bucket.start,
+			value: mean
+		}].slice(-OFF_MEANS_KEPT)
 		stretch.bucket = null
 	}
 
@@ -867,6 +920,13 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 		}
 
 		memory.lastRan[mode] = Math.max(memory.lastRan[mode] ?? changedAt, changedAt)
+
+		// Rev 16 item 60: a run no refresh saw ends the AC-off stretch from before it; the new one starts at Sensibo's
+		// stop, so the 10 minute settle applies to the readings after it
+		if (!seen && (memory.offSince === null || memory.offSince < changedAt)) {
+			closeSegment(memory, events)
+			memory.offSince = changedAt
+		}
 
 		if (seen) {
 			memory.lastStop = {
@@ -964,7 +1024,8 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 			since: memory.offSince,
 			bucket: null,
 			low: null,
-			high: null
+			high: null,
+			means: []
 		}
 	}
 
@@ -1162,7 +1223,8 @@ function roomGuard(memory, observation, settings, ctx, d, now) {
 }
 
 /**
- * The mode the AC last ran in, if within 12 hours (the later one when both did)
+ * The mode the AC last ran in (the later one when both did), however long ago (rev 16 item 55a): it stays remembered
+ * until the other mode runs
  * @param   {Memory}  memory
  * @param   {number}  now
  * @returns {null|Direction}
@@ -1174,7 +1236,7 @@ function recentMode(memory, now) {
 	for (const mode of /** @type {Direction[]} */ (['COOL', 'HEAT'])) {
 		const ran = memory.lastRan[mode]
 
-		if (ran !== null && ran <= now && now - ran <= OPPOSITE_MEMORY_MILLISECONDS && (latest === null || ran > memory.lastRan[latest])) {
+		if (ran !== null && ran <= now && (latest === null || ran > memory.lastRan[latest])) {
 			latest = mode
 		}
 	}
@@ -1183,12 +1245,25 @@ function recentMode(memory, now) {
 }
 
 /**
- * Opposite-mode memory for rules 5 and 8 (rev 15 item 46): within 12 hours of a run in m, a sustained decision may arm
+ * Whether the mode the AC last ran in ran within the last 12 hours
+ * @param   {Memory}     memory
+ * @param   {Direction}  mode  recentMode
+ * @param   {number}     now
+ * @returns {boolean}
+ */
+function ranWithinMemory(memory, mode, now) {
+	return now - memory.lastRan[mode] <= OPPOSITE_MEMORY_MILLISECONDS
+}
+
+/**
+ * Opposite-mode memory (rev 15 item 46, rev 16 item 55b): after a run in m, an estimate or the room guard may arm
  * opposite(m) only while the room has moved at least 0.2 °C further from the target on that side over the current
- * AC-off stretch (its 10 minute mean against the closest 15 minute mean of the stretch), or after 2 hours of AC off with
- * the room within 0.2 °C over the whole stretch (its 15 minute means and the current mean). The whole stretch, not the
- * last 2 hours: a 40 h room still falling 0.1 °C/h reads as flat over 2 hours (125 of 1500 pods started the wrong mode
- * in the target change scenarios that way, 2 of 1500 with the whole stretch).
+ * AC-off stretch (its 10 minute mean against the closest 15 minute mean of the stretch), or it is flat. Within 12 hours
+ * of the run, flat is 2 hours of AC off with the room within 0.2 °C over the whole stretch (its 15 minute means and the
+ * current mean). The whole stretch, not the last 2 hours: a 40 h room still falling 0.1 °C/h reads as flat over 2 hours
+ * (125 of 1500 pods started the wrong mode in the target change scenarios that way, 2 of 1500 with the whole stretch).
+ * After 12 hours, flat is the least squares slope of the last 2 hours of 15 minute means (the last 8, all from the last
+ * 2.5 hours, the AC off at least 2 hours) within 0.05 °C/h, and the room within 0.15 °C of the last mean.
  * @param   {Memory}     memory
  * @param   {Context}    ctx
  * @param   {Direction}  side  the direction about to be armed
@@ -1232,8 +1307,20 @@ function oppositeAllowed(memory, ctx, side, now) {
 		return false
 	}
 
-	// The whole stretch, at least 2 hours of it (its 15 minute means and the current mean), within 0.2 °C
-	return stretch.low !== null && Math.max(stretch.high, current) - Math.min(stretch.low, current) <= OPPOSITE_FLAT + 1e-9
+	if (ranWithinMemory(memory, m, now)) {
+		// The whole stretch, at least 2 hours of it (its 15 minute means and the current mean), within 0.2 °C
+		return stretch.low !== null && Math.max(stretch.high, current) - Math.min(stretch.low, current) <= OPPOSITE_FLAT + 1e-9
+	}
+
+	// The last 2 hours of 15 minute means (the last 8, all recent) level, and the room where the last of them was. Fewer
+	// means span too little: 6 of them over 1.25 hours read a room rising 0.11 °C/h as 0.047 °C/h (walls 20 h).
+	const means = (stretch.means ?? []).slice(-OPPOSITE_MEANS)
+	const recentMeans = means.length === OPPOSITE_MEANS && means[0].time >= now - OPPOSITE_OLDEST_MILLISECONDS
+		&& means[means.length - 1].time >= now - OPPOSITE_NEWEST_MILLISECONDS
+	const slope = recentMeans ? slopeOf(means) : null
+
+	return slope !== null && Math.abs(slope) <= OPPOSITE_SLOPE + 1e-9
+		&& Math.abs(current - means[means.length - 1].value) <= OPPOSITE_LAST_MEAN + 1e-9
 }
 
 /**
@@ -1542,12 +1629,16 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 
 		const m = recentMode(memory, now)
 
-		// Rev 15 item 46: within 12 hours of a run in m, a user transition never arms opposite(m), not from the estimate,
-		// its lean or the room's position; ARMED(m) keeps m, anything else rests
-		if (next?.phase === 'ARMED' && m !== null && next.direction === opposite(m) && !(keeps && d === next.direction)) {
+		// Rev 15 item 46, rev 16 item 55c: within 12 hours of a run in m, a user transition never arms opposite(m), not
+		// from the estimate, its lean or the room's position; after 12 hours only on the room's evidence (oppositeAllowed).
+		// ARMED(m) keeps m, anything else rests.
+		if (next?.phase === 'ARMED' && m !== null && next.direction === opposite(m) && !(keeps && d === next.direction)
+			&& (ranWithinMemory(memory, m, now) || !oppositeAllowed(memory, ctx, next.direction, now))) {
 			events.push({
 				type: 'memory',
-				reason: `the AC ran in ${m} within 12 hours: not arming ${opposite(m)}`
+				reason: ranWithinMemory(memory, m, now)
+					? `the AC ran in ${m} within 12 hours: not arming ${opposite(m)}`
+					: `the AC last ran in ${m} and the room shows no sign of needing ${opposite(m)}: not arming it`
 			})
 			next = keeps && d === m
 				? {
@@ -1624,7 +1715,7 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 		if (remembered && !oppositeAllowed(memory, ctx, side, now)) {
 			events.push({
 				type: 'memory',
-				reason: `the AC ran in ${opposite(side)} within 12 hours and the room has not moved toward ${side}: not arming ${side}`
+				reason: `the AC last ran in ${opposite(side)} and the room has not moved toward ${side}: not arming ${side}`
 			})
 
 			return 'stay'
@@ -1640,6 +1731,23 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 		}
 
 		return 'arm'
+	}
+	/**
+	 * Rev 16 item 55d for rule 6: the room guard arms against the mode the AC last ran in only on the room's evidence
+	 * @param   {null|Direction}  guard
+	 * @returns {boolean}
+	 */
+	const guardMayArm = guard => {
+		if (!guard || oppositeAllowed(memory, ctx, guard, now)) {
+			return !!guard
+		}
+
+		events.push({
+			type: 'memory',
+			reason: `room guard: the AC last ran in ${opposite(guard)} and the room has not moved toward ${guard}: not arming ${guard}`
+		})
+
+		return false
 	}
 
 	if (memory.phase === 'ARMED') {
@@ -1667,7 +1775,7 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 		// 6. Room guard
 		const guard = roomGuard(memory, observation, settings, ctx, d, now)
 
-		if (guard && guard !== d) {
+		if (guard && guard !== d && guardMayArm(guard)) {
 			setPhase(memory, 'ARMED', guard, 'room guard', events)
 
 			return null
@@ -1700,7 +1808,7 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 		// 6. Room guard, either side
 		const guard = roomGuard(memory, observation, settings, ctx, null, now)
 
-		if (guard) {
+		if (guardMayArm(guard)) {
 			setPhase(memory, 'ARMED', guard, 'room guard', events)
 
 			return null
@@ -1861,7 +1969,7 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 		}
 
 		memory.waitSince = null
-		memory.waitWarned = false
+		memory.stopOnly = null
 
 		if (valid && missedStop && memory.activeOffAt !== null && memory.lastStop.time >= memory.activeOffAt) {
 			memory.lastForcedOff = now
@@ -1873,7 +1981,7 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 
 	if (!observation.auto) {
 		memory.waitSince = null
-		memory.waitWarned = false
+		memory.stopOnly = null
 
 		return {
 			ac: null,
@@ -1919,15 +2027,45 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 		const pastStart = d === 'COOL' ? observation.room > thresholds.start : observation.room < thresholds.start
 		const pastStop = d === 'COOL' ? observation.room < thresholds.stop : observation.room > thresholds.stop
 		const running = reported.on && reported.mode === d
+		// While the gap blocks d, Climate React may not start d by a crossing either: only its stop side acts
+		const stopOnly = !startAllowed(memory, d, reported, now)
 		/** @type {WantedClimateReact} */
-		const climateReact = {
+		const armedClimateReact = {
 			enabled: true,
 			direction: d,
-			// While the gap blocks d, Climate React may not start d by a crossing either: only its stop side acts
-			stopOnly: !startAllowed(memory, d, reported, now),
+			stopOnly,
 			low: thresholds.low,
 			high: thresholds.high
 		}
+
+		// Rev 16 item 57: a stop-only setup Sensibo has not reported matching 6 minutes after the gap opened (Sensibo may
+		// reject a start side of null) is replaced by a disable for the rest of the gap
+		if (!stopOnly || (memory.stopOnly && memory.stopOnly.since > now)) {
+			memory.stopOnly = null
+		}
+
+		if (stopOnly) {
+			memory.stopOnly ??= {
+				since: now,
+				matched: false
+			}
+
+			if (climateReactMatches(reported.climateReact, armedClimateReact, settings.thresholds.usesFahrenheit)) {
+				memory.stopOnly.matched = true
+			}
+		}
+
+		const fallback = stopOnly && !memory.stopOnly.matched && now - memory.stopOnly.since >= STOP_ONLY_LAND_MILLISECONDS
+		/** @type {WantedClimateReact} */
+		const climateReact = fallback ? off : armedClimateReact
+
+		if (fallback) {
+			events.push({
+				type: 'wait',
+				reason: `stop-only Climate React for ${d} not reported after 6 minutes: Climate React disabled until the gap ends`
+			})
+		}
+
 		const setUp = climateReactMatches(reported.climateReact, climateReact, settings.thresholds.usesFahrenheit)
 		/**
 		 * A new start in d: only once Sensibo reports the wanted Climate React (a stale setup for the other side is still
@@ -1954,8 +2092,11 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 					return false
 				}
 
-				if (!memory.waitWarned) {
-					memory.waitWarned = true
+				// Rev 16 item 59: at most once an hour
+				const warned = memory.waitWarnedAt
+
+				if (warned === null || warned > now || now - warned >= WAIT_WARNING_MILLISECONDS) {
+					memory.waitWarnedAt = now
 					events.push({
 						type: 'warning',
 						reason: `Climate React for ${d} not reported after 6 minutes and disabled in Sensibo: starting without it`
@@ -2022,7 +2163,10 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 
 	if (!waiting) {
 		memory.waitSince = null
-		memory.waitWarned = false
+	}
+
+	if (memory.phase !== 'ARMED') {
+		memory.stopOnly = null
 	}
 
 	// Sensibo's AC changed after the reading (Climate React acted on a newer one): no start or stop until a newer reading
@@ -2097,9 +2241,16 @@ export function step(memory, observation, settings, now) {
 	const estimate = currentEstimate(next, ctx, now)
 	const decision = estimate ? decisionOf(estimate, ctx) : null
 
-	// The clock restarts after a gap in the refreshes
-	if (next.pending && now - next.pending.last > STEP_GAP_MILLISECONDS) {
-		next.pending = null
+	// Rev 16 item 56: a gap in the refreshes under 15 minutes pauses the clock (the gap does not count toward the 30
+	// minutes); 15 minutes or more restarts it
+	if (next.pending) {
+		const gap = now - next.pending.last
+
+		if (gap < 0 || gap >= SUSTAIN_RESET_MILLISECONDS) {
+			next.pending = null
+		} else if (gap > STEP_GAP_MILLISECONDS) {
+			next.pending.since += gap
+		}
 	}
 
 	// An UNSURE refresh does not restart a REST clock; only HEAT or COOL do
@@ -2128,8 +2279,33 @@ export function step(memory, observation, settings, now) {
 		&& (next.pending.decision !== 'REST' || next.pending.stretches >= REST_STRETCHES)
 	const sustained = held ? next.pending.decision : null
 	const missedStop = valid && missedStopDue(next, observation, now)
+	const lastMode = recentMode(next, now)
+	const before = events.length
 	const ruleForce = transition(next, observation, settings, ctx, estimate, decision, sustained, valid, now, events)
+
+	// Rev 16 item 61: arming against the mode the AC last ran in (by the room guard, a sustained decision or the user) is
+	// logged at info level; manual COOL/HEAT is the user's own pick
+	for (const event of events.slice(before)) {
+		if (lastMode !== null && event.type === 'phase' && event.to === `ARMED(${opposite(lastMode)})` && event.reason !== 'manual') {
+			events.push({
+				type: 'info',
+				reason: `arming ${opposite(lastMode)} against the last ${lastMode} run (${event.reason})`
+			})
+		}
+	}
+
 	const wanted = wantedState(next, observation, settings, ctx, ruleForce, missedStop, valid, now, events)
+
+	// Rev 16 item 58: a disable Sensibo has not taken is retried every refresh for its first 10 minutes, then every 3
+	if (wanted.climateReactEveryRefresh && observation.reported.climateReactEnabled) {
+		if (next.disableSince === null || next.disableSince > now) {
+			next.disableSince = now
+		}
+
+		wanted.climateReactEveryRefresh = now - next.disableSince < DISABLE_EVERY_REFRESH_MILLISECONDS
+	} else {
+		next.disableSince = null
+	}
 
 	next.lastStep = now
 	next.lastActive = observation.active

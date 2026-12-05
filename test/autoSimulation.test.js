@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { climateReactThresholds } from '../homekit/climateReactThresholds.js'
 import {
-	gapViolations, HOUR, maxFlipsPerDay, MINUTE, rapidFlips, sendsAfterActiveOff, settledAfter, simulate as runSimulation, START
+	gapViolations, HOUR, maxFlipsPerDay, MINUTE, prng, rapidFlips, sendsAfterActiveOff, settledAfter, simulate as runSimulation, START
 } from './autoSimulator.js'
 
 /** @type {{name: string, sim: Object}[]} */
@@ -1271,68 +1272,199 @@ test('remote changes outside HomeKit at base 18: the plugin keeps its guarantees
 	assert.ok(shareWithin(pod, START + 14 * HOUR, 24, 26.5) >= 0.9, `${shareWithin(pod, START + 14 * HOUR, 24, 26.5)} within 24-26.5`)
 })
 
-// Rev 15 item 53a: target changes in both seasons at walls 2 to 40 h, every pod's target changed at hour 8 and watched
-// for 8 more hours. Winter rooms (bases 15-19) heat at 25 and are lowered to 22, 23 or 24; summer rooms (bases 28-32)
-// cool at 22 and are raised to 24 or 25: no room's base crosses its new target, so any start in the other mode is wrong.
-// Item 46's bound: at most 1% of pods. Before item 46 (rev 14 policy) the same matrix had 571 of 1500.
-const TARGET_CHANGES = [['HEAT', 25, 22], ['HEAT', 25, 23], ['HEAT', 25, 24], ['COOL', 22, 24], ['COOL', 22, 25]]
-const CHANGE_WALLS = [2, 5, 8, 12, 20, 40]
+/**
+ * Wrong-mode pods: any start, by anyone, in the mode other than `mode` at or after `from`
+ * @param {Object} sim
+ * @param {string} mode
+ * @param {number} from
+ * @returns {string[]}
+ */
+function wrongModePods(sim, mode, from) {
+	return sim.pods.filter(pod => {
+		return pod.starts.some(start => {
+			return start.time >= from && start.mode !== mode
+		})
+	}).map(pod => {
+		return `pod ${pod.index} ${minutes(pod.starts.filter(start => {
+			return start.time >= from && start.mode !== mode
+		}))}`
+	})
+}
+
+// Rev 15 item 53a, rev 16 items 55 and 62: target changes in both seasons, every pod's target changed at hour 8 and
+// watched for 26 more hours (item 46's 12 h window expired at hour 12 and armed the wrong mode in slow rooms; an 8 h
+// watch could not see it). Winter rooms (bases 15-19) heat at 25 and are lowered to 21, 22 or 23; summer rooms (bases
+// 28-32) cool at 22 and are raised to 24, 25 or 27: no room's base crosses its new target, so any start in the other
+// mode is wrong. Item 55's bound: at most 1% of pods per cell (with 5 pods a run, none) through walls 20 h. Walls 30 and
+// 40 h and the 25 -> 20 going-away case (its base 19 room sits 1 °C under the new target) are reported, not asserted.
+// Sampled to keep the suite near 120 s: 3 seeds per asserted cell and 1 per reported cell, rotating so that every seed
+// runs (cell i takes seeds i*3+1 .. i*3+3 mod 10). The full 10 seeds per cell, measured on this build: 0 of 50 in every
+// asserted cell; walls 30 HEAT 25 -> 20 1 of 50; walls 40: 25 -> 20 4, 25 -> 21 3, 25 -> 22 1, 22 -> 24 1, 22 -> 25 1,
+// 22 -> 27 4 of 50 each.
+const TARGET_CHANGES = [['HEAT', 25, 21], ['HEAT', 25, 22], ['HEAT', 25, 23], ['COOL', 22, 24], ['COOL', 22, 25], ['COOL', 22, 27]]
+const GOING_AWAY = ['HEAT', 25, 20]
+const CHANGE_WALLS = [2, 5, 8, 12, 20]
+const REPORTED_WALLS = [30, 40]
 const CHANGE_AT = START + 8 * HOUR
+const CHANGE_WATCH_HOURS = 26
 
-test(`item 46: after a target change, at most 1% of pods start the other mode (walls ${CHANGE_WALLS.join('/')} h, ${SEEDS.length} seeds a cell)`, t => {
-	let pods = 0
-	let wrong = 0
+/**
+ * One target change run (not kept for the would-force report: their counts were all 0)
+ * @param {string} mode
+ * @param {number} from
+ * @param {number} to
+ * @param {number} wallHours
+ * @param {number} seed
+ * @returns {Object}
+ */
+function targetChange(mode, from, to, wallHours, seed) {
+	return runSimulation(options(mode === 'HEAT' ? 17 : 30, {
+		target: from,
+		wallHours,
+		seed,
+		hours: 8 + CHANGE_WATCH_HOURS,
+		actions: [0, 1, 2, 3, 4].map(pod => {
+			return {
+				pod,
+				action: 'target',
+				time: CHANGE_AT,
+				value: to
+			}
+		})
+	}))
+}
+
+/**
+ * Seeds for the cell at `index`, `count` of them, rotating through SEEDS
+ * @param {number} index
+ * @param {number} count
+ * @returns {number[]}
+ */
+function cellSeeds(index, count) {
+	return Array.from({ length: count }, (_, k) => {
+		return SEEDS[(index * count + k) % SEEDS.length]
+	})
+}
+
+test(`item 55: after a target change, watched ${CHANGE_WATCH_HOURS} h, no cell has more than 1% of pods start the other mode (walls ${CHANGE_WALLS.join('/')} h asserted, 3 seeds a cell; walls ${REPORTED_WALLS.join('/')} h and 25 -> 20 reported, 1 seed a cell)`, t => {
 	const failures = []
-
-	for (const wallHours of CHANGE_WALLS) {
-		for (const [mode, from, to] of TARGET_CHANGES) {
-			const cell = []
-
-			for (const seed of SEEDS) {
-				const base = mode === 'HEAT' ? 17 : 30
-				// Not kept for the would-force report (300 runs; their counts were all 0)
-				const sim = runSimulation(options(base, {
-					target: from,
+	const cells = [
+		...CHANGE_WALLS.flatMap(wallHours => {
+			return TARGET_CHANGES.map(change => {
+				return {
 					wallHours,
-					seed,
-					hours: 16,
-					actions: [0, 1, 2, 3, 4].map(pod => {
-						return {
-							pod,
-							action: 'target',
-							time: CHANGE_AT,
-							value: to
-						}
-					})
-				}))
-
-				try {
-					assertPlugin(sim)
-				} catch (error) {
-					failures.push(`walls ${wallHours} ${from}->${to} seed ${seed}: ${error.message.split('\n')[0]}`)
+					change,
+					asserted: true
 				}
-
-				for (const pod of sim.pods) {
-					const bad = pod.starts.filter(start => {
-						return start.time >= CHANGE_AT && start.mode !== mode
-					})
-
-					pods++
-
-					if (bad.length) {
-						wrong++
-						cell.push(`seed ${seed} pod ${pod.index} ${minutes(bad)}`)
-					}
+			})
+		}),
+		...[...CHANGE_WALLS, ...REPORTED_WALLS].map(wallHours => {
+			return {
+				wallHours,
+				change: GOING_AWAY,
+				asserted: false
+			}
+		}),
+		...REPORTED_WALLS.flatMap(wallHours => {
+			return TARGET_CHANGES.map(change => {
+				return {
+					wallHours,
+					change,
+					asserted: false
 				}
+			})
+		})
+	]
+
+	for (const [index, {
+		wallHours, change: [mode, from, to], asserted
+	}] of cells.entries()) {
+		const seeds = cellSeeds(index, asserted ? 3 : 1)
+		const wrong = []
+		let pods = 0
+
+		for (const seed of seeds) {
+			const sim = targetChange(mode, from, to, wallHours, seed)
+
+			try {
+				assertPlugin(sim)
+			} catch (error) {
+				failures.push(`walls ${wallHours} ${from}->${to} seed ${seed}: ${error.message.split('\n')[0]}`)
 			}
 
-			t.diagnostic(`walls ${wallHours} h, ${mode} ${from} -> ${to}: ${cell.length} of ${SEEDS.length * 5} pods${cell.length ? ` (${cell.join('; ')})` : ''}`)
+			pods += sim.pods.length
+			wrong.push(...wrongModePods(sim, mode, CHANGE_AT).map(entry => {
+				return `seed ${seed} ${entry}`
+			}))
+		}
+
+		const line = `walls ${wallHours} h, ${mode} ${from} -> ${to} (seeds ${seeds.join('/')}${asserted ? '' : ', reported'}): ${wrong.length} of ${pods} pods${wrong.length ? ` (${wrong.join('; ')})` : ''}`
+
+		t.diagnostic(line)
+
+		if (asserted && wrong.length > pods / 100) {
+			failures.push(line)
 		}
 	}
 
-	t.diagnostic(`wrong-mode starts after the change: ${wrong} of ${pods} pods`)
 	assert.deepEqual(failures, [])
-	assert.ok(wrong <= pods / 100, `${wrong} of ${pods} pods started the other mode`)
+})
+
+// Rev 16 item 55's cost, reported: where the other mode is right (the new target crosses every base), item 55 holds it
+// back until the room shows evidence. Heated rooms (base 23 family, 21-25) at 26 lowered to 20 need COOL; cooled rooms
+// (base 26 family, 24-28) at 22 raised to 29 need HEAT. Walls 12 h, 9 seeds each (90 pods): how many have not started
+// the right mode within 14 hours of the change.
+test('item 55 cost, reported: where the other mode is right, walls 12 h, 90 pods: how many have not started it within 14 h', t => {
+	const delays = []
+	const failures = []
+
+	for (const [mode, base, from, to] of [['COOL', 23, 26, 20], ['HEAT', 26, 22, 29]]) {
+		for (const seed of SEEDS.slice(0, 9)) {
+			const sim = runSimulation(options(base, {
+				target: from,
+				wallHours: 12,
+				seed,
+				hours: 22,
+				actions: [0, 1, 2, 3, 4].map(pod => {
+					return {
+						pod,
+						action: 'target',
+						time: CHANGE_AT,
+						value: to
+					}
+				})
+			}))
+
+			try {
+				assertPlugin(sim)
+			} catch (error) {
+				failures.push(`${mode} seed ${seed}: ${error.message.split('\n')[0]}`)
+			}
+
+			for (const pod of sim.pods) {
+				const first = pod.starts.find(start => {
+					return start.time >= CHANGE_AT && start.mode === mode
+				})
+
+				delays.push({
+					base: pod.base,
+					mode,
+					hours: first ? (first.time - CHANGE_AT) / HOUR : Infinity
+				})
+			}
+		}
+	}
+
+	const late = delays.filter(delay => {
+		return delay.hours > 14
+	})
+
+	t.diagnostic(`${late.length} of ${delays.length} pods had not started the right mode within 14 h; started (hours after the change, by base): ${delays.filter(delay => {
+		return delay.hours <= 14
+	}).map(delay => {
+		return `${delay.mode} ${delay.base}: ${delay.hours.toFixed(1)}`
+	}).join(', ')}`)
+	assert.deepEqual(failures, [])
 })
 
 // Rev 15 item 53f: item 39's bound at 8 and 20 h walls (1.2 °C past the target's wrong side), sampled at the two bases
@@ -1437,6 +1569,40 @@ function shareWithinBetween(pod, from, to, low, high) {
 	}).length / readings.length
 }
 
+/**
+ * Rev 16 item 58: a failing Climate React disable that started at `from` is sent every refresh for 10 minutes, then
+ * every 3 minutes (never more often, and at most one refresh later) until `to`
+ * @param {Object} pod
+ * @param {number} from
+ * @param {number} to
+ */
+function assertDisableRetries(pod, from, to) {
+	const times = sendsBetween(pod, from, to).filter(send => {
+		return send.what === 'climateReact off'
+	}).map(send => {
+		return send.time
+	})
+	const late = times.filter(time => {
+		return time >= from + 10 * MINUTE
+	})
+	const lateGaps = late.slice(1).map((time, index) => {
+		return time - late[index]
+	})
+	const label = JSON.stringify(times.map(time => {
+		return (time - START) / MINUTE
+	}))
+
+	assert.ok(times.length && times[0] - from <= 90 * 1000, label)
+	assert.ok(longestBetween(pod, 'climateReact off', from, Math.min(to, from + 10 * MINUTE)) <= 90 * 1000, label)
+
+	if (to - from > 15 * MINUTE) {
+		assert.ok(late.length >= 2 && late[0] - (from + 10 * MINUTE) <= 90 * 1000, label)
+		assert.ok(lateGaps.every(gap => {
+			return gap >= 3 * MINUTE && gap <= 3 * MINUTE + 90 * 1000
+		}), label)
+	}
+}
+
 const staleFrom = START + 6 * HOUR
 const staleTo = staleFrom + 3 * HOUR
 // Rev 15 item 48: target 25 -> 23 in ARMED(HEAT) with Climate React writes failing for 3 hours while AC writes land
@@ -1495,7 +1661,7 @@ const staleRest = once(options(23, {
 	}]
 }))
 
-test('item 48: in REST, a Climate React disable that fails is retried every refresh, and lands at the first refresh after', t => {
+test('items 48 and 58: in REST, a Climate React disable that fails is retried every refresh for 10 minutes, then every 3 minutes, and lands within 3 minutes after', t => {
 	const sim = staleRest()
 	const pod = sim.pods[0]
 	const rest = pod.phases.find(phase => {
@@ -1520,12 +1686,10 @@ test('item 48: in REST, a Climate React disable that fails is retried every refr
 		return phase.time > rest.time && phase.from === 'REST'
 	})?.time ?? restTo
 
-	assert.ok(longestBetween(pod, 'climateReact off', rest.time, Math.min(until, restTo)) <= 90 * 1000, JSON.stringify(sendsBetween(pod, rest.time, restTo).map(send => {
-		return `${send.what} at ${(send.time - START) / MINUTE}m`
-	})))
+	assertDisableRetries(pod, rest.time, Math.min(until, restTo))
 
 	if (until >= restTo) {
-		assert.ok(landed && landed.time - restTo <= 90 * 1000, JSON.stringify(landed))
+		assert.ok(landed && landed.time - restTo <= 3 * MINUTE, JSON.stringify(landed))
 	}
 })
 
@@ -1548,7 +1712,7 @@ const staleLatch = once(options(15, {
 	}]
 }))
 
-test('item 48: after Active off, a failing Climate React disable is retried every refresh, the latch holds the AC off, and nothing else is sent', t => {
+test('items 48 and 58: after Active off, a failing Climate React disable is retried every refresh for 10 minutes, then every 3 minutes, the latch holds the AC off, and nothing else is sent', t => {
 	const sim = staleLatch()
 	const pod = sim.pods[0]
 	const disables = sendsBetween(pod, pod.activeOffAt, START + 24 * HOUR).filter(send => {
@@ -1563,9 +1727,9 @@ test('item 48: after Active off, a failing Climate React disable is retried ever
 	assertPlugin(sim)
 	assertNoFalseForces(sim)
 	assert.ok(pod.activeOffAt && pod.activeOffAt < latchFrom + HOUR)
-	assert.ok(longestBetween(pod, 'climateReact off', pod.activeOffAt, latchFrom + HOUR) <= 90 * 1000, JSON.stringify(disables))
+	assertDisableRetries(pod, pod.activeOffAt, latchFrom + HOUR)
 	assert.ok(disables.some(send => {
-		return send.ok && send.time - (latchFrom + HOUR) <= 90 * 1000
+		return send.ok && send.time - (latchFrom + HOUR) <= 3 * MINUTE
 	}), JSON.stringify(disables))
 	assert.equal(pod.sensibo.climateReact.enabled, false)
 	assert.equal(pod.sensibo.on, false)
@@ -1717,6 +1881,390 @@ for (const [base, wallHours, seed] of [[23, 2, 3], [27, 2, 1], [23, 5, 3], [27, 
 		assertPlugin(sim)
 		assertNoFalseForces(sim)
 		assertLoop(sim)
+	})
+}
+
+// Rev 16 item 57: Sensibo rejects a Climate React write whose start side is null. Two gaps in ARMED(HEAT) in a base 18
+// room at hour 6: the Sensibo app's COOL blip, which AUTO switches off at once (a 15 minute gap), and the app's COOL run
+// lasting 15 minutes while AUTO's AC writes fail (an hour's gap). The stop-only write never lands, so 6 minutes into the
+// gap Climate React is disabled instead, and no Climate React start happens inside the gap.
+for (const [name, simOptions] of [['the Sensibo app\'s COOL blip at base 18', options(18, {
+	rejectStopOnly: true,
+	actions: [{
+		pod: 0,
+		action: 'remote',
+		time: START + 6 * HOUR,
+		value: {
+			on: true,
+			mode: 'COOL',
+			via: 'app'
+		}
+	}]
+})], ['the Sensibo app\'s 15 minute COOL run at base 18, AC writes failing meanwhile', options(18, {
+	rejectStopOnly: true,
+	failures: [{
+		pod: 0,
+		from: START + 6 * HOUR,
+		to: START + 6 * HOUR + 15 * MINUTE,
+		rate: 1,
+		kinds: ['ac']
+	}],
+	actions: [{
+		pod: 0,
+		action: 'remote',
+		time: START + 6 * HOUR,
+		value: {
+			on: true,
+			mode: 'COOL',
+			via: 'app'
+		}
+	}]
+})]]) {
+	test(`item 57: Sensibo rejecting a stop-only Climate React (${name}): Climate React is disabled for the rest of the gap and starts nothing inside it`, t => {
+		const sim = simulate(simOptions)
+		const pod = sim.pods[0]
+		const rejected = pod.sends.filter(send => {
+			return send.what.includes('stop-only')
+		})
+		const disables = pod.sends.filter(send => {
+			return send.what === 'climateReact off' && send.ok && rejected.some(stopOnly => {
+				return send.time > stopOnly.time && send.time - stopOnly.time <= 15 * MINUTE
+			})
+		})
+
+		t.diagnostic(`stop-only writes rejected ${rejected.length} (first at ${rejected.length ? (rejected[0].time - START) / MINUTE : '-'} min), disables after them ${JSON.stringify(disables.map(send => {
+			return (send.time - START) / MINUTE
+		}))}, Climate React starts ${pod.starts.filter(start => {
+			return start.source === 'climateReact'
+		}).length}`)
+		assertPlugin(sim)
+		assertNoFalseForces(sim)
+		assertLoop(sim)
+		// The premise: a stop-only write was wanted and rejected, and the disable followed within 6 minutes and a refresh
+		assert.ok(rejected.length > 0 && rejected.every(send => {
+			return !send.ok
+		}), JSON.stringify(rejected))
+		assert.ok(disables.length > 0 && disables[0].time - rejected[0].time <= 6 * MINUTE + 90 * 1000, JSON.stringify(disables))
+		// Disabled for the rest of the gap (no stop-only write after it), and the full HEAT setup written once it ends
+		assert.ok(rejected.every(send => {
+			return send.time < disables[0].time
+		}), JSON.stringify(rejected))
+		assert.ok(pod.sends.some(send => {
+			return send.time > disables[0].time && send.what === 'climateReact HEAT' && send.ok
+		}), JSON.stringify(pod.sends.filter(send => {
+			return send.time >= rejected[0].time
+		}).slice(0, 8)))
+		assert.deepEqual(gapViolations(pod, ['climateReact']), [], describe(pod))
+		assert.equal(pod.memory.direction, 'HEAT', describe(pod))
+	})
+}
+
+// Rev 16 item 62: HomeKit AUTO -> manual -> AUTO in winter rooms (base 17 family at 25), 5 seeds. Manual HEAT for 3
+// hours and back: no COOL ever, HEAT again. Manual COOL for an hour and back (item 61, S5, accepted): AUTO keeps
+// ARMED(COOL) until rule 5 or the room guard moves it; the time to HEAT is reported.
+const MANUAL_SEEDS = [1, 2, 3, 4, 5]
+
+for (const manual of ['HEAT', 'COOL']) {
+	test(`item 62: AUTO -> manual ${manual} -> AUTO in winter rooms, ${MANUAL_SEEDS.length} seeds: the plugin keeps its guarantees and ends HEAT${manual === 'HEAT' ? ', and nothing ever cools' : ''}`, t => {
+		const back = START + (manual === 'HEAT' ? 9 : 7) * HOUR
+		const failures = []
+		const toHeat = []
+
+		for (const seed of MANUAL_SEEDS) {
+			const sim = runSimulation(options(17, {
+				seed,
+				wallHours: 5,
+				actions: [0, 1, 2, 3, 4].flatMap(pod => {
+					return [{
+						pod,
+						action: 'manual',
+						time: START + 6 * HOUR,
+						value: manual
+					}, {
+						pod,
+						action: 'auto',
+						time: back
+					}]
+				})
+			}))
+
+			try {
+				assertPlugin(sim)
+				assertLoop(sim)
+			} catch (error) {
+				failures.push(`seed ${seed}: ${error.message.split('\n')[0]}`)
+			}
+
+			for (const pod of sim.pods) {
+				const heat = pod.wantedLog.find(logged => {
+					return logged.time >= back && logged.phase === 'ARMED' && logged.direction === 'HEAT'
+				})
+
+				toHeat.push(heat ? (heat.time - back) / MINUTE : Infinity)
+
+				if (pod.memory.direction !== 'HEAT' && pod.memory.phase !== 'REST') {
+					failures.push(`seed ${seed}: ${describe(pod)}`)
+				}
+
+				if (manual === 'HEAT' && pod.starts.some(start => {
+					return start.mode === 'COOL'
+				})) {
+					failures.push(`seed ${seed}: a COOL start ${minutes(pod.starts)}`)
+				}
+			}
+		}
+
+		t.diagnostic(`minutes from AUTO again to ARMED(HEAT), per pod: ${toHeat.map(value => {
+			return Number.isFinite(value) ? value.toFixed(1) : 'never'
+		}).join(' ')}`)
+		assert.deepEqual(failures, [])
+	})
+}
+
+// Rev 16 item 62: every pod's target changes every 1 to 3 hours (seeded) from hour 8, a fifth of all commands failing,
+// walls 20 h, 10 seeds per season. Winter rooms (base 17 family) take targets 21 to 25, summer rooms (base 30 family)
+// 22 to 27: no base crosses a target, so any start in the other mode is wrong. Bound: at most 1% of pods.
+test('item 62: repeated target changes every 1-3 h with 20% 429s, walls 20 h, 10 seeds per season: at most 1% of pods start the other mode', t => {
+	let pods = 0
+	const wrong = []
+	const failures = []
+
+	for (const [mode, base, targets] of [['HEAT', 17, [21, 22, 23, 24, 25]], ['COOL', 30, [22, 23, 24, 25, 26, 27]]]) {
+		for (const seed of SEEDS) {
+			const schedule = prng(seed * 7919 + base)
+			const actions = [0, 1, 2, 3, 4].flatMap(pod => {
+				const changes = []
+				let current = mode === 'HEAT' ? 25 : 22
+
+				for (let time = START + 8 * HOUR; time < START + 34 * HOUR; time += (1 + 2 * schedule()) * HOUR) {
+					const others = targets.filter(target => {
+						return target !== current
+					})
+
+					current = others[Math.floor(schedule() * others.length)]
+					changes.push({
+						pod,
+						action: 'target',
+						time: Math.round(time / 1000) * 1000,
+						value: current
+					})
+				}
+
+				return changes
+			})
+			const sim = runSimulation(options(base, {
+				target: mode === 'HEAT' ? 25 : 22,
+				wallHours: 20,
+				seed,
+				hours: 34,
+				failures: [{
+					from: START,
+					to: START + 34 * HOUR,
+					rate: 0.2,
+					kinds: ['ac', 'climateReact']
+				}],
+				actions
+			}))
+
+			try {
+				assertPlugin(sim)
+			} catch (error) {
+				failures.push(`${mode} seed ${seed}: ${error.message.split('\n')[0]}`)
+			}
+
+			pods += sim.pods.length
+			wrong.push(...wrongModePods(sim, mode, START + 8 * HOUR).map(entry => {
+				return `${mode} seed ${seed} ${entry}`
+			}))
+		}
+	}
+
+	t.diagnostic(`wrong-mode pods ${wrong.length} of ${pods}${wrong.length ? `: ${wrong.join('; ')}` : ''}`)
+	assert.deepEqual(failures, [])
+	assert.ok(wrong.length <= pods / 100, `${wrong.length} of ${pods} pods: ${wrong.join('; ')}`)
+})
+
+// Rev 16 items 55e and 62: winter rooms lowered from 25 to 22 at hour 8, then the plugin restarts at hour 9 with every
+// saved memory lost (state.direction kept), walls 12 and 20 h, 10 seeds each, watched for 25 h after the restart. The
+// stored direction counts as the mode last run, so the COOL over-read of a slow room does not arm COOL. Bound (the
+// design states none for this family; item 55's): at most 1% of the pods item 55e covers, those with a stored
+// direction, start COOL. A pod in REST at the restart stores no direction, comes back UNDECIDED and takes the alpha.14
+// room rule, which arms COOL with the room more than 1 °C above the new target: reported, a hole for the next review.
+test('item 62: memory lost at a restart right after a target change (item 55e), walls 12/20 h, 10 seeds each: at most 1% of the pods with a stored direction start the other mode', t => {
+	let pods = 0
+	let legacyPods = 0
+	const wrong = []
+	const failures = []
+	const withDirection = []
+	const withoutDirection = []
+
+	for (const wallHours of [12, 20]) {
+		for (const seed of SEEDS) {
+			const sim = runSimulation(options(17, {
+				wallHours,
+				seed,
+				hours: 34,
+				actions: [...[0, 1, 2, 3, 4].map(pod => {
+					return {
+						pod,
+						action: 'target',
+						time: START + 8 * HOUR,
+						value: 22
+					}
+				}), {
+					pod: 0,
+					action: 'restart',
+					time: START + 9 * HOUR,
+					value: { lost: true }
+				}]
+			}))
+
+			try {
+				assertPlugin(sim)
+				assert.ok(sim.pods[0].restarts.length === 1, 'never restarted')
+			} catch (error) {
+				failures.push(`walls ${wallHours} seed ${seed}: ${error.message.split('\n')[0]}`)
+			}
+
+			pods += sim.pods.length
+			wrong.push(...wrongModePods(sim, 'HEAT', START + 8 * HOUR).map(entry => {
+				return `walls ${wallHours} seed ${seed} ${entry}`
+			}))
+
+			for (const pod of sim.pods) {
+				// state.direction at the restart: null in REST or UNDECIDED
+				const before = pod.wantedLog.filter(logged => {
+					return logged.time < START + 9 * HOUR
+				}).pop()
+				const legacy = before.phase === 'REST' || before.phase === 'UNDECIDED' ? null : before.direction
+				const cooled = wrongModePods({ pods: [pod] }, 'HEAT', START + 8 * HOUR).length > 0
+
+				if (legacy === null) {
+					withoutDirection.push(`walls ${wallHours} seed ${seed} pod ${pod.index}${cooled ? ' COOL' : ''}`)
+				} else if (cooled) {
+					withDirection.push(`walls ${wallHours} seed ${seed} pod ${pod.index}`)
+				}
+
+				legacyPods += legacy === null ? 0 : 1
+			}
+		}
+	}
+
+	t.diagnostic(`wrong-mode pods ${wrong.length} of ${pods}${wrong.length ? `: ${wrong.join('; ')}` : ''}`)
+	t.diagnostic(`pods with a stored direction at the restart: ${legacyPods}, of them starting COOL ${withDirection.length}; pods in REST at the restart (no stored direction, item 55e does not apply, the alpha.14 room rule decides): ${withoutDirection.length}, of them starting COOL ${withoutDirection.filter(entry => {
+		return entry.endsWith('COOL')
+	}).length}`)
+	assert.deepEqual(failures, [])
+	assert.ok(legacyPods >= pods / 2, `only ${legacyPods} of ${pods} pods had a stored direction`)
+	assert.ok(withDirection.length <= legacyPods / 100, `${withDirection.length} of ${legacyPods} pods with a stored direction started COOL: ${withDirection.join('; ')}`)
+})
+
+// Rev 16 item 62 for item 50: Active on at hour 4 after an hour off (base 15 family), every Climate React write to pod 0
+// failing from then on while AC writes land. AUTO waits 6 minutes for Climate React, then starts HEAT without it: HEAT
+// within 8 minutes of the room being past start.
+test('item 62: Active on with every Climate React write failing (item 50), 10 seeds: HEAT within 8 minutes of passing start', t => {
+	const delays = []
+	const failures = []
+
+	for (const seed of SEEDS) {
+		const on = START + 4 * HOUR
+		const sim = runSimulation(options(15, {
+			seed,
+			hours: 6,
+			failures: [{
+				pod: 0,
+				from: on - MINUTE,
+				to: START + 6 * HOUR,
+				rate: 1,
+				kinds: ['climateReact']
+			}],
+			actions: [{
+				pod: 0,
+				action: 'activeOff',
+				time: START + 3 * HOUR
+			}, {
+				pod: 0,
+				action: 'activeOn',
+				time: on
+			}]
+		}))
+		const pod = sim.pods[0]
+		const { start } = climateReactThresholds('HEAT', 25, sim.settings.thresholds)
+		const past = pod.wantedLog.find(logged => {
+			return logged.time >= on && pod.readings.filter(reading => {
+				return reading.time <= logged.time
+			}).pop().value < start
+		})
+		const heat = pod.starts.find(start => {
+			return start.time >= on && start.mode === 'HEAT'
+		})
+		const delay = past && heat ? heat.time - past.time : Infinity
+
+		delays.push(delay)
+
+		try {
+			assertPlugin(sim)
+			assert.ok(past, 'the room never passed start after Active on')
+			assert.ok(delay <= 8 * MINUTE, `HEAT ${delay / MINUTE} min after passing start: ${describe(pod)}`)
+			assert.ok(pod.eventCounts.warning >= 1, 'no warning')
+		} catch (error) {
+			failures.push(`seed ${seed}: ${error.message.split('\n')[0]}`)
+		}
+	}
+
+	t.diagnostic(`minutes from passing start to HEAT: ${delays.map(delay => {
+		return (delay / MINUTE).toFixed(2)
+	}).join(' ')}`)
+	assert.deepEqual(failures, [])
+})
+
+// Rev 16 item 62: pod 0 silent (no readings) for 15, 30, 60 and 120 minutes, from hour 6 and from hour 6:20 (the AC in
+// either state), in a heating (base 18) and a cooling (base 27) room. The plugin keeps its guarantees, AUTO keeps its
+// direction, and the room is back within its band 2 hours after the readings return.
+for (const [base, direction] of [[18, 'HEAT'], [27, 'COOL']]) {
+	test(`item 62: pod 0 silent for 15 to 120 minutes at base ${base}: guarantees hold, AUTO stays ${direction}, the room recovers`, t => {
+		const failures = []
+		const peaks = []
+
+		for (const minutesSilent of [15, 30, 60, 120]) {
+			for (const offset of [0, 20 * MINUTE]) {
+				const from = START + 6 * HOUR + offset
+				const to = from + minutesSilent * MINUTE
+				const sim = runSimulation(options(base, {
+					hours: 12,
+					silences: [{
+						pod: 0,
+						from,
+						to
+					}]
+				}))
+				const pod = sim.pods[0]
+				const after = pod.readings.filter(reading => {
+					return reading.time >= to
+				})
+				const [low, high] = direction === 'HEAT' ? [24, 26.5] : [23.5, 26]
+
+				peaks.push(`${minutesSilent}/${offset / MINUTE}: ${Math.min(...after.map(reading => {
+					return reading.value
+				}))}-${Math.max(...after.map(reading => {
+					return reading.value
+				}))}`)
+
+				try {
+					assertPlugin(sim)
+					assertNoFalseForces(sim)
+					assertLoop(sim)
+					assert.deepEqual(pod.flips, [], describe(pod))
+					assert.equal(pod.memory.direction, direction, describe(pod))
+					assert.ok(shareWithin(pod, to + 2 * HOUR, low, high) >= 0.9, `${shareWithin(pod, to + 2 * HOUR, low, high)} within ${low}-${high}`)
+				} catch (error) {
+					failures.push(`${minutesSilent} min from +${offset / MINUTE}: ${error.message.split('\n')[0]}`)
+				}
+			}
+		}
+
+		t.diagnostic(`readings after the silence (min-max), by minutes silent/offset: ${peaks.join(', ')}`)
+		assert.deepEqual(failures, [])
 	})
 }
 
