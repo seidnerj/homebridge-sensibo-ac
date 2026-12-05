@@ -39,6 +39,11 @@ function options(base, overrides) {
 		repeatClimateReactAction: 0,
 		coupling: null,
 		sharedOutdoorUnit: false,
+		// Item 90: the fan the AC was left at, high, which delivers the full AC power these scenarios were calibrated at
+		fan: {
+			autoFanSpeed: 'manual',
+			userLevel: 'high'
+		},
 		...overrides
 	}
 }

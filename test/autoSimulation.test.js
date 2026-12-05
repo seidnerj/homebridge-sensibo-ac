@@ -93,6 +93,11 @@ function options(base, overrides) {
 		coupling: null,
 		// Rev 14 item 43: off in alpha.18
 		sharedOutdoorUnit: false,
+		// Item 90: the fan the AC was left at, high, which delivers the full AC power these scenarios were calibrated at
+		fan: {
+			autoFanSpeed: 'manual',
+			userLevel: 'high'
+		},
 		...overrides
 	}
 }

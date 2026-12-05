@@ -1,7 +1,7 @@
 /**
  * A closed-loop simulation of AUTO for the autoPolicy tests: five rooms, each a 2-node model (air exchanging quickly
- * with its walls, the walls settling toward the room's base, which may drift), each with a brokenThermostat AC (full
- * power while on) on one shared outdoor unit, a pod reading every 90 s rounded to 0.1 with a deterministic +/-0.1
+ * with its walls, the walls settling toward the room's base, which may drift), each with a brokenThermostat AC (its fan
+ * level's share of full power while on, item 90) on one shared outdoor unit, a pod reading every 90 s rounded to 0.1 with a deterministic +/-0.1
  * jitter, Climate React acting only on threshold crossings like Sensibo's, and autoPolicy.step deciding on every
  * refresh. Refreshes run out of phase with the readings and see them 1 to 3 minutes late; each command can fail (429),
  * the user's own included; a failed or unanswered send is tried again after 3 minutes; a restart resumes from the last
@@ -13,6 +13,7 @@ import {
 	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, opposite, persistedMemory, startAllowed, step
 } from '../homekit/autoPolicy.js'
 import { climateReactThresholds } from '../homekit/climateReactThresholds.js'
+import { autoFanLevel } from '../sensibo/fanSwing.js'
 
 export const MINUTE = 60 * 1000
 export const HOUR = 60 * MINUTE
@@ -29,8 +30,17 @@ const SAVE = 15 * MINUTE
 // Air to walls, hours; the walls hold WALL_RATIO times the air's heat
 const AIR_WALL_HOURS = 0.04
 const WALL_RATIO = 4
-// What the AC does to the air at full power, °C/h
+// What the AC does to the air at full power (high fan), °C/h
 const AC_POWER = 24
+
+// Item 90: the share of AC_POWER each fan level delivers (an assumption: the AC's capacity scales with its airflow)
+export const FAN_POWER = {
+	low: 0.6,
+	medium: 0.8,
+	high: 1
+}
+// The fan levels every simulated AC lists for COOL and HEAT, as Sensibo does (lowest first)
+const FAN_LEVELS = ['low', 'medium', 'high', 'auto']
 // An open door pulls the air toward this, hours
 const DOOR_OUTSIDE = 8
 const DOOR_HOURS = 0.05
@@ -104,6 +114,10 @@ export function prng(seed) {
  * @property {null|{min: number, max: number}}  coupling  neighboring rooms exchange air at a rate in [min, max] per
  *   hour (each pair its own, seeded)
  * @property {number[]}  [startTemperatures]
+ * @property {{autoFanSpeed: 'manual'|'quiet'|'fast', userLevel: 'low'|'medium'|'high'}}  fan  item 90: AUTO's fan
+ *   setting, and the level the user left the AC at (what "manual" keeps, and what HomeKit's own commands carry). The
+ *   fan level scales the AC's power (FAN_POWER); AUTO's choice comes from fanSwing.js's autoFanLevel
+ * @property {number}    [overshoot]  settings.thresholds.overshoot (default 1, as shipped)
  * @property {null|number}  [learnedTau]  every room starts with its time constant learned at this many hours (three
  *   agreeing fits from earlier days, rev 20 item 86); the room's true one is about effectiveTau(wallHours)
  */
@@ -154,7 +168,7 @@ export function simulate(options) {
 	const settings = {
 		thresholds: {
 			usesFahrenheit: options.usesFahrenheit,
-			overshoot: 1,
+			overshoot: options.overshoot ?? 1,
 			// The plugin's default is 1; most scenarios run 0 (rev 18 item 75 runs both)
 			restartDrift: options.restartDrift ?? 0,
 			offset: 0
@@ -189,12 +203,17 @@ export function simulate(options) {
 			sensibo: {
 				on: false,
 				mode: 'COOL',
+				fanLevel: options.fan.userLevel,
 				climateReact: null
 			},
 			physical: {
 				on: false,
-				mode: 'COOL'
+				mode: 'COOL',
+				fanLevel: options.fan.userLevel
 			},
+			// AUTO's fan level per mode for the run in it (AutoClimateReact's state.fanSwing): chosen at the first write in
+			// that mode, forgotten when the run ends (endFanSwingRuns) and when AUTO is picked or switched on again
+			fanChoice: {},
 			readings: [],
 			skipUntil: 0,
 			// The last Climate React change, for repeatClimateReactAction
@@ -276,7 +295,8 @@ export function simulate(options) {
 
 		pod.physical = {
 			on: pod.sensibo.on,
-			mode: pod.sensibo.mode
+			mode: pod.sensibo.mode,
+			fanLevel: pod.sensibo.fanLevel
 		}
 	}
 	/**
@@ -286,10 +306,12 @@ export function simulate(options) {
 	 * @param {null|string} mode
 	 * @param {string} source
 	 * @param {number} now
+	 * @param {null|string} fanLevel  the fan level the command carries; null keeps the AC's
 	 */
-	const setAc = (pod, on, mode, source, now) => {
+	const setAc = (pod, on, mode, source, now, fanLevel) => {
 		const was = pod.sensibo
 		const newMode = on ? mode : was.mode
+		const newFan = fanLevel ?? was.fanLevel
 
 		if (was.on && (!on || newMode !== was.mode)) {
 			const since = pod.runStart ?? now
@@ -318,7 +340,8 @@ export function simulate(options) {
 			pod.starts.push({
 				time: now,
 				mode: newMode,
-				source
+				source,
+				fanLevel: newFan
 			})
 			pod.runStart = now
 		}
@@ -329,6 +352,7 @@ export function simulate(options) {
 			...was,
 			on,
 			mode: newMode,
+			fanLevel: newFan,
 			changedAt: changed ? now : was.changedAt
 		}
 
@@ -349,9 +373,10 @@ export function simulate(options) {
 	 * disable the setup it held, disabled (Sensibo keeps the thresholds)
 	 * @param {Object} pod
 	 * @param {Object} wanted  wanted.climateReact
+	 * @param {(mode: string) => null|string} fanFor  the fan level a state that runs the AC in `mode` carries
 	 * @returns {null|Object}
 	 */
-	const climateReactSetup = (pod, wanted) => {
+	const climateReactSetup = (pod, wanted, fanFor) => {
 		if (!wanted.enabled) {
 			return pod.sensibo.climateReact
 				? {
@@ -361,11 +386,20 @@ export function simulate(options) {
 				: null
 		}
 
+		const states = Object.entries(climateReactStates(wanted)).map(([key, state]) => {
+			return [key, state?.on
+				? {
+						...state,
+						fanLevel: fanFor(state.mode)
+					}
+				: state]
+		})
+
 		return {
 			enabled: true,
 			low: wanted.low,
 			high: wanted.high,
-			...climateReactStates(wanted),
+			...Object.fromEntries(states),
 			direction: wanted.direction
 		}
 	}
@@ -413,12 +447,13 @@ export function simulate(options) {
 	 * @param {Object} pod
 	 * @param {Object} wanted
 	 * @param {number} now
+	 * @param {(mode: string) => null|string} fanFor  AUTO's fan level for a run in `mode`
 	 */
-	const send = (pod, wanted, now) => {
+	const send = (pod, wanted, now, fanFor) => {
 		const climateReactWanted = wanted.climateReact
 
 		if (climateReactWanted !== null && !climateReactMatches(pod.sensibo.climateReact, climateReactWanted, settings.thresholds.usesFahrenheit)) {
-			const setup = climateReactSetup(pod, climateReactWanted)
+			const setup = climateReactSetup(pod, climateReactWanted, fanFor)
 			const key = JSON.stringify(climateReactWanted)
 			const everyRefresh = !climateReactWanted.enabled && wanted.climateReactEveryRefresh
 
@@ -464,7 +499,7 @@ export function simulate(options) {
 				})
 
 				if (ok) {
-					setAc(pod, ac.on, ac.mode, 'plugin', now)
+					setAc(pod, ac.on, ac.mode, 'plugin', now, ac.on ? fanFor(ac.mode) : null)
 				}
 			}
 		} else if ((wanted.force === 'off' && !pod.sensibo.on) || (wanted.force === 'start' && pod.sensibo.on)) {
@@ -508,7 +543,7 @@ export function simulate(options) {
 		}
 
 		if (state && (state.on !== pod.sensibo.on || (state.on && state.mode !== pod.sensibo.mode))) {
-			setAc(pod, state.on, state.mode, 'climateReact', now)
+			setAc(pod, state.on, state.mode, 'climateReact', now, state.fanLevel ?? null)
 		}
 	}
 	/**
@@ -550,12 +585,17 @@ export function simulate(options) {
 				}
 
 				if (pod.sensibo.on && !fails(pod, 'ac', now)) {
-					setAc(pod, false, null, 'user', now)
+					setAc(pod, false, null, 'user', now, null)
 				}
 			} else if (action.action === 'activeOn') {
 				pod.active = true
 				pod.activeOffAt = null
 				pod.pendingUserTransition = true
+
+				// AUTO switched back on: its fan is chosen afresh (resetFanSwing)
+				if (pod.auto) {
+					pod.fanChoice = {}
+				}
 			} else if (action.action === 'manual') {
 				// As shipped: the AC on in the mode, Climate React pinned to it at the pod's target; either can fail
 				const {
@@ -576,23 +616,28 @@ export function simulate(options) {
 							stopOnly: false,
 							low,
 							high
+						}, () => {
+							return null
 						})
 					}
 				}
 
 				if (!fails(pod, 'ac', now)) {
-					setAc(pod, true, action.value, 'user', now)
+					setAc(pod, true, action.value, 'user', now, null)
 				}
 			} else if (action.action === 'auto') {
 				pod.auto = true
 				pod.manualMode = null
 				pod.pendingUserTransition = true
+				// AUTO picked again: its fan is chosen afresh (resetFanSwing)
+				pod.fanChoice = {}
 			} else if (action.action === 'remote') {
 				// Outside HomeKit: no user transition
 				if (action.value.via === 'app') {
-					setAc(pod, action.value.on, action.value.mode, 'remote', now)
+					setAc(pod, action.value.on, action.value.mode, 'remote', now, null)
 				} else {
 					pod.physical = {
+						...pod.physical,
 						on: action.value.on,
 						mode: action.value.mode
 					}
@@ -784,8 +829,33 @@ export function simulate(options) {
 			direction: pod.memory.direction
 		})
 		const sentBefore = pod.sends.length
+		const auto = pod.active && pod.auto
 
-		send(pod, result.wanted, now)
+		// endFanSwingRuns: a mode AUTO no longer runs in chooses its fan again next time
+		if (auto) {
+			const live = [pod.memory.direction, pod.memory.run?.direction]
+
+			for (const mode of Object.keys(pod.fanChoice)) {
+				if (!live.includes(mode)) {
+					delete pod.fanChoice[mode]
+				}
+			}
+		}
+
+		// runFanSwing: chosen once at the run's first write, from the latest reading, by the shipped selection
+		const fanFor = mode => {
+			if (!auto) {
+				return null
+			}
+
+			if (!(mode in pod.fanChoice)) {
+				pod.fanChoice[mode] = autoFanLevel(options.fan.autoFanSpeed, FAN_LEVELS, reading.value, pod.target)
+			}
+
+			return pod.fanChoice[mode]
+		}
+
+		send(pod, result.wanted, now, fanFor)
 		pod.lastWanted = result.wanted
 		repeat(pod, result.wanted, pod.sends.slice(sentBefore), now)
 
@@ -851,7 +921,7 @@ export function simulate(options) {
 
 		for (const pod of pods) {
 			const served = pod.physical.on && pod.physical.mode === outdoorMode
-			const power = served ? (pod.physical.mode === 'HEAT' ? AC_POWER : -AC_POWER) : 0
+			const power = served ? (pod.physical.mode === 'HEAT' ? 1 : -1) * AC_POWER * FAN_POWER[pod.physical.fanLevel] : 0
 			const pulse = options.pulses.filter(entry => {
 				return entry.pod === pod.index && now >= entry.from && now < entry.to
 			}).reduce((sum, entry) => {
@@ -888,7 +958,10 @@ export function simulate(options) {
 				time: now,
 				value,
 				air: pod.air,
-				on: pod.physical.on
+				on: pod.physical.on,
+				fanLevel: pod.physical.fanLevel,
+				target: pod.target,
+				auto: pod.active && pod.auto
 			})
 			climateReact(pod, previous, value, now)
 		}
