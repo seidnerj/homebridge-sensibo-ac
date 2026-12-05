@@ -71,7 +71,8 @@ function options(base, overrides) {
 		actions: [],
 		repeatClimateReactAction: 0,
 		coupling: null,
-		sharedOutdoorUnit: true,
+		// Rev 14 item 43: off in alpha.18
+		sharedOutdoorUnit: false,
 		...overrides
 	}
 }
@@ -291,46 +292,19 @@ function assertPhaseChanges(sim, wallHours) {
 
 // Rev 13 items 39 and 42: the steady scenarios run over 10 seeds
 const SEEDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
-// Steady checks that fail on rev 13, by `${wallHours}/${base}/${seed}/${group}`: run as todos, numbers in the reason.
-// Two findings. Item 40: a pod armed against its neighbors (a base-25 room ARMED(COOL) among heating rooms) has its
-// Climate React toggled stop-only and back at every neighbor start and stop, about 80 to 130 writes in 20 h, and each
-// neighbor gets a toggle pair when it runs. Item 39: with 5 h walls pod 0 itself (2 °C from the target) alternates
-// REST/ARMED, which item 39 accepts, but the pod-0 asserts (ARMED at the end, no sends over hours 4-10) predate it; the
-// same seeds alternate at HEAD (rev 12) too, so only the 10 seeds reveal it
-const ITEM_40 = 'rev 13 item 40 toggles Climate React stop-only and back as neighbors run the other way'
-const ITEM_39 = 'rev 13 item 39: pod 0 alternates REST/ARMED with 5 h walls; the pod-0 asserts predate it'
-const STEADY_TODO = new Map([
-	['2/23/3/holds', `${ITEM_40}: pod 0 stop-only at 549.8 min, full at 557.3; the base-25 neighbor wrote 114 times after hour 4`],
-	['2/23/3/quiet', `${ITEM_40}: stray sends per pod 2/2/3/3/38`],
-	['2/23/5/holds', `${ITEM_40}: pod 0 stop-only at 552.8 min, full at 558.8; the base-25 neighbor wrote 113 times`],
-	['2/23/5/quiet', `${ITEM_40}: stray sends per pod 2/2/3/2/33`],
-	['2/23/7/holds', `${ITEM_40}: pod 0 stop-only at 537.8 min, full at 543.8; the base-25 neighbor wrote 109 times`],
-	['2/23/7/quiet', `${ITEM_40}: stray sends per pod 2/2/3/2/32`],
-	['2/27/1/holds', `${ITEM_40}: pod 0 stop-only at 542.3 min, full at 548.3; the base-25 neighbor wrote 118 times`],
-	['2/27/1/quiet', `${ITEM_40}: stray sends per pod 2/36/2/2/2`],
-	['2/27/5/holds', `${ITEM_40}: pod 0 stop-only at 489.8 min, full at 494.3; the base-25 neighbor wrote 127 times`],
-	['2/27/5/quiet', `${ITEM_40}: stray sends per pod 2/36/2/2/2`],
-	['2/27/6/holds', `${ITEM_40}: pod 0 stop-only at 471.8 min, full at 477.8; the base-25 neighbor wrote 118 times`],
-	['2/27/6/quiet', `${ITEM_40}: stray sends per pod 2/41/2/2/2`],
-	['5/23/2/holds', `${ITEM_39}: REST at 428.3 min, ARMED(HEAT) 657.8, REST 1205.3, ARMED(HEAT) 1401.8`],
-	['5/23/3/holds', `${ITEM_39}: REST at 329.3 min, ARMED(HEAT) 551.3`],
-	['5/23/3/quiet', `${ITEM_40}: stray sends per pod 0/0/0/0/20, the base-25 neighbor wrote 82 times`],
-	['5/23/4/holds', `${ITEM_39}: REST at 765.8 min, ARMED(HEAT) 962.3, REST 1347.8 (ends in REST)`],
-	['5/23/5/quiet', `${ITEM_40}: stray sends per pod 0/0/0/0/25, the base-25 neighbor wrote 87 times`],
-	['5/23/7/holds', `${ITEM_39}: REST at 245.3 min, ARMED(HEAT) 440.3, REST 1391.3 (ends in REST)`],
-	['5/23/7/quiet', `${ITEM_40}: stray sends per pod 0/0/0/0/21, the base-25 neighbor wrote 92 times`],
-	['5/23/8/holds', `${ITEM_39}: REST at 527.3 min, ARMED(HEAT) 782.3`],
-	['5/27/1/holds', `${ITEM_39}: REST at 407.3 min, ARMED(COOL) 585.8, REST 1311.8 (ends in REST)`],
-	['5/27/1/quiet', `${ITEM_40}: stray sends per pod 0/26/0/0/0, the base-25 neighbor wrote 88 times`],
-	['5/27/3/holds', `${ITEM_39}: ARMED(COOL) at 303.8 min, REST 480.8, ARMED(COOL) 671.3`],
-	['5/27/4/holds', `${ITEM_39}: ARMED(COOL) at 323.3 min, REST 500.3, ARMED(COOL) 701.3`],
-	['5/27/5/quiet', `${ITEM_40}: stray sends per pod 0/21/0/0/0, the base-25 neighbor wrote 77 times`],
-	['5/27/6/holds', `${ITEM_39}: ARMED(COOL) at 441.8 min, REST 861.8, ARMED(COOL) 1064.3`],
-	['5/27/6/quiet', `${ITEM_40}: stray sends per pod 0/25/0/0/0, the base-25 neighbor wrote 78 times`],
-	['5/27/7/holds', `${ITEM_39}: REST at 498.8 min, ARMED(COOL) 725.3, REST 1221.8 (ends in REST)`],
-	['5/27/8/holds', `${ITEM_39}: ARMED(COOL) at 398.3 min, REST 968.3, ARMED(COOL) 1229.3`],
-	['5/27/10/holds', `${ITEM_39}: REST at 504.8 min, ARMED(COOL) 734.3, REST 1025.3, ARMED(COOL) 1223.3`]
-])
+// Steady checks that fail, by `${wallHours}/${base}/${seed}/${group}`: run as todos, numbers in the reason.
+// Rev 13 had 26 here, all now real tests. Item 40 (stop-only Climate React toggled at every neighbor start and stop,
+// now off by default per rev 14 item 43): walls 2 h base 23 seeds 3, 5, 7 (pod 0 stop-only at 549.8/552.8/537.8 min,
+// the base-25 neighbor wrote 114/113/109 times after hour 4; stray sends 2/2/3/3/38, 2/2/3/2/33, 2/2/3/2/32), base 27
+// seeds 1, 5, 6 (pod 0 stop-only at 542.3/489.8/471.8 min, neighbor wrote 118/127/118 times; stray sends 2/36/2/2/2,
+// 2/36/2/2/2, 2/41/2/2/2); walls 5 h quiet: base 23 seeds 3, 5, 7 (stray 20/25/21 on the base-25 neighbor, 82/87/92
+// writes), base 27 seeds 1, 5, 6 (stray 26/21/25, 88/77/78 writes). Item 39 (pod 0 alternating REST/ARMED with 5 h walls,
+// now reworded per rev 14 item 45): base 23 seeds 2 (REST at 428.3 min, ARMED 657.8, REST 1205.3, ARMED 1401.8), 3 (REST
+// 329.3, ARMED 551.3), 4 (REST 765.8, ARMED 962.3, REST 1347.8), 7 (REST 245.3, ARMED 440.3, REST 1391.3), 8 (REST 527.3,
+// ARMED 782.3); base 27 seeds 1 (REST 407.3, ARMED 585.8, REST 1311.8), 3 (ARMED 303.8, REST 480.8, ARMED 671.3), 4 (ARMED
+// 323.3, REST 500.3, ARMED 701.3), 6 (ARMED 441.8, REST 861.8, ARMED 1064.3), 7 (REST 498.8, ARMED 725.3, REST 1221.8), 8
+// (ARMED 398.3, REST 968.3, ARMED 1229.3), 10 (REST 504.8, ARMED 734.3, REST 1025.3, ARMED 1223.3)
+const STEADY_TODO = new Map([])
 /** @type {Map<string, Array<() => Object>>} */
 const steady = new Map()
 
@@ -351,13 +325,27 @@ for (const wallHours of [2, 5]) {
 					assertPlugin(sim)
 					assertNoFalseForces(sim)
 					assertLoop(sim)
-					assert.equal(pod.memory.phase, 'ARMED', describe(pod))
-					assert.equal(pod.memory.direction, direction, describe(pod))
 
 					const [low, high] = direction === 'HEAT' ? [24, 26.5] : [23.5, 26]
 
 					assert.ok(shareWithin(pod, START + 4 * HOUR, low, high) >= 0.9, `${shareWithin(pod, START + 4 * HOUR, low, high)} within ${low}-${high}`)
-					assert.deepEqual(sendsBetween(pod, START + 4 * HOUR, START + 10 * HOUR), [], describe(pod))
+
+					if (wallHours < 5) {
+						assert.equal(pod.memory.phase, 'ARMED', describe(pod))
+						assert.equal(pod.memory.direction, direction, describe(pod))
+						assert.deepEqual(sendsBetween(pod, START + 4 * HOUR, START + 10 * HOUR), [], describe(pod))
+
+						return
+					}
+
+					// Rev 14 item 45 rewords "ARMED at the end" and "no sends over hours 4-10" for 5 h walls (rev 13 todos above):
+					// pod 0 ends ARMED in its direction or REST, is never ARMED the other way after hour 4, its phase changes stay
+					// within item 39's bound (the phases check), and it sends only at phase changes
+					assert.ok(pod.memory.phase === 'REST' || (pod.memory.phase === 'ARMED' && pod.memory.direction === direction), describe(pod))
+					assert.ok(pod.wantedLog.every(logged => {
+						return logged.time < START + 4 * HOUR || logged.direction === null || logged.direction === direction
+					}), describe(pod))
+					assertQuietOutsidePhaseChanges({ pods: [pod] }, START + 4 * HOUR, START + 10 * HOUR, 7)
 				}
 			},
 			// Rev 11 item 30 rewords the rev 10 quiet assert ("no pod sends anything over 6 steady hours"), which failed on
@@ -746,12 +734,14 @@ test('force-sends armed (the item 37 proposal): a missed IR stop flips AUTO at m
  * A lost IR stop at hour 7 on pod 0 (base 18, heating)
  * @param {number} seed
  * @param {boolean} armForces
+ * @param {boolean} sharedOutdoorUnit
  * @returns {() => Object}
  */
-function lostStop(seed, armForces) {
+function lostStop(seed, armForces, sharedOutdoorUnit) {
 	return once(options(18, {
 		seed,
 		armForces,
+		sharedOutdoorUnit,
 		missed: [{
 			pod: 0,
 			kind: 'stop',
@@ -764,19 +754,16 @@ function lostStop(seed, armForces) {
 const lostStops = SEEDS.map(seed => {
 	return {
 		seed,
-		logOnly: lostStop(seed, false),
-		armed: lostStop(seed, true)
+		logOnly: lostStop(seed, false, false),
+		armed: lostStop(seed, true, false),
+		shared: lostStop(seed, false, true)
 	}
 })
-// Rev 13 item 40 blocks the recovery item 34 counts on: the room guard turns AUTO to COOL, but the COOL start waits while
-// the four heating neighbors run, so the AC (still heating since the lost stop) runs on. With sharedOutdoorUnit off all
-// 10 seeds recover in 108 to 129 min with a peak of 27.7 to 27.8 °C
-const LOST_STOP_TODO = new Map([
-	[3, 'rev 13 item 40 delays the COOL start: peak 29.6 °C, AC on 222.0 min'],
-	[6, 'rev 13 item 40 blocks the COOL start from 488.3 to 1043.3 min: peak 31.0 °C, AC on 657.0 min'],
-	[7, 'rev 13 item 40 blocks the COOL start: peak 31.0 °C, AC on 651.0 min'],
-	[10, 'rev 13 item 40 delays the COOL start: peak 29.6 °C, AC on 219.0 min']
-])
+// Lost-stop seeds that break item 37's bound, by `${flag}/${seed}`: run as todos, numbers in the reason. Rev 13 had 4
+// here with sharedOutdoorUnit on, item 40 holding the room guard's COOL start while the neighbors heated: seeds 3 (peak
+// 29.6 °C, AC on 222.0 min), 6 (31.0 °C, 657.0 min, COOL held 488.3 to 1043.3 min), 7 (31.0 °C, 651.0 min) and 10
+// (29.6 °C, 219.0 min). Rev 14 item 43 turns the flag off and exempts a room 1 °C past the other mode's stop
+const LOST_STOP_TODO = new Map([])
 
 /**
  * Rev 13 item 37's measured bound for a lost stop with force-sends log-only
@@ -791,36 +778,51 @@ function assertLostStopBound(sim) {
 	assert.ok(cost.acOn <= 3 * HOUR, `AC on ${cost.acOn / MINUTE} min: ${describe(cost.pod)}`)
 }
 
-// Rev 13 item 37: the item 34 test in the shipping config (force-sends log-only), over 10 seeds. Review 8 measured 2
-// flips, a peak up to target + 4.5 °C and the AC on about 2 h; the measured bound is asserted until Jonathan decides on
-// arming force-off
-test(`alpha.18 log-only, ${SEEDS.length - LOST_STOP_TODO.size} seeds: a missed IR stop flips AUTO at most twice, the room peaks at most at target + 5 °C, and the AC is off again within 3 h`, t => {
-	const failures = []
+/**
+ * @param {Object} sim
+ * @returns {string}
+ */
+function costLine(sim) {
+	const cost = lostStopCost(sim, sim.missed[0])
 
-	for (const {
-		seed, logOnly, armed
-	} of lostStops) {
-		const cost = lostStopCost(logOnly(), logOnly().missed[0])
-		const armedCost = lostStopCost(armed(), armed().missed[0])
+	return `${cost.flips} flips, peak ${cost.peak} °C, AC on ${(cost.acOn / MINUTE).toFixed(1)} min`
+}
 
-		t.diagnostic(`seed ${seed}: log-only ${cost.flips} flips, peak ${cost.peak} °C, AC on ${(cost.acOn / MINUTE).toFixed(1)} min; force-off armed ${armedCost.flips} flips, peak ${armedCost.peak} °C, AC on ${(armedCost.acOn / MINUTE).toFixed(1)} min`)
-
-		try {
-			if (!LOST_STOP_TODO.has(seed)) {
-				assertLostStopBound(logOnly())
-			}
-		} catch (error) {
-			failures.push(`seed ${seed}: ${error.message.split('\n')[0]}`)
-		}
-	}
-
-	assert.deepEqual(failures, [])
-})
-
-for (const [seed, reason] of LOST_STOP_TODO) {
-	test.todo(`alpha.18 log-only, seed ${seed}: a missed IR stop stays within item 37's bound (${reason})`, () => {
-		assertLostStopBound(lostStops[SEEDS.indexOf(seed)].logOnly())
+// Rev 13 item 37: the item 34 test in the shipping config (force-sends log-only, sharedOutdoorUnit off per rev 14 item
+// 43), over 10 seeds. Review 8 measured 2 flips, a peak up to target + 4.5 °C and the AC on about 2 h; the measured bound
+// is asserted until Jonathan decides on arming force-off. Rev 14 item 43 keeps the flag-on case as a real test too
+for (const [flag, label] of [['logOnly', 'shipping flags'], ['shared', 'sharedOutdoorUnit on']]) {
+	const todo = SEEDS.filter(seed => {
+		return LOST_STOP_TODO.has(`${flag}/${seed}`)
 	})
+
+	test(`alpha.18 log-only, ${label}, ${SEEDS.length - todo.length} seeds: a missed IR stop flips AUTO at most twice, the room peaks at most at target + 5 °C, and the AC is off again within 3 h`, t => {
+		const failures = []
+
+		for (const entry of lostStops) {
+			const sim = entry[flag]()
+
+			t.diagnostic(flag === 'logOnly'
+				? `seed ${entry.seed}: log-only ${costLine(sim)}; force-off armed ${costLine(entry.armed())}`
+				: `seed ${entry.seed}: ${costLine(sim)}`)
+
+			try {
+				if (!todo.includes(entry.seed)) {
+					assertLostStopBound(sim)
+				}
+			} catch (error) {
+				failures.push(`seed ${entry.seed}: ${error.message.split('\n')[0]}`)
+			}
+		}
+
+		assert.deepEqual(failures, [])
+	})
+
+	for (const seed of todo) {
+		test.todo(`alpha.18 log-only, ${label}, seed ${seed}: a missed IR stop stays within item 37's bound (${LOST_STOP_TODO.get(`${flag}/${seed}`)})`, () => {
+			assertLostStopBound(lostStops[SEEDS.indexOf(seed)][flag]())
+		})
+	}
 }
 
 for (const kind of ['start', 'stop']) {
@@ -1215,8 +1217,9 @@ test('remote changes outside HomeKit at base 18: the plugin keeps its guarantees
 	}
 
 	// Rev 13 item 38 counts the app's 4 minute COOL blip (0.2 °C, never seen starved) as a COOL run, so HEAT waits out the
-	// gap: rev 12 restarted heating at 365.25 min (lowest 24.8 °C), rev 13 at 425.25 (lowest 22.8). The remote's off at
-	// hour 9 is a lost start the log-only plugin does not recover (item 27) until the app's off at hour 12
+	// gap: rev 12 restarted heating at 365.25 min (lowest 24.8 °C), rev 13 at 425.25 (lowest 22.8), rev 14 item 44 (a
+	// 15 minute gap after a run under 10 minutes) at 380.25 (lowest 24.5). The remote's off at hour 9 is a lost start the
+	// log-only plugin does not recover (item 27) until the app's off at hour 12
 	t.diagnostic(`lowest reading over hours 6-7 ${lowest(START + 6 * HOUR, START + 7 * HOUR + 10 * MINUTE)} °C, over hours 9-12 ${lowest(START + 9 * HOUR, START + 12 * HOUR + 10 * MINUTE)} °C; would force ${JSON.stringify(pod.wouldForces.map(force => {
 		return `${force.reason} at ${(force.time - START) / MINUTE}m`
 	}))}; sends after hour 6 ${JSON.stringify(sendsBetween(pod, START + 6 * HOUR, START + 24 * HOUR).map(send => {
@@ -1258,6 +1261,30 @@ test('report: "would force off" logged with no loss injected, per scenario (rev 
 
 	assert.ok(lines.length > 0)
 })
+
+// Rev 14 item 43: item 40 stays behind sharedOutdoorUnit, with its 10 minute debounce. With the flag on, the plugin keeps
+// its guarantees in the scenarios where rev 13 rewrote Climate React most (an odd-mode base-25 neighbor); the writes
+// are reported, the design sets no bound on them yet (task #34)
+for (const [base, wallHours, seed] of [[23, 2, 3], [27, 2, 1], [23, 5, 3], [27, 5, 1]]) {
+	test(`sharedOutdoorUnit on, base ${base}, walls ${wallHours} h, seed ${seed}: the plugin keeps its guarantees`, t => {
+		const sim = simulate(options(base, {
+			wallHours,
+			seed,
+			sharedOutdoorUnit: true
+		}))
+
+		t.diagnostic(`stop-only Climate React writes after hour 4 per pod ${sim.pods.map(pod => {
+			return pod.sends.filter(send => {
+				return send.time >= START + 4 * HOUR && send.what.includes('stop-only')
+			}).length
+		}).join('/')}, all plugin sends after hour 4 ${sim.pods.map(pod => {
+			return sendsBetween(pod, START + 4 * HOUR, START + 24 * HOUR).length
+		}).join('/')}`)
+		assertPlugin(sim)
+		assertNoFalseForces(sim)
+		assertLoop(sim)
+	})
+}
 
 test('report: the steady scenarios over 10 seeds (rev 13 item 39), and Climate React writes from item 40', t => {
 	for (const [name, sims] of steady) {

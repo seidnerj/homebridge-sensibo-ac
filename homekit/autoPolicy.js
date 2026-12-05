@@ -20,6 +20,14 @@ const HOUR = 60 * MINUTE
 const SUSTAIN_MILLISECONDS = 30 * MINUTE
 // No start in one mode this soon after a run in the other ended, unless the user did something since
 const GAP_MILLISECONDS = 60 * MINUTE
+// A run shorter than SHORT_RUN_MILLISECONDS opens only a SHORT_GAP_MILLISECONDS gap (an app blip is not an hour without
+// heat)
+const SHORT_RUN_MILLISECONDS = 10 * MINUTE
+const SHORT_GAP_MILLISECONDS = 15 * MINUTE
+// sharedOutdoorUnit: another pod must have run the opposite mode this long before it holds this one's starts, and a room
+// this far (°C) past the opposite mode's stop is exempt
+const OUTDOOR_DEBOUNCE_MILLISECONDS = 10 * MINUTE
+const OUTDOOR_EXEMPT = 1
 const HELD_MILLISECONDS = 60 * MINUTE
 // RUN: its longest, the progress it must make, when the start is sent once more, how long Climate React may take to
 // land in Sensibo, and how long no run in the same direction follows an abort or the cap
@@ -118,7 +126,8 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {{usesFahrenheit: boolean, overshoot: number, restartDrift: number, offset: number}} thresholds
  *   as for climateReactThresholds
  * @property {boolean}  shortTermRun       rule 7 (alpha.19)
- * @property {boolean}  sharedOutdoorUnit  no start (ARMED or a short-term run) while another pod works the other way
+ * @property {boolean}  sharedOutdoorUnit  no start (ARMED or a short-term run) while another pod works the other way;
+ *   false in alpha.18 (rev 14 item 43)
  * @property {boolean}  armForces          send force-offs and force-starts; false (alpha.18) only logs "would force"
  *
  * @typedef {Object} Run  an open RUN
@@ -132,7 +141,8 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  *
  * @typedef {Object} AcRun  the AC running as Sensibo reports it
  * @property {Direction}  mode
- * @property {number}     since
+ * @property {number}     started           when it started, kept across a refresh gap
+ * @property {number}     since             when its timing (re)started
  * @property {number}     startTemperature
  * @property {number}     low               the lowest reading since it started
  * @property {number}     high              the highest
@@ -160,6 +170,9 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|Pending}                     pending
  * @property {{COOL: null|number, HEAT: null|number}}    cooldownUntil  no RUN in that direction until then
  * @property {{COOL: null|number, HEAT: null|number}}    lastRunEnd     the last run in that mode ended (RUN or cycle)
+ * @property {{COOL: null|number, HEAT: null|number}}    runGap         the gap that run opens, milliseconds (null: an
+ *   hour)
+ * @property {{COOL: null|number, HEAT: null|number}}    othersOnSince  another pod has been on in that mode since then
  * @property {null|number}                      lastUserTransition
  * @property {null|{mode: Direction, since: number}}  license  the mode a user transition chose: exempt from the gap until
  *   a run in the other mode starts
@@ -241,6 +254,14 @@ export function initialMemory(direction) {
 			HEAT: null
 		},
 		lastRunEnd: {
+			COOL: null,
+			HEAT: null
+		},
+		runGap: {
+			COOL: null,
+			HEAT: null
+		},
+		othersOnSince: {
 			COOL: null,
 			HEAT: null
 		},
@@ -338,6 +359,8 @@ export function migrateMemory(stored, legacyDirection, now) {
 			: null,
 		cooldownUntil: pair(saved.cooldownUntil),
 		lastRunEnd: pair(saved.lastRunEnd),
+		runGap: pair(saved.runGap),
+		othersOnSince: recent ? pair(saved.othersOnSince) : fresh.othersOnSince,
 		lastUserTransition: timer(saved.lastUserTransition),
 		license: saved.license && isDirection(saved.license.mode) && timer(saved.license.since) !== null ? saved.license : null,
 		lastActive: typeof saved.lastActive === 'boolean' ? saved.lastActive : null,
@@ -352,6 +375,7 @@ export function migrateMemory(stored, legacyDirection, now) {
 		acRun: saved.acRun && isDirection(saved.acRun.mode) && timer(saved.acRun.since) !== null && Number.isFinite(saved.acRun.startTemperature)
 			? {
 					mode: saved.acRun.mode,
+					started: timer(saved.acRun.started) ?? saved.acRun.since,
 					since: saved.acRun.since,
 					startTemperature: saved.acRun.startTemperature,
 					low: Number.isFinite(saved.acRun.low) ? saved.acRun.low : saved.acRun.startTemperature,
@@ -594,6 +618,18 @@ function closeSegment(memory, events) {
 }
 
 /**
+ * A run in `mode` ended at `end`: the gap it opens is an hour, or 15 minutes for a run shorter than 10 minutes
+ * @param   {Memory}       memory
+ * @param   {Direction}    mode
+ * @param   {number}       end
+ * @param   {null|number}  started  null when unknown (the full gap)
+ */
+function stampRunEnd(memory, mode, end, started) {
+	memory.lastRunEnd[mode] = end
+	memory.runGap[mode] = started !== null && end - started < SHORT_RUN_MILLISECONDS ? SHORT_GAP_MILLISECONDS : GAP_MILLISECONDS
+}
+
+/**
  * Bookkeeping before any decision: readings, the AC's runs as Sensibo reports them, the estimator, and the time the AC
  * spent running in the latest estimate's direction. An invalid reading (see readingValid) feeds nothing.
  * @param   {Memory}        memory
@@ -650,10 +686,14 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 	// Sensibo says, whether or not a refresh saw it run
 	if (stepGap && !reported.on && isDirection(reported.mode) && changedAt !== null && changedAt > memory.lastStep && changedAt <= now) {
 		const mode = reported.mode
+		const seen = acRun && acRun.mode === mode
 
-		memory.lastRunEnd[mode] = Math.max(memory.lastRunEnd[mode] ?? changedAt, changedAt)
+		if (memory.lastRunEnd[mode] === null || changedAt >= memory.lastRunEnd[mode]) {
+			// A run no refresh saw has no known length: the full gap
+			stampRunEnd(memory, mode, changedAt, seen ? acRun.started : null)
+		}
 
-		if (acRun && acRun.mode === mode) {
+		if (seen) {
 			memory.lastStop = {
 				mode,
 				time: changedAt,
@@ -682,7 +722,7 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 
 		// A run that never moved the room while another pod worked the other way (a starved pod) opens no gap
 		if (progress >= PROGRESS - 1e-9 || !ended.starvedSeen) {
-			memory.lastRunEnd[ended.mode] = now
+			stampRunEnd(memory, ended.mode, now, ended.started)
 		}
 
 		memory.lastStop = {
@@ -696,6 +736,7 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 	if (running && !memory.acRun && room !== null) {
 		memory.acRun = {
 			mode: running,
+			started: now,
 			since: now,
 			startTemperature: room,
 			low: room,
@@ -719,6 +760,15 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 		return pod.on && pod.mode === opposite(memory.acRun.mode)
 	})) {
 		memory.acRun.starvedSeen = true
+	}
+
+	for (const mode of /** @type {Direction[]} */ (['COOL', 'HEAT'])) {
+		const on = observation.otherPods.some(pod => {
+			return pod.on && pod.mode === mode
+		})
+
+		// After a gap in the refreshes, whether they ran all along is unknown: the clock starts now
+		memory.othersOnSince[mode] = on ? (stepGap ? now : memory.othersOnSince[mode] ?? now) : null
 	}
 
 	const latest = memory.estimates[memory.estimates.length - 1]
@@ -781,8 +831,8 @@ function licensed(memory, mode) {
 }
 
 /**
- * Whether the AC may start in `mode` now: not within an hour of a run in the other mode ending, unless a user
- * transition licensed it. Switching an AC that runs in the other mode ends that run now, so it is a start inside the
+ * Whether the AC may start in `mode` now: not within an hour of a run in the other mode ending (15 minutes after a run
+ * shorter than 10 minutes), unless a user transition licensed it. Switching an AC that runs in the other mode ends that run now, so it is a start inside the
  * gap. The only place the gap lives.
  * @param   {Memory}     memory
  * @param   {Direction}  mode
@@ -796,9 +846,10 @@ export function startAllowed(memory, mode, reported, now) {
 	}
 
 	const end = memory.lastRunEnd[opposite(mode)]
+	const gap = memory.runGap?.[opposite(mode)] ?? GAP_MILLISECONDS
 	const switching = reported.on && reported.mode === opposite(mode)
 
-	return !switching && (end === null || end > now || now - end >= GAP_MILLISECONDS)
+	return !switching && (end === null || end > now || now - end >= gap)
 }
 
 /**
@@ -853,7 +904,7 @@ function setPhase(memory, phase, direction, reason, events) {
 function closeRun(memory, now, cooldown) {
 	const r = memory.run.direction
 
-	memory.lastRunEnd[r] = now
+	stampRunEnd(memory, r, now, memory.run.acStart ?? now)
 
 	if (cooldown) {
 		memory.cooldownUntil[r] = now + RUN_COOLDOWN_MILLISECONDS
@@ -1430,10 +1481,13 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 		const pastStart = d === 'COOL' ? observation.room > thresholds.start : observation.room < thresholds.start
 		const pastStop = d === 'COOL' ? observation.room < thresholds.stop : observation.room > thresholds.stop
 		const running = reported.on && reported.mode === d
-		// With a shared outdoor unit, no start in d while another pod works the other way: it would get nothing
-		const outdoorBusy = settings.sharedOutdoorUnit && observation.otherPods.some(pod => {
-			return pod.on && pod.mode === opposite(d)
-		})
+		// With a shared outdoor unit, no start in d once another pod has worked the other way for 10 minutes: it would get
+		// nothing. A room already 1 °C past where the other mode stops is exempt (a lost stop: recovering it wins).
+		const othersSince = memory.othersOnSince[opposite(d)]
+		const otherStop = climateReactThresholds(opposite(d), observation.target, settings.thresholds).stop
+		const exempt = d === 'COOL' ? observation.room > otherStop + OUTDOOR_EXEMPT : observation.room < otherStop - OUTDOOR_EXEMPT
+		const outdoorBusy = settings.sharedOutdoorUnit && othersSince !== null && othersSince <= now
+			&& now - othersSince >= OUTDOOR_DEBOUNCE_MILLISECONDS && !exempt
 		/**
 		 * A new start in d: only once Sensibo reports Climate React set up for d (a stale setup for the other side is
 		 * still armed and would switch the AC at the shared start line), the outdoor unit free and the gap allowing it

@@ -767,8 +767,9 @@ export function simulate(options) {
 }
 
 /**
- * Starts in one mode within an hour of a run in the other ending, unless a user transition came after that run started
- * (its license) or the run never moved the room 0.3 °C its way (a starved pod opens no gap)
+ * Starts in one mode within an hour of a run in the other ending (15 minutes after a run shorter than 10 minutes, rev 14
+ * item 44), unless a user transition came after that run started (its license) or the run never moved the room 0.3 °C
+ * its way (a starved pod opens no gap)
  * @param {Object} pod
  * @param {string[]} sources  which starts count: 'plugin', 'climateReact'
  * @returns {Object[]}
@@ -778,7 +779,9 @@ export function gapViolations(pod, sources) {
 		return sources.includes(start.source)
 	}).filter(start => {
 		return pod.ends.some(end => {
-			return end.mode === opposite(start.mode) && end.time <= start.time && start.time - end.time < HOUR
+			const gap = end.time - end.since < 10 * MINUTE ? 15 * MINUTE : HOUR
+
+			return end.mode === opposite(start.mode) && end.time <= start.time && start.time - end.time < gap
 				&& end.progress >= 0.3 - 1e-9
 				&& !pod.userTransitions.some(time => {
 					return time >= end.since && time <= start.time

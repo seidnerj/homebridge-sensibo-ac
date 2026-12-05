@@ -16,8 +16,14 @@ const settings = {
 		offset: 0
 	},
 	shortTermRun: false,
-	sharedOutdoorUnit: true,
+	// Rev 14 item 43: off in alpha.18
+	sharedOutdoorUnit: false,
 	armForces: false
+}
+// With the shared outdoor unit rule on (item 40, behind the flag)
+const shared = {
+	...settings,
+	sharedOutdoorUnit: true
 }
 // Force-sends armed, as they will be once a night of alpha.18 logs is checked
 const armed = {
@@ -883,7 +889,7 @@ function overheated(overrides) {
 
 test('rule 7: off by default; with shortTermRun a RUN writes its Climate React first and starts the AC once it lands', () => {
 	const short = {
-		...settings,
+		...shared,
 		shortTermRun: true
 	}
 	// base 27 projects the room to stay above 26 (stop(HEAT)) for 30 minutes; the decision is REST/UNSURE, not COOL
@@ -924,7 +930,7 @@ test('rule 7: off by default; with shortTermRun a RUN writes its Climate React f
 
 test('rule 7: the gap, a cooldown, another pod heating and a COOL decision each prevent a short-term run', () => {
 	const short = {
-		...settings,
+		...shared,
 		shortTermRun: true
 	}
 	const base = { estimates: [estimate(27, 1.5, NOW - 5 * MINUTE)] }
@@ -1176,6 +1182,81 @@ test('a run that never moved the room 0.3 °C does not open the gap (a starved p
 	}, observation(NOW, { room: 26 }), settings, NOW).memory.lastRunEnd.HEAT, NOW)
 })
 
+test('rev 14 item 44: a run shorter than 10 minutes opens a 15 minute gap, a longer one (or one no refresh saw) an hour', () => {
+	/**
+	 * A HEAT run that started `minutes` ago and moved the room 0.5 °C, ending now
+	 * @param {number} minutes
+	 * @returns {Object}
+	 */
+	const ended = minutes => {
+		return step(memoryWith({
+			phase: 'ARMED',
+			direction: 'COOL',
+			lastStep: NOW - READING,
+			acRun: {
+				mode: 'HEAT',
+				started: NOW - minutes * MINUTE,
+				since: NOW - minutes * MINUTE,
+				startTemperature: 25.5,
+				low: 25.5,
+				high: 26,
+				nextCheck: NOW + HOUR,
+				starvedSeen: false
+			}
+		}), observation(NOW, { room: 26 }), settings, NOW).memory
+	}
+	const short = ended(9)
+	const long = ended(10)
+	const off = observation(NOW, {}).reported
+
+	assert.equal(short.runGap.HEAT, 15 * MINUTE)
+	assert.equal(startAllowed(short, 'COOL', off, NOW + 14 * MINUTE), false)
+	assert.equal(startAllowed(short, 'COOL', off, NOW + 15 * MINUTE), true)
+	assert.equal(long.runGap.HEAT, HOUR)
+	assert.equal(startAllowed(long, 'COOL', off, NOW + 59 * MINUTE), false)
+
+	// The run's length counts from its real start, not from where a refresh gap restarted its timing
+	const restarted = step(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		lastStep: NOW - 7 * MINUTE,
+		acRun: {
+			mode: 'HEAT',
+			started: NOW - 30 * MINUTE,
+			since: NOW - 30 * MINUTE,
+			startTemperature: 24,
+			low: 24,
+			high: 25,
+			nextCheck: NOW + HOUR,
+			starvedSeen: false
+		}
+	}), observation(NOW, {
+		room: 25,
+		reported: {
+			on: true,
+			mode: 'HEAT'
+		}
+	}), settings, NOW).memory
+
+	assert.equal(restarted.acRun.started, NOW - 30 * MINUTE)
+	assert.equal(restarted.acRun.since, NOW)
+
+	// A run Sensibo started and stopped during a refresh gap, which no refresh saw: its length is unknown, so an hour
+	const unseen = step(memoryWith({
+		phase: 'ARMED',
+		direction: 'COOL',
+		lastStep: NOW - 10 * MINUTE
+	}), observation(NOW, {
+		reported: {
+			on: false,
+			mode: 'HEAT',
+			changedAt: NOW - 2 * MINUTE
+		}
+	}), settings, NOW).memory
+
+	assert.equal(unseen.runGap.HEAT, HOUR)
+})
+
 test('rev 13 item 38: Sensibo stopping the AC during a gap in the refreshes ends that run when Sensibo says', () => {
 	const changedAt = NOW - 6 * MINUTE
 	// Nothing saw this run: Climate React started and stopped the AC during a 10 minute gap
@@ -1273,41 +1354,81 @@ test('ARMED: on past start, off past stop, as Sensibo reports in between, and an
 		}))
 	}
 
-	// Rev 13 item 40: no start in HEAT, and Climate React stop-only, while another pod cools
+	// Rev 13 item 40, behind sharedOutdoorUnit (rev 14 item 43): no start in HEAT, and Climate React stop-only, while
+	// another pod cools; rev 14 item 43 waits until it has cooled for 10 minutes
 	const cooling = [{
 		on: true,
 		mode: 'COOL',
 		climateReact: null
 	}]
-	const outdoor = step(memory, observation(NOW, {
+	const coolingFor = since => {
+		return {
+			...memory,
+			othersOnSince: {
+				COOL: since,
+				HEAT: null
+			}
+		}
+	}
+	const outdoor = step(coolingFor(NOW - 10 * MINUTE), observation(NOW, {
 		room: 24.9,
 		otherPods: cooling,
 		reported: setUpFor('HEAT', {})
-	}), settings, NOW)
+	}), shared, NOW)
 
 	assert.equal(outdoor.wanted.ac.on, false)
 	assert.equal(outdoor.wanted.climateReact.stopOnly, true)
 	assert.ok(outdoor.events.some(event => {
 		return event.type === 'outdoor'
 	}))
-	// Running already is not a start; without the shared outdoor unit setting the other pod does not matter
-	assert.equal(step(memory, observation(NOW, {
+
+	// Rev 14 item 43: a neighbor that started cooling 9 minutes ago (or just now) holds nothing yet
+	for (const since of [NOW - 9 * MINUTE, null]) {
+		const early = step(coolingFor(since), observation(NOW, {
+			room: 24.9,
+			otherPods: cooling,
+			reported: setUpFor('HEAT', {})
+		}), shared, NOW)
+
+		assert.equal(early.wanted.ac.on, true, String(since))
+		assert.equal(early.wanted.climateReact.stopOnly, false)
+		assert.equal(early.memory.othersOnSince.COOL, since ?? NOW)
+	}
+
+	// Rev 14 item 43: a room 1 °C past where COOL stops (24) is exempt: the lost-stop recovery wins
+	const exempt = step(coolingFor(NOW - HOUR), observation(NOW, {
+		room: 22.9,
+		otherPods: cooling,
+		reported: setUpFor('HEAT', {})
+	}), shared, NOW)
+
+	assert.equal(exempt.wanted.ac.on, true)
+	assert.equal(exempt.wanted.climateReact.stopOnly, false)
+	assert.equal(step(coolingFor(NOW - HOUR), observation(NOW, {
+		room: 23,
+		otherPods: cooling,
+		reported: setUpFor('HEAT', {})
+	}), shared, NOW).wanted.ac.on, false)
+
+	// The neighbor stopping clears the clock
+	assert.equal(step(coolingFor(NOW - HOUR), observation(NOW, { room: 25.5 }), shared, NOW).memory.othersOnSince.COOL, null)
+
+	// Running already is not a start; without the shared outdoor unit setting (the alpha.18 default) the other pod does
+	// not matter
+	assert.equal(step(coolingFor(NOW - HOUR), observation(NOW, {
 		room: 24.9,
 		otherPods: cooling,
 		reported: setUpFor('HEAT', {
 			on: true,
 			mode: 'HEAT'
 		})
-	}), settings, NOW).wanted.ac.on, true)
+	}), shared, NOW).wanted.ac.on, true)
 
-	const separate = step(memory, observation(NOW, {
+	const separate = step(coolingFor(NOW - HOUR), observation(NOW, {
 		room: 24.9,
 		otherPods: cooling,
 		reported: setUpFor('HEAT', {})
-	}), {
-		...settings,
-		sharedOutdoorUnit: false
-	}, NOW)
+	}), settings, NOW)
 
 	assert.equal(separate.wanted.ac.on, true)
 	assert.equal(separate.wanted.climateReact.stopOnly, false)
@@ -1560,7 +1681,7 @@ test('review 6: a wrong ARMED direction after a cooking pulse (base 15) is corre
 
 test('review 6: RUN, then HELD, then ARMED of the decision sustained meanwhile', () => {
 	const short = {
-		...settings,
+		...shared,
 		shortTermRun: true
 	}
 	const opened = step(overheated({ estimates: [estimate(27, 1.5, NOW - 5 * MINUTE)] }), observation(NOW, { room: 27.5 }), short, NOW)
