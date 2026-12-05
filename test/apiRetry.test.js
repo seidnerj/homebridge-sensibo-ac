@@ -48,7 +48,8 @@ function scriptResponses(outcomes) {
 		calls.push({
 			method: config.method,
 			url: config.url,
-			retryCount: config.retryCount
+			retryCount: config.retryCount,
+			timeout: config.timeout
 		})
 		const outcome = outcomes[Math.min(calls.length - 1, outcomes.length - 1)]
 
@@ -286,6 +287,27 @@ describe('SensiboAPI retries', () => {
 
 		assert.ok(platform.logs.easyDebug.includes('Retrying POST /pods/dev1/acStates in 7000ms (attempt 1 of 3) after status code 429'),
 			platform.logs.easyDebug.join('\n'))
+	})
+
+	it('cuts a Retry-After longer than 30 s to 30 s', async () => {
+		scriptResponses([{
+			status: 429,
+			headers: { 'retry-after': '600' }
+		}, ok])
+		await settle(api.setDeviceACState('dev1', { on: true }))
+
+		assert.ok(platform.logs.easyDebug.includes('Retrying POST /pods/dev1/acStates in 30000ms (attempt 1 of 3) after status code 429'),
+			platform.logs.easyDebug.join('\n'))
+	})
+
+	it('gives every request, retries included, a 30 s timeout', async () => {
+		const calls = scriptResponses([fail(429), ok])
+
+		await settle(api.setDeviceACState('dev1', { on: true }))
+
+		assert.deepEqual(calls.map(call => {
+			return call.timeout
+		}), [30000, 30000])
 	})
 
 	it('honors an HTTP-date Retry-After', async () => {

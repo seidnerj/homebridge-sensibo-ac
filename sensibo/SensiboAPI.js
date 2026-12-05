@@ -16,6 +16,10 @@ const idempotentMethods = ['get', 'head', 'options', 'put', 'delete']
 const maxRetries = 3
 const retryBaseDelayMilliseconds = 1000
 const maxRetryDelayMilliseconds = 8000
+// A Retry-After longer than this is cut to it: the request (and the pod's AUTO send queue behind it) never waits longer
+const maxRetryAfterMilliseconds = 30000
+// A request with no answer by then fails (ECONNABORTED) instead of holding the pod's send queue forever
+const requestTimeoutMilliseconds = 30000
 let credentials
 let log
 let storage
@@ -50,7 +54,7 @@ function retryDelay(error) {
 		const timeToWait = Number.isNaN(parsedRetryAfter) ? Date.parse(retryAfter) - Date.now() : parsedRetryAfter * 1000
 
 		if (timeToWait > 0) {
-			return timeToWait
+			return Math.min(timeToWait, maxRetryAfterMilliseconds)
 		}
 	}
 
@@ -302,7 +306,8 @@ async function apiRequest(method, path, data) {
 			url: path,
 			data: data,
 			headers: { 'Accept-Encoding': 'gzip' },
-			decompress: true
+			decompress: true,
+			timeout: requestTimeoutMilliseconds
 		})
 			.then(response => {
 				const json = response.data
