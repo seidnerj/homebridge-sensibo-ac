@@ -220,23 +220,15 @@ test('a sun pulse at base 18: no flapping (rev 6 flapped three times in 6 minute
 	assertLoop(sun())
 })
 
-test('a sun pulse at base 18: back to HEAT within 60 minutes of the COOL run that followed the sun ending', () => {
+// Rev 8 item 10: the correction is measured from the end of the first run after the transient (cooling the sunny room
+// from 27.7 down to the target is wanted), not from the sun leaving
+test('a sun pulse at base 18: a wrong COOL is corrected within 60 minutes of the end of the first run after the sun', () => {
 	const pod = sun().pods[0]
-	const coolEnd = pod.ends.find(end => {
-		return end.time >= sunTo && end.mode === 'COOL'
+	const runEnd = pod.ends.find(end => {
+		return end.time >= sunTo
 	}).time
 
-	assert.ok(settledAfter(pod, sunFrom, coolEnd, 'HEAT') <= HOUR, `${settledAfter(pod, sunFrom, coolEnd, 'HEAT') / MINUTE} min: ${describe(pod)}`)
-})
-
-// Design finding: COOL is sustained legitimately in the sun (646.5 min). When the sun leaves (780) the room is 27.7 and
-// the COOL run to its stop (24) lasts until 882; no estimate forms while it runs. The off stretch then needs 10 min to
-// settle, 15 min of span and 30 min of sustain: HEAT at 937.5, 157.5 min after the sun (55.5 after the run)
-test('a sun pulse at base 18: no flapping and a wrong COOL corrected within 60 minutes of the sun leaving', { todo: 'design: the COOL run after the sun lasts 102 min; HEAT 157.5 min after the sun, 55.5 after the run' }, () => {
-	const pod = sun().pods[0]
-
-	assertLoop(sun())
-	assert.ok(settledAfter(pod, sunFrom, sunTo, 'HEAT') <= HOUR, `${settledAfter(pod, sunFrom, sunTo, 'HEAT') / MINUTE} min: ${describe(pod)}`)
+	assert.ok(settledAfter(pod, sunFrom, runEnd, 'HEAT') <= HOUR, `${settledAfter(pod, sunFrom, runEnd, 'HEAT') / MINUTE} min: ${describe(pod)}`)
 })
 
 test('a door opened for 5 minutes at base 15 does not flip AUTO', () => {
@@ -320,11 +312,9 @@ test('a missed IR start is recovered by a force-send', () => {
 	assert.ok(onAgain && onAgain.time - start.lostAt <= 20 * MINUTE, `on again ${onAgain ? (onAgain.time - start.lostAt) / MINUTE : 'never'} min after the lost start`)
 })
 
-// Design finding: the stop is lost at 469.5 min with the room at 26.1. The AC keeps heating but the room rises only
-// about 1.2 °C/h, so 20 min later it reads 26.4, short of stop + 0.5 = 26.5 (reached at 496.5, 27 min after): no
-// force-off. The live estimate reads the heated room as AC-off data and sustains COOL at 525; the COOL start at 529.5
-// (gap end) is what stops the heating, and HEAT returns at 667.5
-test('a missed IR start and a missed IR stop are recovered by force-sends', { todo: 'design: missed-stop window 20 min / 0.5 °C too tight (26.4 at +20 min); no force-off' }, () => {
+// Rev 7 sent no force-off for the stop lost at 469.5 min (20 min / 0.5 °C past the threshold was too tight) and flipped
+// to COOL at 525; rev 8 item 11 measures from the room at the stop and keeps the live estimate out meanwhile
+test('a missed IR start and a missed IR stop are recovered by force-sends', () => {
 	const sim = missed()
 	const pod = sim.pods[0]
 	const [start, stop] = sim.missed
@@ -341,12 +331,14 @@ test('a missed IR start and a missed IR stop are recovered by force-sends', { to
 
 	assert.ok(pod.forces.length >= 2, JSON.stringify(pod.forces))
 	assert.ok(onAgain && onAgain.time - start.lostAt <= 20 * MINUTE, `on again ${onAgain ? (onAgain.time - start.lostAt) / MINUTE : 'never'} min after the lost start`)
-	// The force-off needs the room 1 unit past where it stopped: about an hour for an AC near its limit
-	assert.ok(offAgain && offAgain.time - stop.lostAt <= 90 * MINUTE, `off again ${offAgain ? (offAgain.time - stop.lostAt) / MINUTE : 'never'} min after the lost stop`)
+	// The force-off needs the room 0.3 °C past where it stopped and moving that way, within 45 minutes of the stop
+	assert.ok(pod.forces.some(force => {
+		return force.what === 'off' && force.time > stop.lostAt && force.time - stop.lostAt <= 45 * MINUTE
+	}), JSON.stringify(pod.forces))
+	assert.ok(offAgain && offAgain.time - stop.lostAt <= 45 * MINUTE, `off again ${offAgain ? (offAgain.time - stop.lostAt) / MINUTE : 'never'} min after the lost stop`)
 })
 
-// Design finding: same run; the guard now stays quiet, but rule 5 flips to COOL at 525 and back to HEAT at 667.5
-test('a missed IR stop does not flip AUTO', { todo: 'design: rule 5 sustains COOL from the stuck-on heating (525), HEAT again at 667.5' }, () => {
+test('a missed IR stop does not flip AUTO', () => {
 	assert.deepEqual(missed().pods[0].flips, [], describe(missed().pods[0]))
 })
 
