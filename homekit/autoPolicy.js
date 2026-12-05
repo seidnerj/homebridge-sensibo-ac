@@ -90,8 +90,11 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @typedef {Object} Reported  what Sensibo reports for this pod
  * @property {boolean}                 on
  * @property {null|string}             mode          'COOL', 'HEAT', 'FAN', ...
- * @property {null|ClimateReactShape}  climateReact  null when Climate React is off
- * @property {null|number}             changedAt     when Sensibo's AC on/mode last changed (epoch ms), null if unknown
+ * @property {null|ClimateReactShape}  climateReact  null when Climate React is off, or set up some other way (a foreign
+ *   setup)
+ * @property {boolean}                 climateReactEnabled  Climate React is enabled in Sensibo, whatever its setup
+ * @property {null|number}             changedAt     when Sensibo's AC on/mode last changed (epoch ms, Sensibo's
+ *   lastStateChange), null if unknown
  *
  * @typedef {Object} OtherPod  another pod on the same account (outdoor unit); a start queued earlier in this pass
  *   counts as on
@@ -115,7 +118,7 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {{usesFahrenheit: boolean, overshoot: number, restartDrift: number, offset: number}} thresholds
  *   as for climateReactThresholds
  * @property {boolean}  shortTermRun       rule 7 (alpha.19)
- * @property {boolean}  sharedOutdoorUnit  a short-term run waits for pods working the other way
+ * @property {boolean}  sharedOutdoorUnit  no start (ARMED or a short-term run) while another pod works the other way
  * @property {boolean}  armForces          send force-offs and force-starts; false (alpha.18) only logs "would force"
  *
  * @typedef {Object} Run  an open RUN
@@ -162,7 +165,7 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  *   a run in the other mode starts
  * @property {null|boolean}                     lastActive      HomeKit Active at the last step
  * @property {boolean}                          offLatch        the user's Active off holds the AC off until Sensibo
- *   reports it off once
+ *   reports it off with Climate React disabled
  * @property {null|number}                      activeOffAt
  * @property {null|number}                      lastStep
  * @property {{time: number, value: number, on: boolean}[]}  readings  the last 30 minutes
@@ -640,9 +643,29 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 		}
 	}
 
+	const stepGap = memory.lastStep !== null && now - memory.lastStep > STEP_GAP_MILLISECONDS
+	const changedAt = timer(reported.changedAt)
+
+	// Sensibo stopped the AC during a gap in the refreshes (Climate React, an outage, a restart): that run ended when
+	// Sensibo says, whether or not a refresh saw it run
+	if (stepGap && !reported.on && isDirection(reported.mode) && changedAt !== null && changedAt > memory.lastStep && changedAt <= now) {
+		const mode = reported.mode
+
+		memory.lastRunEnd[mode] = Math.max(memory.lastRunEnd[mode] ?? changedAt, changedAt)
+
+		if (acRun && acRun.mode === mode) {
+			memory.lastStop = {
+				mode,
+				time: changedAt,
+				temperature: room ?? acRun.startTemperature
+			}
+			memory.acRun = null
+		}
+	}
+
 	// A gap in the refreshes (or a restart from an older save) restarts the run's timing
-	if (acRun && room !== null && memory.lastStep !== null && now - memory.lastStep > STEP_GAP_MILLISECONDS) {
-		Object.assign(acRun, {
+	if (memory.acRun && room !== null && stepGap) {
+		Object.assign(memory.acRun, {
 			since: now,
 			startTemperature: room,
 			low: room,
@@ -652,18 +675,20 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 		})
 	}
 
-	if (acRun && acRun.mode !== running) {
-		const progress = acRun.mode === 'HEAT' ? acRun.high - acRun.startTemperature : acRun.startTemperature - acRun.low
+	const ended = memory.acRun
 
-		// A run that never moved the room (a starved pod) opens no gap
-		if (progress >= PROGRESS - 1e-9) {
-			memory.lastRunEnd[acRun.mode] = now
+	if (ended && ended.mode !== running) {
+		const progress = ended.mode === 'HEAT' ? ended.high - ended.startTemperature : ended.startTemperature - ended.low
+
+		// A run that never moved the room while another pod worked the other way (a starved pod) opens no gap
+		if (progress >= PROGRESS - 1e-9 || !ended.starvedSeen) {
+			memory.lastRunEnd[ended.mode] = now
 		}
 
 		memory.lastStop = {
-			mode: acRun.mode,
+			mode: ended.mode,
 			time: now,
-			temperature: room ?? acRun.startTemperature
+			temperature: room ?? ended.startTemperature
 		}
 		memory.acRun = null
 	}
@@ -1340,8 +1365,8 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 	}
 	const { reported } = observation
 
-	// Not active: the AC is left alone, except that the user's Active off holds it off until Sensibo reports it off;
-	// for 45 minutes after that stop, a lost stop is looked for
+	// Not active: the AC is left alone, except that the user's Active off holds it off until Sensibo reports it off with
+	// Climate React disabled; for 45 minutes after that stop, a lost stop is looked for
 	if (!observation.active) {
 		/** @type {Wanted} */
 		const left = {
@@ -1404,8 +1429,43 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 		const thresholds = climateReactThresholds(d, observation.target, settings.thresholds)
 		const pastStart = d === 'COOL' ? observation.room > thresholds.start : observation.room < thresholds.start
 		const pastStop = d === 'COOL' ? observation.room < thresholds.stop : observation.room > thresholds.stop
+		const running = reported.on && reported.mode === d
+		// With a shared outdoor unit, no start in d while another pod works the other way: it would get nothing
+		const outdoorBusy = settings.sharedOutdoorUnit && observation.otherPods.some(pod => {
+			return pod.on && pod.mode === opposite(d)
+		})
+		/**
+		 * A new start in d: only once Sensibo reports Climate React set up for d (a stale setup for the other side is
+		 * still armed and would switch the AC at the shared start line), the outdoor unit free and the gap allowing it
+		 * @returns {boolean}
+		 */
+		const startD = () => {
+			if (running) {
+				return true
+			}
+
+			if (valid && reported.climateReact?.direction !== d) {
+				events.push({
+					type: 'wait',
+					reason: `Climate React is not set up for ${d} yet`
+				})
+
+				return false
+			}
+
+			if (valid && outdoorBusy) {
+				events.push({
+					type: 'outdoor',
+					reason: `another pod works in ${opposite(d)}`
+				})
+
+				return false
+			}
+
+			return start(d)
+		}
 		// Between the thresholds Climate React's cycle is left alone, but an AC on in the wrong mode is a mismatch
-		const on = pastStart ? start(d) : !pastStop && reported.on && reported.mode === d
+		const on = pastStart ? startD() : !pastStop && running
 
 		wanted = {
 			ac: {
@@ -1415,8 +1475,9 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 			climateReact: {
 				enabled: true,
 				direction: d,
-				// While the gap blocks d, Climate React may not start d by a crossing either: only its stop side acts
-				stopOnly: !startAllowed(memory, d, reported, now),
+				// While the gap blocks d, or another pod works the other way, Climate React may not start d by a crossing
+				// either: only its stop side acts
+				stopOnly: !startAllowed(memory, d, reported, now) || outdoorBusy,
 				low: thresholds.low,
 				high: thresholds.high
 			},
@@ -1515,13 +1576,14 @@ export function step(memory, observation, settings, now) {
 
 	track(next, observation, settings, ctx, valid, now, events)
 
-	// The user's Active off holds the AC off until Sensibo reports it off once
+	// The user's Active off holds the AC off until Sensibo reports it off with Climate React disabled (a Climate React
+	// left enabled would start it again)
 	if (!observation.active && next.lastActive === true) {
 		next.offLatch = true
 		next.activeOffAt = now
 	}
 
-	if (next.offLatch && (observation.active || !observation.reported.on)) {
+	if (next.offLatch && (observation.active || (!observation.reported.on && !observation.reported.climateReactEnabled))) {
 		next.offLatch = false
 	}
 

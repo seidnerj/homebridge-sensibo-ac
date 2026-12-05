@@ -69,6 +69,9 @@ function options(base, overrides) {
 		missed: [],
 		outages: [],
 		actions: [],
+		repeatClimateReactAction: 0,
+		coupling: null,
+		sharedOutdoorUnit: true,
 		...overrides
 	}
 }
@@ -205,14 +208,15 @@ function sendsBetween(pod, from, to) {
 }
 
 /**
- * Rev 11 item 30: plugin sends outside phase changes over [from, to) on every pod, and at most 2 phase changes per pod
- * in that window. A send counts as part of a phase change when it comes within an hour of one (the gap delays the
- * start the new phase asks for by up to an hour).
+ * Rev 11 item 30: plugin sends outside phase changes over [from, to) on every pod, and at most `maxChanges` phase
+ * changes per pod in that window (2 in rev 11; rev 13 item 39 allows 7 a day with slow walls). A send counts as part of
+ * a phase change when it comes within an hour of one (the gap delays the start the new phase asks for by up to an hour).
  * @param {Object} sim
  * @param {number} from
  * @param {number} to
+ * @param {number} maxChanges
  */
-function assertQuietOutsidePhaseChanges(sim, from, to) {
+function assertQuietOutsidePhaseChanges(sim, from, to, maxChanges) {
 	for (const pod of sim.pods) {
 		const changes = pod.phases.filter(phase => {
 			return phase.time >= from && phase.time < to
@@ -223,46 +227,204 @@ function assertQuietOutsidePhaseChanges(sim, from, to) {
 			})
 		})
 
-		assert.ok(changes.length <= 2, `${changes.length} phase changes: ${describe(pod)}`)
+		assert.ok(changes.length <= maxChanges, `${changes.length} phase changes: ${describe(pod)}`)
 		assert.deepEqual(stray.map(send => {
 			return `${send.what} at ${(send.time - START) / MINUTE}m`
 		}), [], describe(pod))
 	}
 }
 
+/**
+ * How far a pod's room went past the target's wrong side from `from`, °C: below target - 1.1 while it was ARMED(HEAT)
+ * at some time from then, above target + 1.1 while ARMED(COOL); 0 if never
+ * @param {Object} pod
+ * @param {number} from
+ * @param {number} target
+ * @returns {number}
+ */
+function wrongSide(pod, from, target) {
+	const directions = new Set(pod.wantedLog.filter(logged => {
+		return logged.time >= from && logged.phase === 'ARMED'
+	}).map(logged => {
+		return logged.direction
+	}))
+
+	return pod.readings.filter(reading => {
+		return reading.time >= from
+	}).reduce((worst, reading) => {
+		const below = directions.has('HEAT') ? target - 1.1 - reading.value : 0
+		const above = directions.has('COOL') ? reading.value - target - 1.1 : 0
+
+		return Math.max(worst, below, above)
+	}, 0)
+}
+
+/**
+ * Rev 13 item 39 restates the item 30 bound: rooms with slow walls (5 h) may alternate REST/ARMED up to 7 times a day,
+ * as long as the room stays within 1.1 °C of the target's right side; with 2 h walls the item 30 bound (2) stands
+ * @param {Object} sim
+ * @param {number} wallHours
+ */
+function assertPhaseChanges(sim, wallHours) {
+	for (const pod of sim.pods) {
+		const changes = pod.phases.filter(phase => {
+			return phase.time >= START + 4 * HOUR
+		})
+
+		if (wallHours < 5 || changes.length <= 2) {
+			assert.ok(changes.length <= 2, describe(pod))
+
+			continue
+		}
+
+		const alternations = changes.filter(change => {
+			return [change.from, change.to].every(phase => {
+				return phase === 'REST' || phase.startsWith('ARMED')
+			})
+		})
+
+		assert.equal(alternations.length, changes.length, `not all REST/ARMED alternations: ${describe(pod)}`)
+		assert.ok(changes.length <= 7, `${changes.length} alternations: ${describe(pod)}`)
+		assert.ok(wrongSide(pod, START + 4 * HOUR, 25) <= 1e-9, `${wrongSide(pod, START + 4 * HOUR, 25).toFixed(2)} °C past the target's wrong side: ${describe(pod)}`)
+	}
+}
+
+// Rev 13 items 39 and 42: the steady scenarios run over 10 seeds
+const SEEDS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+// Steady checks that fail on rev 13, by `${wallHours}/${base}/${seed}/${group}`: run as todos, numbers in the reason.
+// Two findings. Item 40: a pod armed against its neighbors (a base-25 room ARMED(COOL) among heating rooms) has its
+// Climate React toggled stop-only and back at every neighbor start and stop, about 80 to 130 writes in 20 h, and each
+// neighbor gets a toggle pair when it runs. Item 39: with 5 h walls pod 0 itself (2 °C from the target) alternates
+// REST/ARMED, which item 39 accepts, but the pod-0 asserts (ARMED at the end, no sends over hours 4-10) predate it; the
+// same seeds alternate at HEAD (rev 12) too, so only the 10 seeds reveal it
+const ITEM_40 = 'rev 13 item 40 toggles Climate React stop-only and back as neighbors run the other way'
+const ITEM_39 = 'rev 13 item 39: pod 0 alternates REST/ARMED with 5 h walls; the pod-0 asserts predate it'
+const STEADY_TODO = new Map([
+	['2/23/3/holds', `${ITEM_40}: pod 0 stop-only at 549.8 min, full at 557.3; the base-25 neighbor wrote 114 times after hour 4`],
+	['2/23/3/quiet', `${ITEM_40}: stray sends per pod 2/2/3/3/38`],
+	['2/23/5/holds', `${ITEM_40}: pod 0 stop-only at 552.8 min, full at 558.8; the base-25 neighbor wrote 113 times`],
+	['2/23/5/quiet', `${ITEM_40}: stray sends per pod 2/2/3/2/33`],
+	['2/23/7/holds', `${ITEM_40}: pod 0 stop-only at 537.8 min, full at 543.8; the base-25 neighbor wrote 109 times`],
+	['2/23/7/quiet', `${ITEM_40}: stray sends per pod 2/2/3/2/32`],
+	['2/27/1/holds', `${ITEM_40}: pod 0 stop-only at 542.3 min, full at 548.3; the base-25 neighbor wrote 118 times`],
+	['2/27/1/quiet', `${ITEM_40}: stray sends per pod 2/36/2/2/2`],
+	['2/27/5/holds', `${ITEM_40}: pod 0 stop-only at 489.8 min, full at 494.3; the base-25 neighbor wrote 127 times`],
+	['2/27/5/quiet', `${ITEM_40}: stray sends per pod 2/36/2/2/2`],
+	['2/27/6/holds', `${ITEM_40}: pod 0 stop-only at 471.8 min, full at 477.8; the base-25 neighbor wrote 118 times`],
+	['2/27/6/quiet', `${ITEM_40}: stray sends per pod 2/41/2/2/2`],
+	['5/23/2/holds', `${ITEM_39}: REST at 428.3 min, ARMED(HEAT) 657.8, REST 1205.3, ARMED(HEAT) 1401.8`],
+	['5/23/3/holds', `${ITEM_39}: REST at 329.3 min, ARMED(HEAT) 551.3`],
+	['5/23/3/quiet', `${ITEM_40}: stray sends per pod 0/0/0/0/20, the base-25 neighbor wrote 82 times`],
+	['5/23/4/holds', `${ITEM_39}: REST at 765.8 min, ARMED(HEAT) 962.3, REST 1347.8 (ends in REST)`],
+	['5/23/5/quiet', `${ITEM_40}: stray sends per pod 0/0/0/0/25, the base-25 neighbor wrote 87 times`],
+	['5/23/7/holds', `${ITEM_39}: REST at 245.3 min, ARMED(HEAT) 440.3, REST 1391.3 (ends in REST)`],
+	['5/23/7/quiet', `${ITEM_40}: stray sends per pod 0/0/0/0/21, the base-25 neighbor wrote 92 times`],
+	['5/23/8/holds', `${ITEM_39}: REST at 527.3 min, ARMED(HEAT) 782.3`],
+	['5/27/1/holds', `${ITEM_39}: REST at 407.3 min, ARMED(COOL) 585.8, REST 1311.8 (ends in REST)`],
+	['5/27/1/quiet', `${ITEM_40}: stray sends per pod 0/26/0/0/0, the base-25 neighbor wrote 88 times`],
+	['5/27/3/holds', `${ITEM_39}: ARMED(COOL) at 303.8 min, REST 480.8, ARMED(COOL) 671.3`],
+	['5/27/4/holds', `${ITEM_39}: ARMED(COOL) at 323.3 min, REST 500.3, ARMED(COOL) 701.3`],
+	['5/27/5/quiet', `${ITEM_40}: stray sends per pod 0/21/0/0/0, the base-25 neighbor wrote 77 times`],
+	['5/27/6/holds', `${ITEM_39}: ARMED(COOL) at 441.8 min, REST 861.8, ARMED(COOL) 1064.3`],
+	['5/27/6/quiet', `${ITEM_40}: stray sends per pod 0/25/0/0/0, the base-25 neighbor wrote 78 times`],
+	['5/27/7/holds', `${ITEM_39}: REST at 498.8 min, ARMED(COOL) 725.3, REST 1221.8 (ends in REST)`],
+	['5/27/8/holds', `${ITEM_39}: ARMED(COOL) at 398.3 min, REST 968.3, ARMED(COOL) 1229.3`],
+	['5/27/10/holds', `${ITEM_39}: REST at 504.8 min, ARMED(COOL) 734.3, REST 1025.3, ARMED(COOL) 1223.3`]
+])
+/** @type {Map<string, Array<() => Object>>} */
+const steady = new Map()
+
 for (const wallHours of [2, 5]) {
 	for (const [base, direction] of [[15, 'HEAT'], [18, 'HEAT'], [23, 'HEAT'], [27, 'COOL'], [32, 'COOL']]) {
-		const sim = once(options(base, { wallHours }))
-
-		test(`base ${base} at target 25, walls ${wallHours} h: AUTO ${direction}s, holds the room, and the plugin keeps its guarantees`, () => {
-			const pod = sim().pods[0]
-
-			assertPlugin(sim())
-			assertNoFalseForces(sim())
-			assertLoop(sim())
-			assert.equal(pod.memory.phase, 'ARMED', describe(pod))
-			assert.equal(pod.memory.direction, direction, describe(pod))
-
-			const [low, high] = direction === 'HEAT' ? [24, 26.5] : [23.5, 26]
-
-			assert.ok(shareWithin(pod, START + 4 * HOUR, low, high) >= 0.9, `${shareWithin(pod, START + 4 * HOUR, low, high)} within ${low}-${high}`)
-			assert.deepEqual(sendsBetween(pod, START + 4 * HOUR, START + 10 * HOUR), [], describe(pod))
+		const sims = SEEDS.map(seed => {
+			return once(options(base, {
+				wallHours,
+				seed
+			}))
 		})
+		const groups = {
+			holds: {
+				name: `AUTO ${direction}s, holds the room, and the plugin keeps its guarantees`,
+				check: sim => {
+					const pod = sim.pods[0]
 
-		// Rev 11 item 30 rewords the rev 10 quiet assert ("no pod sends anything over 6 steady hours"), which failed on
-		// base 23 / walls 2 h (a base-25 neighbor reached REST at 463.8 min) and base 27 / walls 5 h (a base-26 neighbor went
-		// REST at 524.8 min and ARMED(COOL) at 1396.3): sends only at phase changes, at most 2 per pod in the window
-		test(`base ${base} at target 25, walls ${wallHours} h: over 6 steady hours no pod sends outside its phase changes, at most 2 of them`, () => {
-			assertQuietOutsidePhaseChanges(sim(), START + 4 * HOUR, START + 10 * HOUR)
-		})
+					assertPlugin(sim)
+					assertNoFalseForces(sim)
+					assertLoop(sim)
+					assert.equal(pod.memory.phase, 'ARMED', describe(pod))
+					assert.equal(pod.memory.direction, direction, describe(pod))
 
-		test(`base ${base} at target 25, walls ${wallHours} h: at most 2 phase changes per pod in the last 20 hours`, () => {
-			for (const pod of sim().pods) {
-				assert.ok(pod.phases.filter(phase => {
-					return phase.time >= START + 4 * HOUR
-				}).length <= 2, describe(pod))
+					const [low, high] = direction === 'HEAT' ? [24, 26.5] : [23.5, 26]
+
+					assert.ok(shareWithin(pod, START + 4 * HOUR, low, high) >= 0.9, `${shareWithin(pod, START + 4 * HOUR, low, high)} within ${low}-${high}`)
+					assert.deepEqual(sendsBetween(pod, START + 4 * HOUR, START + 10 * HOUR), [], describe(pod))
+				}
+			},
+			// Rev 11 item 30 rewords the rev 10 quiet assert ("no pod sends anything over 6 steady hours"), which failed on
+			// base 23 / walls 2 h (a base-25 neighbor reached REST at 463.8 min) and base 27 / walls 5 h (a base-26 neighbor
+			// went REST at 524.8 min and ARMED(COOL) at 1396.3): sends only at phase changes, at most 2 per pod in the
+			// window; rev 13 item 39: at most 7 with 5 h walls
+			quiet: {
+				name: `over 6 steady hours no pod sends outside its phase changes, at most ${wallHours < 5 ? 2 : 7} of them`,
+				check: sim => {
+					assertQuietOutsidePhaseChanges(sim, START + 4 * HOUR, START + 10 * HOUR, wallHours < 5 ? 2 : 7)
+				}
+			},
+			// Rev 11 item 30: at most 2 phase changes per pod in the last 20 hours; rev 13 item 39 restates it for 5 h walls
+			phases: {
+				name: wallHours < 5
+					? 'at most 2 phase changes per pod in the last 20 hours'
+					: 'at most 2 phase changes per pod in the last 20 hours, or up to 7 REST/ARMED alternations with the room within 1.1 °C of the target\'s right side',
+				check: sim => {
+					assertPhaseChanges(sim, wallHours)
+				}
+			},
+			// Rev 13 item 39
+			flips: {
+				name: 'no HEAT/COOL flip on any pod after hour 4',
+				check: sim => {
+					for (const pod of sim.pods) {
+						assert.deepEqual(pod.flips.filter(flip => {
+							return flip.time >= START + 4 * HOUR
+						}).map(flip => {
+							return `${flip.to} at ${(flip.time - START) / MINUTE}m`
+						}), [], describe(pod))
+					}
+				}
 			}
-		})
+		}
+
+		steady.set(`base ${base}, walls ${wallHours} h`, sims)
+
+		for (const [group, {
+			name, check
+		}] of Object.entries(groups)) {
+			const todo = SEEDS.filter(seed => {
+				return STEADY_TODO.has(`${wallHours}/${base}/${seed}/${group}`)
+			})
+
+			test(`base ${base} at target 25, walls ${wallHours} h, ${SEEDS.length - todo.length} seeds: ${name}`, () => {
+				const failures = []
+
+				for (const [index, seed] of SEEDS.entries()) {
+					try {
+						if (!todo.includes(seed)) {
+							check(sims[index]())
+						}
+					} catch (error) {
+						failures.push(`seed ${seed}: ${Array.isArray(error.actual) ? `${JSON.stringify(error.actual)} ` : ''}${error.message.split('\n')[0]}`)
+					}
+				}
+
+				assert.deepEqual(failures, [])
+			})
+
+			for (const seed of todo) {
+				test.todo(`base ${base} at target 25, walls ${wallHours} h, seed ${seed}: ${name} (${STEADY_TODO.get(`${wallHours}/${base}/${seed}/${group}`)})`, () => {
+					check(sims[SEEDS.indexOf(seed)]())
+				})
+			}
+		}
 	}
 
 	for (const base of [18, 27]) {

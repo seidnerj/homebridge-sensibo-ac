@@ -46,6 +46,8 @@ function observation(time, overrides) {
 			on: false,
 			mode: 'COOL',
 			climateReact: null,
+			// Enabled whenever a setup is reported, unless a test says otherwise (a foreign setup reports null)
+			climateReactEnabled: !!overrides.reported?.climateReact,
 			...overrides.reported
 		}
 	}
@@ -255,6 +257,53 @@ test('rule 1: not active closes an open RUN, records its end, and wants the AC a
 	}), settings, NOW + 2 * READING).wanted.ac, null)
 })
 
+test('rev 13 item 36: the Active off latch holds until Sensibo reports the AC off and Climate React disabled', () => {
+	const latched = step(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		lastActive: true
+	}), observation(NOW, {
+		active: false,
+		reported: {
+			on: true,
+			mode: 'HEAT',
+			climateReactEnabled: true
+		}
+	}), settings, NOW)
+
+	assert.equal(latched.memory.offLatch, true)
+
+	// Off, but Climate React (a foreign setup, so no shape) is still enabled and would start it again
+	const foreign = step(latched.memory, observation(NOW + READING, {
+		active: false,
+		reported: {
+			on: false,
+			mode: 'HEAT',
+			climateReact: null,
+			climateReactEnabled: true
+		}
+	}), settings, NOW + READING)
+
+	assert.equal(foreign.memory.offLatch, true)
+	assert.deepEqual(foreign.wanted.ac, {
+		on: false,
+		mode: null
+	})
+	assert.equal(foreign.wanted.climateReact.enabled, false)
+
+	const cleared = step(foreign.memory, observation(NOW + 2 * READING, {
+		active: false,
+		reported: {
+			on: false,
+			mode: 'HEAT',
+			climateReactEnabled: false
+		}
+	}), settings, NOW + 2 * READING)
+
+	assert.equal(cleared.memory.offLatch, false)
+	assert.equal(cleared.wanted.ac, null)
+})
+
 test('not active: a stop lost after the user\'s Active off is looked for (log-only) for 45 minutes', () => {
 	// Sensibo reports off after the Active off, but the AC keeps cooling
 	const room = ramp(26, -2, NOW)
@@ -322,11 +371,22 @@ test('rule 2: a user transition with a fresh estimate follows it at once', () =>
 		assert.equal(result.memory.direction, 'HEAT', phase)
 		assert.equal(result.memory.heldUntil, null)
 		assert.equal(result.memory.lastUserTransition, NOW)
-		// Past start (25): on in HEAT within the same refresh
+		// Past start (25). Rev 13 item 35 replaces "on in HEAT within the same refresh": the same refresh wants Climate
+		// React set up for HEAT (written first), and the AC starts in HEAT once Sensibo reports that setup
 		assert.deepEqual(result.wanted.ac, {
-			on: true,
-			mode: 'HEAT'
+			on: false,
+			mode: null
 		})
+		assert.equal(result.wanted.climateReact.direction, 'HEAT')
+		assert.equal(step(result.memory, observation(NOW + READING, {
+			room: 24,
+			reported: {
+				climateReact: {
+					direction: 'HEAT',
+					stopOnly: false
+				}
+			}
+		}), settings, NOW + READING).wanted.ac.mode, 'HEAT')
 	}
 
 	const rest = step(memoryWith({
@@ -644,14 +704,16 @@ test('rule 5: the opposite decision switches ARMED only once sustained for 30 mi
 
 	assert.equal(oneStretch.memory.phase, 'ARMED')
 
+	// The second stretch follows a short COOL blip: since rev 13 item 38 a HEAT blip that moved nothing, never seen
+	// starved, ends a HEAT run, which makes this COOL-side estimate (base 25, center 25) stale
 	const rest = run(restMemory, NOW, NOW + 40 * MINUTE, time => {
-		const heating = time >= NOW + 32 * MINUTE && time < NOW + 35 * MINUTE
+		const blip = time >= NOW + 32 * MINUTE && time < NOW + 35 * MINUTE
 
 		return {
 			room: 25.5,
 			reported: {
-				on: heating,
-				mode: 'HEAT'
+				on: blip,
+				mode: 'COOL'
 			}
 		}
 	}, settings)
@@ -957,6 +1019,22 @@ test('rule 9: UNDECIDED takes a fresh estimate at once, UNSURE its lean, and wit
 	assert.equal(drifting.memory.direction, 'COOL')
 })
 
+/**
+ * Sensibo's report with Climate React set up for `direction` (rev 13 item 35: ARMED starts only then)
+ * @param {'COOL'|'HEAT'} direction
+ * @param {Object} overrides
+ * @returns {Object}
+ */
+function setUpFor(direction, overrides) {
+	return {
+		climateReact: {
+			direction,
+			stopOnly: false
+		},
+		...overrides
+	}
+}
+
 test('the gap: no start in one mode within an hour of a run in the other ending, unless the user did something since', () => {
 	const memory = memoryWith({
 		phase: 'ARMED',
@@ -966,14 +1044,21 @@ test('the gap: no start in one mode within an hour of a run in the other ending,
 			HEAT: NOW - 30 * MINUTE
 		}
 	})
-	const blocked = step(memory, observation(NOW, { room: 26 }), settings, NOW)
+	const cool = setUpFor('COOL', {})
+	const blocked = step(memory, observation(NOW, {
+		room: 26,
+		reported: cool
+	}), settings, NOW)
 
 	assert.equal(blocked.wanted.ac.on, false)
 	assert.ok(blocked.events.some(event => {
 		return event.type === 'gap'
 	}))
 	assert.equal(blocked.memory.phase, 'ARMED')
-	assert.equal(step(memory, observation(NOW + 30 * MINUTE, { room: 26 }), settings, NOW + 30 * MINUTE).wanted.ac.on, true)
+	assert.equal(step(memory, observation(NOW + 30 * MINUTE, {
+		room: 26,
+		reported: cool
+	}), settings, NOW + 30 * MINUTE).wanted.ac.on, true)
 	// Rev 9 item 14: a user transition's license exempts its mode from the gap
 	assert.equal(step({
 		...memory,
@@ -981,14 +1066,20 @@ test('the gap: no start in one mode within an hour of a run in the other ending,
 			mode: 'COOL',
 			since: NOW - 10 * MINUTE
 		}
-	}, observation(NOW, { room: 26 }), settings, NOW).wanted.ac.on, true)
+	}, observation(NOW, {
+		room: 26,
+		reported: cool
+	}), settings, NOW).wanted.ac.on, true)
 	assert.equal(step({
 		...memory,
 		license: {
 			mode: 'HEAT',
 			since: NOW - 10 * MINUTE
 		}
-	}, observation(NOW, { room: 26 }), settings, NOW).wanted.ac.on, false)
+	}, observation(NOW, {
+		room: 26,
+		reported: cool
+	}), settings, NOW).wanted.ac.on, false)
 	// Already running in COOL is not a start
 	assert.equal(step(memory, observation(NOW, {
 		room: 26,
@@ -1061,7 +1152,10 @@ test('a run that never moved the room 0.3 °C does not open the gap (a starved p
 			starvedSeen: true
 		}
 	})
-	const ended = step(memory, observation(NOW, { room: 26 }), settings, NOW)
+	const ended = step(memory, observation(NOW, {
+		room: 26,
+		reported: setUpFor('COOL', {})
+	}), settings, NOW)
 
 	assert.equal(ended.memory.lastRunEnd.HEAT, null)
 	assert.equal(ended.wanted.ac.on, true)
@@ -1072,6 +1166,76 @@ test('a run that never moved the room 0.3 °C does not open the gap (a starved p
 			high: 26.2
 		}
 	}, observation(NOW, { room: 26 }), settings, NOW).memory.lastRunEnd.HEAT, NOW)
+	// Rev 13 item 38: a run that moved nothing but was never seen starved does open the gap
+	assert.equal(step({
+		...memory,
+		acRun: {
+			...memory.acRun,
+			starvedSeen: false
+		}
+	}, observation(NOW, { room: 26 }), settings, NOW).memory.lastRunEnd.HEAT, NOW)
+})
+
+test('rev 13 item 38: Sensibo stopping the AC during a gap in the refreshes ends that run when Sensibo says', () => {
+	const changedAt = NOW - 6 * MINUTE
+	// Nothing saw this run: Climate React started and stopped the AC during a 10 minute gap
+	const unseen = step(memoryWith({
+		phase: 'ARMED',
+		direction: 'COOL',
+		lastStep: NOW - 10 * MINUTE
+	}), observation(NOW, {
+		room: 25.5,
+		reported: {
+			on: false,
+			mode: 'HEAT',
+			changedAt
+		}
+	}), settings, NOW)
+
+	assert.equal(unseen.memory.lastRunEnd.HEAT, changedAt)
+	assert.equal(unseen.memory.lastRunEnd.COOL, null)
+
+	// A run seen before the gap: the gap no longer resets its timing into "moved nothing"
+	const seen = step(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		lastStep: NOW - 10 * MINUTE,
+		acRun: {
+			mode: 'HEAT',
+			since: NOW - 30 * MINUTE,
+			startTemperature: 24,
+			low: 24,
+			high: 24.1,
+			nextCheck: NOW + HOUR,
+			starvedSeen: true
+		}
+	}), observation(NOW, {
+		room: 26,
+		reported: {
+			on: false,
+			mode: 'HEAT',
+			changedAt
+		}
+	}), settings, NOW)
+
+	assert.equal(seen.memory.lastRunEnd.HEAT, changedAt)
+	assert.equal(seen.memory.acRun, null)
+	assert.deepEqual(seen.memory.lastStop, {
+		mode: 'HEAT',
+		time: changedAt,
+		temperature: 26
+	})
+
+	// No gap, or a change Sensibo made before the last step: nothing stamped here
+	for (const memory of [memoryWith({ lastStep: NOW - READING }), memoryWith({ lastStep: NOW - 10 * MINUTE })]) {
+		assert.equal(step(memory, observation(NOW, {
+			reported: {
+				on: false,
+				mode: 'HEAT',
+				changedAt: memory.lastStep === NOW - READING ? NOW - 30 * 1000 : NOW - 11 * MINUTE
+			}
+		}), settings, NOW).memory.lastRunEnd.HEAT, null)
+	}
 })
 
 test('ARMED: on past start, off past stop, as Sensibo reports in between, and an AC on in the wrong mode is a mismatch', () => {
@@ -1086,10 +1250,67 @@ test('ARMED: on past start, off past stop, as Sensibo reports in between, and an
 		}), settings, NOW).wanted.ac
 	}
 
-	assert.deepEqual(at(24.9, {}), {
+	assert.deepEqual(at(24.9, setUpFor('HEAT', {})), {
 		on: true,
 		mode: 'HEAT'
 	})
+
+	// Rev 13 item 35: no start until Sensibo reports Climate React set up for d; a stale COOL setup or a foreign one
+	// (reported as null) is not
+	for (const climateReact of [null, {
+		direction: 'COOL',
+		stopOnly: false
+	}]) {
+		const waiting = step(memory, observation(NOW, {
+			room: 24.9,
+			reported: { climateReact }
+		}), settings, NOW)
+
+		assert.equal(waiting.wanted.ac.on, false, JSON.stringify(climateReact))
+		assert.equal(waiting.wanted.climateReact.direction, 'HEAT')
+		assert.ok(waiting.events.some(event => {
+			return event.type === 'wait'
+		}))
+	}
+
+	// Rev 13 item 40: no start in HEAT, and Climate React stop-only, while another pod cools
+	const cooling = [{
+		on: true,
+		mode: 'COOL',
+		climateReact: null
+	}]
+	const outdoor = step(memory, observation(NOW, {
+		room: 24.9,
+		otherPods: cooling,
+		reported: setUpFor('HEAT', {})
+	}), settings, NOW)
+
+	assert.equal(outdoor.wanted.ac.on, false)
+	assert.equal(outdoor.wanted.climateReact.stopOnly, true)
+	assert.ok(outdoor.events.some(event => {
+		return event.type === 'outdoor'
+	}))
+	// Running already is not a start; without the shared outdoor unit setting the other pod does not matter
+	assert.equal(step(memory, observation(NOW, {
+		room: 24.9,
+		otherPods: cooling,
+		reported: setUpFor('HEAT', {
+			on: true,
+			mode: 'HEAT'
+		})
+	}), settings, NOW).wanted.ac.on, true)
+
+	const separate = step(memory, observation(NOW, {
+		room: 24.9,
+		otherPods: cooling,
+		reported: setUpFor('HEAT', {})
+	}), {
+		...settings,
+		sharedOutdoorUnit: false
+	}, NOW)
+
+	assert.equal(separate.wanted.ac.on, true)
+	assert.equal(separate.wanted.climateReact.stopOnly, false)
 	assert.equal(at(26.1, {
 		on: true,
 		mode: 'HEAT'
@@ -1420,10 +1641,11 @@ test('the gap: switching an AC that runs the other way is a start right after th
 		mode: null
 	})
 
-	// A user transition in the same refresh lifts the gap
+	// A user transition in the same refresh lifts the gap (once Sensibo reports Climate React set up for COOL, rev 13
+	// item 35)
 	const user = step(memory, observation(NOW, {
 		room: 26,
-		reported: heating,
+		reported: setUpFor('COOL', heating),
 		userTransition: true
 	}), settings, NOW)
 
@@ -1679,11 +1901,11 @@ test('no plugin start or stop when Sensibo changed the AC after the reading (Cli
 	assert.equal(step(memory, observation(NOW, {
 		room: 24.9,
 		readingTime: NOW - 2 * MINUTE,
-		reported: {
+		reported: setUpFor('HEAT', {
 			on: false,
 			mode: 'HEAT',
 			changedAt: NOW - 3 * MINUTE
-		}
+		})
 	}), settings, NOW).wanted.ac.on, true)
 
 	// Nor is an AC that Climate React just started stopped on an older reading past stop
