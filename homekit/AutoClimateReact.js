@@ -1,185 +1,158 @@
-import eventKinds from '../sensibo/eventKinds.json' with { type: 'json' }
+import {
+	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, step
+} from './autoPolicy.js'
 import {
 	climateReactThresholds, targetFromThresholds, thresholdSettings
 } from './climateReactThresholds.js'
+import {
+	sensiboFormattedACState, sensiboFormattedClimateReactState
+} from './StateHandler.js'
 
-// Direction (COOL/HEAT) is decided from how the room drifts while the AC is off, using the pod's readings (~every 90s).
-// Readings right after the AC stops are skipped, since the room still coasts on the last cycle.
-const SETTLE_MILLISECONDS = 5 * 60 * 1000
-// Passive drift needed before its direction is trusted
-const WINDOW_MILLISECONDS = 30 * 60 * 1000
-// °C per hour; a flatter drift means the room is holding on its own
-const MIN_SLOPE_PER_HOUR = 0.4
-// How often a failed Sensibo history read is tried again
-const HISTORY_RETRY_MILLISECONDS = 5 * 60 * 1000
-// Climate React settings that Sensibo does not have (a send failed, e.g. during a 429 outage) are sent again this often,
-// for at most RESEND_GIVE_UP_MILLISECONDS; then HomeKit is moved back to what Sensibo has
-const RESEND_MILLISECONDS = 3 * 60 * 1000
-const RESEND_GIVE_UP_MILLISECONDS = 30 * 60 * 1000
-
-/**
- * Least-squares slope of the samples, in degrees per hour
- * @param {{time: number, value: number}[]} samples time is epoch milliseconds
- * @returns {number}
- */
-function slopePerHour(samples) {
-	const meanTime = samples.reduce((sum, sample) => {
-		return sum + sample.time
-	}, 0) / samples.length
-	const meanValue = samples.reduce((sum, sample) => {
-		return sum + sample.value
-	}, 0) / samples.length
-	let numerator = 0
-	let denominator = 0
-
-	for (const sample of samples) {
-		numerator += (sample.time - meanTime) * (sample.value - meanValue)
-		denominator += (sample.time - meanTime) ** 2
-	}
-
-	return denominator === 0 ? 0 : numerator / denominator * 60 * 60 * 1000
+const MINUTE = 60 * 1000
+// What Sensibo does not have (a send failed, e.g. during a 429 outage) is sent again this often; after
+// RESEND_BACKOFF_AFTER_MILLISECONDS of mismatch, every RESEND_BACKOFF_MILLISECONDS
+const RESEND_MILLISECONDS = 3 * MINUTE
+const RESEND_BACKOFF_AFTER_MILLISECONDS = 30 * MINUTE
+const RESEND_BACKOFF_MILLISECONDS = 15 * MINUTE
+// Manual COOL/HEAT (alpha.16/17): Climate React refused this long, then HomeKit is moved back to what Sensibo has
+const RESEND_GIVE_UP_MILLISECONDS = 30 * MINUTE
+// The policy memory is saved at least this often, and at once on phase changes, AC starts and stops, user changes
+// and forces
+const SAVE_MILLISECONDS = 15 * MINUTE
+// Events that repeat on every refresh while their condition holds: logged only when they change
+const DEDUPED_EVENTS = new Set(['wait', 'memory', 'group', 'gap'])
+const ARM_FORCES_DEFAULT = {
+	off: true,
+	start: false
 }
 
 /**
- * Passive drift over the trailing window of one continuous AC-off period, or null if the period is too short
- * @param {{time: number, value: number}[]} samples
- * @param {number} offSince when the AC turned off
- * @param {number} until end of the off period
- * @returns {null|number}
+ * @typedef {import('./autoPolicy.js').Memory} Memory
+ * @typedef {import('./autoPolicy.js').Wanted} Wanted
+ * @typedef {import('./autoPolicy.js').WantedClimateReact} WantedClimateReact
+ * @typedef {import('./autoPolicy.js').Reported} Reported
+ * @typedef {import('./autoPolicy.js').ClimateReactSetup} ClimateReactSetup
+ * @typedef {import('./autoPolicy.js').PolicyEvent} PolicyEvent
  */
-export function driftSlope(samples, offSince, until) {
-	const windowStart = until - WINDOW_MILLISECONDS
 
-	if (windowStart < offSince + SETTLE_MILLISECONDS) {
+/**
+ * @param   {unknown}  value
+ * @returns {value is 'COOL'|'HEAT'}
+ */
+function isDirection(value) {
+	return value === 'COOL' || value === 'HEAT'
+}
+
+/**
+ * The armForces setting: which force-sends for a missed IR command are sent (the others are only logged). Missing, it
+ * is the shipping default (force-off armed, force-start log-only); anything else must be {off: boolean, start: boolean}
+ * @param   {unknown}  value  config['armForces']
+ * @returns {{off: boolean, start: boolean}}
+ * @throws  {Error}            on a value of the wrong shape, so a bad config stops the plugin before it sends anything
+ */
+export function parseArmForces(value) {
+	if (value === undefined) {
+		return { ...ARM_FORCES_DEFAULT }
+	}
+
+	/** @type {any} */
+	const forces = value
+
+	if (!forces || typeof forces !== 'object' || Array.isArray(forces) || typeof forces.off !== 'boolean'
+		|| typeof forces.start !== 'boolean' || Object.keys(forces).some(key => {
+		return key !== 'off' && key !== 'start'
+	})) {
+		throw new Error(`armForces must be {"off": true|false, "start": true|false}, got ${JSON.stringify(value)}`)
+	}
+
+	return {
+		off: forces.off,
+		start: forces.start
+	}
+}
+
+/**
+ * A Climate React state as Sensibo reports it, in the policy's terms
+ * @param   {any}  state
+ * @returns {null|{on: boolean, mode: null|string}}
+ */
+function reportedClimateReactState(state) {
+	if (!state) {
 		return null
 	}
 
-	const windowed = samples.filter(sample => {
-		return sample.time >= windowStart && sample.time <= until
-	})
+	return {
+		on: !!state.on,
+		mode: typeof state.mode === 'string' ? state.mode.toUpperCase() : null
+	}
+}
 
-	if (windowed.length < 3) {
+/**
+ * The Climate React setup Sensibo holds (rev 15 item 54b, rev 16 item 63b): the direction is the mode of its on state,
+ * and for a stop-only setup the mode of its off state
+ * @param   {any}  smartMode  the device's smartMode from the Sensibo response
+ * @returns {null|ClimateReactSetup}
+ */
+export function climateReactSetupFrom(smartMode) {
+	if (!smartMode) {
 		return null
 	}
 
-	return slopePerHour(windowed)
-}
-
-/**
- * The direction is sticky: being past the opposite setpoint is not enough, the room must also be drifting further
- * past it with the AC off. With no direction yet the drift decides, and a room that is not drifting (or whose drift is
- * unknown) is judged by where it sits: below heatBelow it needs heat, above coolAbove cooling.
- * @param {null|string} direction 'COOL', 'HEAT' or null
- * @param {number} temperature
- * @param {null|number} slope
- * @param {number} heatBelow  target minus the switch margin
- * @param {number} coolAbove  target plus the switch margin
- * @returns {null|string}
- */
-export function nextDirection(direction, temperature, slope, heatBelow, coolAbove) {
-	const rising = slope !== null && slope > MIN_SLOPE_PER_HOUR
-	const falling = slope !== null && slope < -MIN_SLOPE_PER_HOUR
-
-	if (direction === null) {
-		if (rising) {
-			return 'COOL'
-		}
-
-		if (falling) {
-			return 'HEAT'
-		}
-
-		// A steady room settles where it is
-		if (temperature < heatBelow) {
-			return 'HEAT'
-		}
-
-		return temperature > coolAbove ? 'COOL' : null
-	}
-
-	if (slope === null) {
-		return direction
-	}
-
-	if (direction === 'COOL' && falling && temperature < heatBelow) {
-		return 'HEAT'
-	}
-
-	if (direction === 'HEAT' && rising && temperature > coolAbove) {
-		return 'COOL'
-	}
-
-	return direction
-}
-
-/**
- * Drift of the most recent AC-off period found in Sensibo's history
- * @param {Object[]} events  Sensibo device events
- * @param {{time: string, value: number}[]} measurements
- * @param {number} now
- * @returns {null|number}
- */
-export function historicalDriftSlope(events, measurements, now) {
-	const acStateChanges = events
-		.filter(event => {
-			return event.eventKind == eventKinds.AC_STATE.CHANGED && event.details?.resultingAcState
-		})
-		.map(event => {
-			return {
-				time: Date.parse(event.timestamp),
-				on: event.details.resultingAcState.on
-			}
-		})
-		.sort((a, b) => {
-			return a.time - b.time
-		})
-	const offPeriods = []
-	let offSince = null
-
-	for (const change of acStateChanges) {
-		if (!change.on && offSince === null) {
-			offSince = change.time
-		} else if (change.on && offSince !== null) {
-			offPeriods.push({
-				offSince,
-				until: change.time
-			})
-			offSince = null
-		}
-	}
-
-	if (offSince !== null) {
-		offPeriods.push({
-			offSince,
-			until: now
-		})
-	}
-
-	const samples = measurements.map(measurement => {
-		return {
-			time: Date.parse(measurement.time),
-			value: measurement.value
-		}
+	const lowState = reportedClimateReactState(smartMode.lowTemperatureState)
+	const highState = reportedClimateReactState(smartMode.highTemperatureState)
+	const states = [lowState, highState].filter(state => {
+		return state && isDirection(state.mode)
 	})
+	const starting = states.find(state => {
+		return state.on
+	})
+	const stopping = states.find(state => {
+		return !state.on
+	})
+	const direction = starting?.mode ?? stopping?.mode ?? null
 
-	for (const period of offPeriods.reverse()) {
-		const slope = driftSlope(samples, period.offSince, period.until)
-
-		if (slope !== null) {
-			return slope
-		}
+	return {
+		enabled: !!smartMode.enabled,
+		low: Number.isFinite(smartMode.lowTemperatureThreshold) ? smartMode.lowTemperatureThreshold : null,
+		high: Number.isFinite(smartMode.highTemperatureThreshold) ? smartMode.highTemperatureThreshold : null,
+		lowState,
+		highState,
+		direction: isDirection(direction) ? direction : null
 	}
+}
 
-	return null
+/**
+ * @param   {null|{on: boolean, mode: null|string}}  ac
+ * @returns {string}
+ */
+function acKey(ac) {
+	return ac.on ? `on ${ac.mode}` : 'off'
+}
+
+/**
+ * @param   {number}  milliseconds
+ * @returns {Promise<void>}
+ */
+function sleep(milliseconds) {
+	return new Promise(resolve => {
+		setTimeout(resolve, milliseconds)
+	})
 }
 
 /**
  * Climate React as auto: HomeKit AUTO is implemented by the plugin instead of the AC. Climate React cycles the AC
- * around one target, and the plugin picks cooling or heating from the room's passive drift. HomeKit shows AUTO as a
- * heat-to/cool-to pair, so both handles show the target (or, with climateReactAutoWindow, a window one degree either
- * side of it) and moving either one sets it.
+ * around one target, and autoPolicy decides heating or cooling from where the room settles with the AC off. This
+ * class builds the policy's observation from each refresh, steps the policy, persists its memory, and sends what the
+ * policy wants through a per-pod queue. HomeKit shows AUTO as a heat-to/cool-to pair, so both handles show the target
+ * (or, with climateReactAutoWindow, a window one degree either side of it) and moving either one sets it.
  */
 export default class AutoClimateReact {
+
+	/**
+	 * Sends to different pods are spaced this far apart (tests set 0)
+	 * @type {number}
+	 */
+	static podSpacingMilliseconds = 2000
 
 	/**
 	 * @param {Object} device    the AirConditioner accessory
@@ -189,8 +162,7 @@ export default class AutoClimateReact {
 		this.device = device
 		this.platform = platform
 
-		// How far past the target the room must drift with the AC off before AUTO switches direction: one degree of the
-		// AC's own unit
+		// One degree of the AC's own unit
 		/** @type {number} */
 		this.switchMargin = device.usesFahrenheit ? 5 / 9 : 1
 		// How far either AUTO handle sits from the target in HomeKit: 0 shows the target on both, or with
@@ -201,7 +173,7 @@ export default class AutoClimateReact {
 		const acState = this.acState
 
 		platform.cachedState.autoClimateReact ??= {}
-		// Persisted with the rest of the cached state (see save), so a restart keeps the direction and target
+		// Persisted with the rest of the cached state (see save), so a restart keeps the policy memory and the target
 		this.state = platform.cachedState.autoClimateReact[device.id] ??= {
 			active: acState.active && (acState.mode === 'COOL' || acState.mode === 'HEAT'),
 			auto: false,
@@ -228,16 +200,47 @@ export default class AutoClimateReact {
 			platform.log.warn(`${device.name} - Auto: the COOL and HEAT ranges share no temperature, targets are not limited`)
 		}
 
-		/** @type {null|Promise<null|number>} */
-		this.historyLookup = null
-		// A failed history read is retried from onRefresh, at most every HISTORY_RETRY_MILLISECONDS
-		this.historyPending = false
-		this.lastHistoryAttempt = 0
+		// alpha.17 stored only a direction; the policy memory starts from it (rev 17 item 66)
+		/** @type {Memory} */
+		this.memory = migrateMemory(this.state.memory, this.state.direction ?? null, this.state.lastMode ?? null, Date.now())
+		this.state.memory = this.memory
+
+		// The per-pod send queue: the next send waits for the previous one
+		/** @type {Promise<unknown>} */
+		this.queue = Promise.resolve()
+		/** Sends this queue made (AC and Climate React, landed or failed) */
+		this.sendCount = 0
+		this.inFlight = 0
+		// AC commands StateHandler sent for this pod (the user's HomeKit writes, repeats): a queued AC send scheduled
+		// before one of them is dropped
+		this.stateHandlerSends = 0
+		this.stateHandlerInFlight = 0
+		this.stateHandlerPending = false
+		/** @type {null|{key: string, at: number}} */
+		this.acSent = null
+		/** @type {null|{key: string, at: number, since: number, gaveUp: boolean}} */
+		this.climateReactSent = null
+		// Set by a fan, swing or light change in AUTO: the next refresh writes Climate React with them
+		this.climateReactDirty = false
+		// A force-off that failed is sent again at the next refresh while the AC is still wanted off and reported off
+		this.forceOffPending = false
+
+		/** @type {null|Object} the device from the latest refresh */
+		this.raw = null
+		/** @type {null|Reported} */
+		this.reported = null
+		/** @type {null|Wanted} */
+		this.wanted = null
+		this.userTransition = false
+		this.stopOnlyRejected = false
 		/** @type {null|number} */
-		this.offSince = null
-		/** @type {{time: number, value: number}[]} */
-		this.samples = []
-		// When the pod was first seen offline: AUTO waits, and the re-send give-up clock stops (see onRefresh)
+		this.armedPass = null
+		/** @type {null|'COOL'|'HEAT'} */
+		this.armedDirection = null
+		/** @type {Map<string, string>} */
+		this.lastLogged = new Map()
+		this.lastSave = 0
+		// When the pod was first seen offline: AUTO waits, and the re-send clocks stop (see onRefresh)
 		/** @type {null|number} */
 		this.offlineSince = null
 		this.resetClimateReactResend()
@@ -259,6 +262,8 @@ export default class AutoClimateReact {
 	 * @returns {Promise<void>}
 	 */
 	save() {
+		this.lastSave = Date.now()
+
 		return Promise.resolve(this.platform.storage.setItem('state', this.platform.cachedState))
 			.catch(error => {
 				this.platform.log.warn(`${this.device.name} - Auto: could not save its state: ${error?.message ?? error}`)
@@ -266,7 +271,8 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Whether Climate React should be enabled, given the user's selection
+	 * Whether Climate React should be enabled, given the user's selection: in AUTO, while the policy arms it (ARMED or
+	 * RUN); in manual COOL/HEAT, always
 	 * @returns {boolean}
 	 */
 	climateReactEnabled() {
@@ -275,29 +281,51 @@ export default class AutoClimateReact {
 		}
 
 		if (this.state.auto) {
-			return this.state.direction !== null
+			return this.memory.phase === 'ARMED' || this.memory.phase === 'RUN'
 		}
 
 		return this.acState.mode === 'COOL' || this.acState.mode === 'HEAT'
 	}
 
 	/**
+	 * Active from HomeKit. Active false -> true is a user transition; every change is saved at once (rev 13 item 41c)
 	 * @param {boolean} active
 	 */
 	setActive(active) {
+		if (active && !this.state.active) {
+			this.userTransition = true
+		}
+
 		this.state.active = active
+		this.save()
+		this.stepNow()
+	}
+
+	/**
+	 * FAN or DRY picked: AUTO lets go of the AC. Not the user's Active off, so the AC is not latched off
+	 */
+	leave() {
+		this.state.active = false
+		this.memory.lastActive = false
 		this.save()
 	}
 
 	/**
-	 * Manual COOL/HEAT: Climate React with the direction pinned. Also becomes the direction AUTO resumes from.
+	 * Manual COOL/HEAT: Climate React with the direction pinned, as shipped
 	 * @param {string} mode 'COOL' or 'HEAT'
 	 */
 	selectManual(mode) {
+		if (!this.state.active) {
+			this.userTransition = true
+		}
+
 		this.state.active = true
 		this.state.auto = false
+		this.state.manualMode = mode
+		// What alpha.17 reads after a rollback; the next step writes it from the policy (ARMED in the manual mode)
 		this.state.direction = mode
 		this.save()
+		this.stepNow()
 	}
 
 	/** What HomeKit shows as heat-to */
@@ -310,16 +338,6 @@ export default class AutoClimateReact {
 		return this.state.target + this.displayMargin
 	}
 
-	/** Below this, a room falling with the AC off switches AUTO from cooling to heating */
-	get heatBelow() {
-		return this.state.target - this.switchMargin
-	}
-
-	/** Above this, a room rising with the AC off switches AUTO from heating to cooling */
-	get coolAbove() {
-		return this.state.target + this.switchMargin
-	}
-
 	/**
 	 * The nearest target the AC accepts (a whole degree in its unit) inside both the COOL and HEAT ranges HomeKit shows
 	 * @param {number} target
@@ -329,7 +347,7 @@ export default class AutoClimateReact {
 		const {
 			COOL, HEAT
 		} = this.device.temperatureRanges ?? {}
-		// Whole degrees, so the AC reports back exactly the stored target (see onRefresh)
+		// Whole degrees, so the AC reports back exactly the stored target
 		const snapped = this.device.usesFahrenheit ? (Math.round(target * 1.8 + 32) - 32) / 1.8 : Math.round(target)
 		// The shown handles must also stay inside their ranges: heat-to within HEAT's, cool-to within COOL's
 		const low = Math.max((HEAT?.bounds.minValue ?? -Infinity) + this.displayMargin, COOL?.bounds.minValue ?? -Infinity)
@@ -343,6 +361,7 @@ export default class AutoClimateReact {
 	}
 
 	/**
+	 * A changed target is a user transition (rev 9 item 22)
 	 * @param {number} target  clamped to the ranges HomeKit shows
 	 */
 	setTarget(target) {
@@ -352,9 +371,14 @@ export default class AutoClimateReact {
 			this.platform.log.easyDebug(`${this.device.name} - Auto: target ${target} moved to ${clamped} to stay within the supported temperatures`)
 		}
 
+		if (Math.abs(clamped - this.state.target) > 0.01) {
+			this.userTransition = true
+		}
+
 		this.state.target = clamped
 		// A new target gets a fresh 30 minutes of re-sends
 		this.resetClimateReactResend()
+		this.climateReactSent = null
 		this.save()
 	}
 
@@ -403,7 +427,7 @@ export default class AutoClimateReact {
 				this.setTarget(target)
 			}
 
-			this.apply()
+			this.stepNow()
 			this.device.updateHeaterCoolerTarget()
 
 			// HAP sends an update only when the value changed, and it already holds the value Home just wrote, which may
@@ -419,146 +443,841 @@ export default class AutoClimateReact {
 		})
 	}
 
+	/**
+	 * AUTO picked in HomeKit; from another mode (or from off) it is a user transition
+	 * @returns {Promise<void>}
+	 */
 	async enterAuto() {
+		if (!this.state.active || !this.state.auto) {
+			this.userTransition = true
+		}
+
 		this.state.active = true
 		this.state.auto = true
 		this.save()
-		this.apply()
-
-		if (this.state.direction !== null) {
-			return
-		}
-
-		await this.decideFromHistory()
+		await this.stepNow()
 	}
 
 	/**
-	 * With no direction yet, decide from Sensibo's history of the room with the AC off, or from where the room sits
+	 * A fan, swing or light change in AUTO: Climate React's states carry them, so the next refresh writes it again
 	 */
-	async decideFromHistory() {
-		// The room's reading is frozen: decide once the pod is back (onRefresh retries a pending history read)
-		if (this.device.podOffline()) {
-			this.historyPending = true
+	climateReactChanged() {
+		this.climateReactDirty = true
+	}
 
-			return
+	/**
+	 * StateHandler is sending an AC command for this pod (a HomeKit write or a repeat): the queue does not send the same
+	 * thing again, and drops AC sends scheduled before it (rev 13 item 41d)
+	 * @param {{on: boolean, mode: string}} acState  as sent to Sensibo
+	 */
+	noteStateHandlerSend(acState) {
+		this.stateHandlerSends++
+		this.stateHandlerInFlight++
+		this.acSent = {
+			key: acKey({
+				on: !!acState.on,
+				mode: typeof acState.mode === 'string' ? acState.mode.toUpperCase() : null
+			}),
+			at: Date.now()
+		}
+	}
+
+	/**
+	 * StateHandler has a command for this pod waiting for its debounce: the queue sends no AC command until it went out
+	 */
+	noteStateHandlerScheduled() {
+		this.stateHandlerPending = true
+	}
+
+	stateHandlerSendDone() {
+		this.stateHandlerInFlight = Math.max(0, this.stateHandlerInFlight - 1)
+		this.stateHandlerPending = false
+	}
+
+	/**
+	 * Whether a repeat of a Climate React action (repeatClimateReactAction) may still go out: in AUTO, not when it
+	 * turns the AC to something other than what the policy wants (the fire-time guard)
+	 * @param   {{active: boolean, mode: string}}  state  the state the repeat sends
+	 * @returns {boolean}
+	 */
+	repeatAllowed(state) {
+		const ac = this.state.active && this.state.auto ? this.wanted?.ac : null
+
+		if (!ac) {
+			return true
 		}
 
-		// HomeKit sends several characteristics at once (Active, mode, setpoints), so share one history lookup
-		this.historyLookup ??= this.historicalSlope().finally(() => {
-			this.historyLookup = null
+		return ac.on === state.active && (!ac.on || ac.mode === state.mode)
+	}
+
+	/**
+	 * Runs one job in this pod's queue, after the previous one finished, spaced from the last send to another pod
+	 * @template T
+	 * @param   {() => Promise<T>}  job
+	 * @returns {Promise<T>}
+	 */
+	enqueue(job) {
+		this.inFlight++
+
+		const run = this.queue.then(async () => {
+			try {
+				await this.spaced()
+
+				return await job()
+			} finally {
+				this.inFlight--
+				this.sendCount++
+			}
 		})
 
-		const slope = await this.historyLookup
-		const direction = nextDirection(null, this.acState.currentTemperature, slope, this.heatBelow, this.coolAbove)
+		this.queue = run.catch(() => {})
 
-		if (direction !== null && this.state.active && this.state.auto && this.state.direction === null) {
-			this.switchDirection(direction, slope, 'history')
+		return run
+	}
+
+	/**
+	 * Sends to different pods go out at least podSpacingMilliseconds apart
+	 * @returns {Promise<void>}
+	 */
+	async spaced() {
+		const platform = this.platform
+		const last = platform.autoLastSend
+
+		if (last && last.pod !== this.device.id && AutoClimateReact.podSpacingMilliseconds > 0) {
+			const wait = last.at + AutoClimateReact.podSpacingMilliseconds - Date.now()
+
+			if (wait > 0) {
+				await sleep(wait)
+			}
+		}
+
+		platform.autoLastSend = {
+			pod: this.device.id,
+			at: Date.now()
 		}
 	}
 
 	/**
-	 * @returns {Promise<null|number>}
+	 * First pass of a refresh: what Sensibo reports for this pod, from the raw response (rev 15 item 54a), never from
+	 * device.state. changedAt moves only when on or mode changed (item 54g), against the on and mode persisted from the
+	 * previous refresh (item 63g).
+	 * @param {Object} raw  the device from the Sensibo response
 	 */
-	async historicalSlope() {
-		this.lastHistoryAttempt = Date.now()
+	observe(raw) {
+		if (this.device.podOffline()) {
+			return
+		}
+
+		const acState = raw.acState ?? {}
+		const on = !!acState.on
+		const mode = typeof acState.mode === 'string' ? acState.mode.toUpperCase() : null
+		const previous = this.state.reportedBefore
+		let changedAt = Number.isFinite(previous?.changedAt) ? previous.changedAt : null
+
+		if (!previous || previous.on !== on || previous.mode !== mode) {
+			const parsed = Date.parse(raw.lastStateChange?.time ?? '')
+
+			changedAt = Number.isNaN(parsed) ? null : parsed
+		}
+
+		this.state.reportedBefore = {
+			on,
+			mode,
+			changedAt
+		}
+
+		const setup = climateReactSetupFrom(raw.smartMode)
+
+		this.raw = raw
+		this.reported = {
+			on,
+			mode,
+			climateReact: setup,
+			climateReactEnabled: !!setup?.enabled,
+			changedAt
+		}
+	}
+
+	/**
+	 * The reading from the raw response
+	 * @param   {number}  now
+	 * @returns {{room: number, readingTime: number}}
+	 */
+	reading(now) {
+		const measurements = this.raw?.measurements ?? {}
+		const parsed = Date.parse(measurements.time?.time ?? '')
+		const secondsAgo = measurements.time?.secondsAgo
+
+		return {
+			room: typeof measurements.temperature === 'number' ? measurements.temperature : NaN,
+			readingTime: !Number.isNaN(parsed) ? parsed : typeof secondsAgo === 'number' ? now - secondsAgo * 1000 : NaN
+		}
+	}
+
+	/**
+	 * This pod as another pod's neighbor on the outdoor unit
+	 * @param   {null|number}  pass  the refresh pass being stepped
+	 * @returns {null|import('./autoPolicy.js').OtherPod}
+	 */
+	asOtherPod(pass) {
+		if (!this.reported) {
+			return null
+		}
+
+		return {
+			on: this.reported.on,
+			mode: this.reported.mode,
+			climateReact: this.reported.climateReact,
+			armed: pass !== null && this.armedPass === pass ? this.armedDirection : null
+		}
+	}
+
+	/**
+	 * @param   {null|number}  pass
+	 * @returns {import('./autoPolicy.js').OtherPod[]}
+	 */
+	otherPods(pass) {
+		return (this.platform.activeAccessories ?? [])
+			.filter(accessory => {
+				return accessory.autoClimateReact && accessory.autoClimateReact !== this
+			})
+			.map(accessory => {
+				return accessory.autoClimateReact.asOtherPod(pass)
+			})
+			.filter(pod => {
+				return pod !== null
+			})
+	}
+
+	/**
+	 * @returns {import('./autoPolicy.js').Settings}
+	 */
+	settings() {
+		return {
+			thresholds: thresholdSettings(this.platform, this.device),
+			shortTermRun: false,
+			sharedOutdoorUnit: !!this.platform.sharedOutdoorUnit,
+			armForces: this.platform.armForces ?? { ...ARM_FORCES_DEFAULT }
+		}
+	}
+
+	/**
+	 * One policy step from the latest observation; persists the memory and logs the events
+	 * @param   {number}       now
+	 * @param   {null|number}  pass
+	 * @returns {Wanted}
+	 */
+	runStep(now, pass) {
+		const {
+			room, readingTime
+		} = this.reading(now)
+		const manualMode = this.state.manualMode ?? this.state.direction
+		const userTransition = this.userTransition
+		const wasOn = this.memory.lastStep === null ? null : this.lastStepOn
+		const result = step(this.memory, {
+			active: this.state.active,
+			auto: this.state.auto,
+			manualMode: !this.state.auto && isDirection(manualMode) ? manualMode : null,
+			target: this.state.target,
+			room,
+			readingTime,
+			reported: this.reported,
+			userTransition,
+			otherPods: this.otherPods(pass),
+			stopOnlyRejected: this.stopOnlyRejected
+		}, this.settings(), now)
+
+		this.userTransition = false
+		this.stopOnlyRejected = false
+		this.memory = result.memory
+		this.wanted = result.wanted
+		this.armedPass = pass
+		this.armedDirection = this.memory.phase === 'ARMED' ? this.memory.direction : null
+		this.lastStepOn = this.reported.on
+		this.state.memory = this.memory
+		this.state.direction = legacyDirection(this.memory)
+
+		let important = userTransition || wasOn !== this.reported.on
+
+		for (const event of result.events) {
+			if (event.type === 'lastMode') {
+				this.state.lastMode = event.to
+			}
+
+			if (event.type === 'phase' || event.type === 'lastMode' || event.type === 'force') {
+				important = true
+			}
+		}
+
+		this.logEvents(result.events)
+
+		if (important || now - this.lastSave >= SAVE_MILLISECONDS) {
+			this.save()
+		}
+
+		return result.wanted
+	}
+
+	/**
+	 * Logs the policy's events: 'wait', 'memory', 'group' and 'gap' only when they change, 'info' and phase changes at
+	 * info level, force sends and warnings at warn level
+	 * @param {PolicyEvent[]} events
+	 */
+	logEvents(events) {
+		const log = this.platform.log
+		const prefix = `${this.device.name} - Auto:`
+		const present = new Set()
+
+		for (const event of events) {
+			const parts = [
+				event.from !== undefined ? `${event.from} -> ${event.to}` : null,
+				event.reason ?? null,
+				event.base !== undefined ? `base ${event.base.toFixed(2)}°C ± ${event.sigma?.toFixed(2)}` : null
+			].filter(part => {
+				return part !== null
+			})
+			const text = `${prefix} ${event.type}${parts.length ? `: ${parts.join(', ')}` : ''}`
+
+			if (DEDUPED_EVENTS.has(event.type)) {
+				present.add(event.type)
+
+				if (this.lastLogged.get(event.type) === text) {
+					continue
+				}
+
+				this.lastLogged.set(event.type, text)
+
+				if (event.type === 'memory' || event.type === 'group') {
+					log.info(text)
+				} else {
+					log.easyDebug(text)
+				}
+
+				continue
+			}
+
+			switch (event.type) {
+				case 'force':
+				case 'warning':
+					log.warn(text)
+					break
+				case 'info':
+				case 'phase':
+				case 'wouldForce':
+					log.info(text)
+					break
+				default:
+					log.easyDebug(text)
+			}
+		}
+
+		for (const type of DEDUPED_EVENTS) {
+			if (!present.has(type)) {
+				this.lastLogged.delete(type)
+			}
+		}
+	}
+
+	/**
+	 * Steps the policy at once after a HomeKit write (rev 9 item 22) and sends what it wants. Waits for the first refresh
+	 * (nothing is known about the pod before it), and does nothing for an offline pod.
+	 * @returns {Promise<void>}
+	 */
+	async stepNow() {
+		if (!this.reported || this.device.podOffline()) {
+			return
+		}
 
 		try {
-			const events = await this.platform.sensiboApi.getDeviceEvents(this.device.id)
-			const measurements = await this.platform.sensiboApi.getDeviceHistoricalMeasurements(this.device.id, 1)
+			this.runStep(Date.now(), null)
+			await this.deliver(Date.now())
+		} catch (error) {
+			this.platform.log.warn(`${this.device.name} - Auto: stepping after a HomeKit change failed: ${error?.message ?? error}`)
+		}
+	}
 
-			this.historyPending = false
+	/**
+	 * Second pass of a refresh: step the policy and send what differs. After a write lands, Sensibo's report is updated
+	 * from it and the policy steps once more (rev 15 item 54d). An offline pod gets no step and no sends.
+	 * @param   {Object}       raw   the device from the Sensibo response
+	 * @param   {null|number}  pass  this refresh, so pods stepped earlier in it count as armed for the group rule
+	 * @returns {Promise<void>}
+	 */
+	async onRefresh(raw, pass) {
+		const now = Date.now()
 
-			return historicalDriftSlope(events, measurements.temperature, Date.now())
-		} catch (err) {
-			this.historyPending = true
-			this.platform.log.warn(`${this.device.name} - Auto: could not read Sensibo history, will try again: ${err?.message ?? JSON.stringify(err)}`)
+		if (this.device.podOffline()) {
+			this.offlineSince ??= now
+
+			return
+		}
+
+		if (this.offlineSince !== null) {
+			this.resumeAfterOffline(now)
+		}
+
+		if (raw && this.raw !== raw) {
+			this.observe(raw)
+		}
+
+		if (!this.reported) {
+			return
+		}
+
+		// Manual COOL/HEAT keeps the alpha.16/17 Climate React re-send; the policy leaves it alone there
+		if (this.state.active && !this.state.auto) {
+			this.resendClimateReactIfNeeded(now)
+		}
+
+		this.runStep(now, pass)
+
+		if (await this.deliver(now)) {
+			this.runStep(Date.now(), pass)
+			await this.deliver(Date.now())
+		}
+	}
+
+	/**
+	 * The pod is back: the time it was offline does not count towards the re-send clocks
+	 * @param {number} now
+	 */
+	resumeAfterOffline(now) {
+		const offline = now - this.offlineSince
+
+		if (this.climateReactMismatchSince !== null) {
+			this.climateReactMismatchSince += offline
+		}
+
+		if (this.climateReactSent) {
+			this.climateReactSent.since += offline
+		}
+
+		this.offlineSince = null
+	}
+
+	/**
+	 * Sends what the policy wants and Sensibo does not report: Climate React first, then the AC
+	 * @param   {number}  now
+	 * @returns {Promise<boolean>}  whether a write landed
+	 */
+	async deliver(now) {
+		const wanted = this.wanted
+
+		if (!wanted || !this.reported) {
+			return false
+		}
+
+		let landed = false
+		const climateReact = this.climateReactToSend(wanted, now)
+
+		if (climateReact) {
+			landed = await this.sendClimateReact(climateReact) || landed
+		}
+
+		const ac = this.acToSend(wanted, now)
+
+		if (ac) {
+			landed = await this.sendAc(ac, now) || landed
+		}
+
+		return landed
+	}
+
+	/**
+	 * The Climate React to send now, or null: what differs from Sensibo, at once when it is new, then every 3 minutes
+	 * (every refresh for a disable the policy retries each refresh), backing off to 15 minutes after 30. After 30
+	 * minutes, Sensibo's target is adopted only when its setup starts the wanted direction (rev 6); otherwise the
+	 * user's target stays and sending goes on.
+	 * @param   {Wanted}  wanted
+	 * @param   {number}  now
+	 * @returns {null|WantedClimateReact}
+	 */
+	climateReactToSend(wanted, now) {
+		const climateReact = wanted.climateReact
+		const reported = this.reported
+
+		if (!climateReact) {
+			this.climateReactSent = null
 
 			return null
 		}
-	}
 
-	/**
-	 * @param {string} direction
-	 * @param {null|number} slope
-	 * @param {string} source
-	 */
-	switchDirection(direction, slope, source) {
-		const drift = slope === null ? 'no drift known' : `drifting ${slope.toFixed(2)}°C/h with the AC off`
+		const matches = climateReactMatches(reported.climateReact, climateReact, this.device.usesFahrenheit)
 
-		this.platform.log.info(`${this.device.name} - Auto: ${this.state.direction ?? 'undecided'} -> ${direction}`
-			+ ` (${source}: room ${this.acState.currentTemperature}°C, target ${this.state.target}°C, ${drift})`)
-		this.state.direction = direction
-		this.save()
-		this.apply()
-	}
+		if (matches && !(this.climateReactDirty && climateReact.enabled)) {
+			this.climateReactSent = null
 
-	/**
-	 * Point the AC and Climate React at the current direction's setpoint. With no direction yet, keep the AC off
-	 * so the room's passive drift can be observed.
-	 */
-	apply() {
-		const device = this.device
-
-		// An offline pod takes no commands and its reading is frozen: onRefresh applies again once it is back
-		if (!this.state.active || !this.state.auto || device.podOffline()) {
-			return
+			return null
 		}
 
-		// Setting device.state goes through StateHandler, which sends the command
-		if (this.state.direction === null) {
-			// Always send off, even when the plugin already thinks the AC is off (it may have missed the IR command):
-			// a plain set of an unchanged value is skipped without allowRepeatedCommands, '_' always sends
-			if (device.state.active === false && !this.platform.allowRepeatedCommands) {
-				device.state._ = {
-					...device.state,
-					active: false
-				}
-			} else {
-				device.state.active = false
+		this.climateReactDirty = false
+
+		const key = JSON.stringify(climateReact)
+		const sent = this.climateReactSent
+
+		if (!sent || sent.key !== key) {
+			this.climateReactSent = {
+				key,
+				at: now,
+				since: now,
+				gaveUp: false
 			}
 
-			device.stateManager.updateClimateReact()
-
-			return
+			return climateReact
 		}
 
-		const cooling = this.state.direction === 'COOL'
-		const modeChanged = device.state.mode !== this.state.direction
+		const mismatchFor = now - sent.since
 
-		device.state.mode = this.state.direction
-		device.state.targetTemperature = this.state.target
-		device.stateManager.updateClimateReact()
+		if (mismatchFor >= RESEND_GIVE_UP_MILLISECONDS && !sent.gaveUp) {
+			sent.gaveUp = true
 
-		// Climate React only reacts to crossing a threshold, so start or stop the AC ourselves if the room is already
-		// past one. Between the thresholds a running cycle is left to finish, unless the direction just changed.
-		const smartMode = this.acState.smartMode
-		const temperature = this.acState.currentTemperature
-		const pastStart = cooling ? temperature > smartMode.highTemperatureThreshold : temperature < smartMode.lowTemperatureThreshold
-		const pastStop = cooling ? temperature < smartMode.lowTemperatureThreshold : temperature > smartMode.highTemperatureThreshold
+			if (this.adoptSensiboTarget(climateReact)) {
+				return null
+			}
+		}
 
-		if (pastStart) {
-			device.state.active = true
-		} else if (pastStop || modeChanged || !device.state.active) {
-			device.state.active = false
+		const interval = wanted.climateReactEveryRefresh
+			? 0
+			: mismatchFor >= RESEND_BACKOFF_AFTER_MILLISECONDS ? RESEND_BACKOFF_MILLISECONDS : RESEND_MILLISECONDS
+
+		if (now - sent.at < interval) {
+			return null
+		}
+
+		sent.at = now
+		this.platform.log.easyDebug(`${this.device.name} - Auto: Climate React in Sensibo does not match, sending it again`)
+
+		return climateReact
+	}
+
+	/**
+	 * Sensibo kept refusing the Climate React setup for 30 minutes. When the setup Sensibo holds starts the AC in the
+	 * wanted direction, HomeKit shows the target it stands for (alpha.16/17); otherwise the user's target stays and the
+	 * setup keeps being sent every 15 minutes.
+	 * @param   {WantedClimateReact}  climateReact
+	 * @returns {boolean}  whether Sensibo's target was adopted
+	 */
+	adoptSensiboTarget(climateReact) {
+		const setup = this.reported.climateReact
+		const log = this.platform.log
+		const starting = setup && (climateReact.direction === 'HEAT' ? setup.lowState : setup.highState)
+
+		if (!climateReact.enabled || climateReact.stopOnly || !setup?.enabled || setup.direction !== climateReact.direction
+			|| !starting?.on || setup.low === null || setup.high === null) {
+			log.warn(`${this.device.name} - Auto: Sensibo did not take Climate React for 30 minutes, still sending it every 15 minutes`)
+
+			return false
+		}
+
+		const target = Math.round(targetFromThresholds(climateReact.direction, setup.low, setup.high, thresholdSettings(this.platform, this.device)) * 100) / 100
+
+		log.warn(`${this.device.name} - Auto: Sensibo did not take Climate React for 30 minutes, showing its target ${target} in HomeKit`)
+		this.state.target = target
+		this.climateReactSent = null
+		this.save()
+		this.device.updateHeaterCoolerTarget()
+
+		return true
+	}
+
+	/**
+	 * The AC command to send now, or null. A null wanted AC sends nothing, except a force-off (Review 14). A failed
+	 * force-off goes again at the next refresh while the AC is still wanted off and reported off (Review 14 S1).
+	 * @param   {Wanted}  wanted
+	 * @param   {number}  now
+	 * @returns {null|{on: boolean, mode: null|string, force: boolean, key: string}}
+	 */
+	acToSend(wanted, now) {
+		const reported = this.reported
+		const wantedOff = !wanted.ac || !wanted.ac.on
+
+		if (this.forceOffPending && !(wantedOff && !reported.on)) {
+			this.forceOffPending = false
+		}
+
+		if (wanted.force === 'off' || this.forceOffPending) {
+			return {
+				on: false,
+				mode: null,
+				force: true,
+				key: 'off'
+			}
+		}
+
+		if (wanted.force === 'start' && wanted.ac?.on) {
+			return {
+				on: true,
+				mode: wanted.ac.mode,
+				force: true,
+				key: acKey(wanted.ac)
+			}
+		}
+
+		if (!wanted.ac) {
+			return null
+		}
+
+		const differs = wanted.ac.on !== reported.on || (wanted.ac.on && reported.mode !== wanted.ac.mode)
+
+		if (!differs) {
+			this.acSent = null
+
+			return null
+		}
+
+		const key = acKey(wanted.ac)
+
+		if (this.stateHandlerPending || this.stateHandlerInFlight > 0 || (this.acSent?.key === key && now - this.acSent.at < RESEND_MILLISECONDS)) {
+			return null
+		}
+
+		return {
+			on: wanted.ac.on,
+			mode: wanted.ac.mode,
+			force: false,
+			key
 		}
 	}
 
 	/**
-	 * How Sensibo's Climate React differs from what the plugin last asked for (the thresholds updateClimateReact builds
-	 * around the target, and the side that starts the AC), or null when it matches
+	 * The AC state StateHandler's formatting is given: the policy's on and mode, fan, swing and light from the latest
+	 * reported acState (rev 15 item 54e), the AUTO target. An off keeps the reported mode.
+	 * @param   {boolean}      on
+	 * @param   {null|string}  mode
+	 * @returns {Object}
+	 */
+	acStateToSend(on, mode) {
+		const device = this.device
+		const current = device.Utils.airConditionerStateFromDevice(this.raw)
+		const offMode = device.capabilities[current.mode] ? current.mode : this.memory.direction ?? 'COOL'
+		const sendMode = on ? mode : offMode
+
+		return {
+			...current,
+			active: on,
+			mode: sendMode,
+			targetTemperature: isDirection(sendMode) ? this.state.target : current.targetTemperature
+		}
+	}
+
+	/**
+	 * Queues an AC write. At fire time it is dropped if StateHandler sent a command for this pod since it was queued, or
+	 * if the policy now wants something else (forces excepted). The send time is recorded when queued.
+	 * @param   {{on: boolean, mode: null|string, force: boolean, key: string}}  ac
+	 * @param   {number}  now
+	 * @returns {Promise<boolean>}  whether it landed
+	 */
+	sendAc(ac, now) {
+		const stamp = this.stateHandlerSends
+		const device = this.device
+
+		this.acSent = {
+			key: ac.key,
+			at: now
+		}
+
+		return this.enqueue(async () => {
+			if (!ac.force && (this.stateHandlerSends !== stamp || !this.wanted?.ac || acKey(this.wanted.ac) !== ac.key)) {
+				return false
+			}
+
+			const state = this.acStateToSend(ac.on, ac.mode)
+			const payload = sensiboFormattedACState(device, state, this.platform.brokenThermostat)
+			const log = this.platform.log
+
+			if (ac.force) {
+				log.warn(`${device.name} - Auto: force-sending ${ac.on ? `start in ${ac.mode}` : 'off'} (missed IR command)`)
+			} else {
+				log.info(`${device.name} - Auto: AC ${ac.on ? `on in ${ac.mode}` : 'off'}`)
+			}
+
+			try {
+				await this.platform.sensiboApi.setDeviceACState(device.id, payload)
+			} catch (error) {
+				log.warn(`${device.name} - Auto: sending AC ${ac.on ? 'on' : 'off'} failed: ${error?.message ?? error}`)
+
+				if (ac.force && !ac.on) {
+					this.forceOffPending = true
+				}
+
+				return false
+			}
+
+			if (ac.force && !ac.on) {
+				this.forceOffPending = false
+			}
+
+			const landedAt = Date.now()
+			const changed = this.reported.on !== ac.on || (ac.on && this.reported.mode !== state.mode)
+
+			this.reported = {
+				...this.reported,
+				on: ac.on,
+				mode: state.mode,
+				changedAt: changed ? landedAt : this.reported.changedAt
+			}
+			this.state.reportedBefore = {
+				on: ac.on,
+				mode: state.mode,
+				changedAt: this.reported.changedAt
+			}
+
+			// The plugin's cached copy (not the proxy, which would send or refresh): HomeKit and StateHandler's next
+			// command see the AC as it now is
+			const cached = this.platform.cachedState.devices?.[device.id]
+
+			if (cached) {
+				cached.active = ac.on
+				cached.mode = state.mode
+			}
+
+			// Inside a refresh the proxy reads of updateHomeKit start nothing; outside one, the next refresh updates HomeKit
+			if (this.platform.refreshStateProcessing) {
+				device.updateHomeKit()
+			}
+
+			return true
+		})
+	}
+
+	/**
+	 * The smartMode payload for a wanted Climate React: thresholds and states from the policy, each state carrying the
+	 * mode's fan and swing capabilities, the light, the AUTO target (the brokenThermostat extreme), in the AC's unit
+	 * @param   {WantedClimateReact}  climateReact
+	 * @returns {Object}
+	 */
+	climateReactPayload(climateReact) {
+		const device = this.device
+		const raw = this.raw
+
+		if (!climateReact.enabled) {
+			return sensiboFormattedClimateReactState(device, {
+				smartMode: {
+					...raw.smartMode,
+					enabled: false
+				}
+			})
+		}
+
+		const current = device.Utils.airConditionerStateFromDevice(raw)
+		const states = climateReactStates(climateReact)
+		/**
+		 * @param   {null|{on: boolean, mode: null|string}}  state
+		 * @returns {null|Object}
+		 */
+		const build = state => {
+			if (!state) {
+				return null
+			}
+
+			const mode = state.mode
+			const capabilities = device.capabilities[mode] ?? {}
+			const temperature = this.platform.brokenThermostat ? device.Utils.brokenThermostatTemperature(mode) : this.state.target
+			const built = {
+				on: state.on,
+				mode: mode.toLowerCase(),
+				targetTemperature: device.usesFahrenheit ? device.Utils.toFahrenheit(temperature) : temperature,
+				temperatureUnit: device.temperatureUnit
+			}
+
+			if ('fanSpeeds' in capabilities && 'fanSpeed' in current) {
+				built.fanLevel = device.Utils.percentToFanLevel(current.fanSpeed, capabilities.fanSpeeds)
+			}
+
+			if ('light' in current) {
+				built.light = current.light ? 'on' : 'off'
+			}
+
+			Object.assign(built, device.Utils.sensiboFormattedSwingModes(capabilities, current))
+
+			return built
+		}
+
+		return sensiboFormattedClimateReactState(device, {
+			smartMode: {
+				enabled: true,
+				type: 'temperature',
+				lowTemperatureThreshold: climateReact.low,
+				highTemperatureThreshold: climateReact.high,
+				lowTemperatureState: build(states.lowState),
+				highTemperatureState: build(states.highState),
+				sync_with_ac_power: raw.smartMode?.sync_with_ac_power ?? false
+			}
+		})
+	}
+
+	/**
+	 * Queues a Climate React write. An explicit rejection (a 4xx other than 429) of a stop-only setup tells the policy
+	 * Sensibo does not take a null start state (rev 17 item 69).
+	 * @param   {WantedClimateReact}  climateReact
+	 * @returns {Promise<boolean>}  whether it landed
+	 */
+	sendClimateReact(climateReact) {
+		const device = this.device
+
+		return this.enqueue(async () => {
+			const payload = this.climateReactPayload(climateReact)
+			const log = this.platform.log
+
+			log.easyDebug(`${device.name} - Auto: sending Climate React ${climateReact.enabled
+				? `${climateReact.direction}${climateReact.stopOnly ? ' stop-only' : ''} ${climateReact.low}-${climateReact.high}`
+				: 'disabled'}`)
+
+			try {
+				await this.platform.sensiboApi.setDeviceClimateReactState(device.id, payload)
+			} catch (error) {
+				const status = error?.response?.status ?? error?.status
+
+				log.warn(`${device.name} - Auto: sending Climate React failed: ${error?.message ?? error}`)
+
+				if (climateReact.stopOnly && Number.isInteger(status) && status >= 400 && status < 500 && status !== 429) {
+					this.stopOnlyRejected = true
+				}
+
+				return false
+			}
+
+			const states = climateReact.enabled ? climateReactStates(climateReact) : null
+
+			this.reported = {
+				...this.reported,
+				climateReact: climateReact.enabled
+					? {
+							enabled: true,
+							low: climateReact.low,
+							high: climateReact.high,
+							lowState: states.lowState,
+							highState: states.highState,
+							direction: climateReact.direction
+						}
+					: {
+							...(this.reported.climateReact ?? {
+								low: null,
+								high: null,
+								lowState: null,
+								highState: null,
+								direction: null
+							}),
+							enabled: false
+						},
+				climateReactEnabled: climateReact.enabled
+			}
+
+			return true
+		})
+	}
+
+	/**
+	 * Manual COOL/HEAT (as shipped in alpha.16/17): how Sensibo's Climate React differs from what the plugin last asked
+	 * for, or null when it matches
 	 * @returns {null|string}
 	 */
 	climateReactMismatch() {
 		const smartMode = this.acState.smartMode
-		const mode = this.state.auto ? this.state.direction : this.acState.mode
-		const target = this.state.auto ? this.state.target : this.acState.targetTemperature
+		const mode = this.acState.mode
+		const target = this.acState.targetTemperature
 
 		if ((mode !== 'COOL' && mode !== 'HEAT') || target == null) {
-			return null
-		}
-
-		// The AC itself is pointed elsewhere: onRefresh re-points it, which sends Climate React too
-		if (this.state.auto && (this.acState.mode !== mode || Math.abs(this.acState.targetTemperature - target) > 0.01)) {
 			return null
 		}
 
@@ -583,8 +1302,7 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Send Climate React again when Sensibo does not have what the plugin asked for: a failed send is not retried
-	 * otherwise, and Climate React would keep cycling around an old target
+	 * Manual COOL/HEAT: send Climate React again when Sensibo does not have what the plugin asked for
 	 * @param {number} now
 	 */
 	resendClimateReactIfNeeded(now) {
@@ -626,13 +1344,13 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Sensibo kept refusing the Climate React settings: stop sending them and show in HomeKit the target Sensibo's
-	 * thresholds stand for, so HomeKit matches what the AC actually does. A new target from HomeKit tries again.
+	 * Manual COOL/HEAT: Sensibo kept refusing the Climate React settings: stop sending them and show in HomeKit the
+	 * target Sensibo's thresholds stand for, so HomeKit matches what the AC actually does
 	 * @param {string} mismatch
 	 */
 	giveUpClimateReact(mismatch) {
 		const smartMode = this.acState.smartMode
-		const mode = this.state.auto ? this.state.direction : this.acState.mode
+		const mode = this.acState.mode
 		const platform = this.platform
 		const sensiboTarget = !smartMode?.enabled || smartMode.lowTemperatureThreshold == null || smartMode.highTemperatureThreshold == null
 			? null
@@ -651,112 +1369,9 @@ export default class AutoClimateReact {
 		platform.log.warn(`${this.device.name} - Auto: Sensibo did not take Climate React for 30 minutes (${mismatch}),`
 			+ ` stopped sending it and showing its target ${target} in HomeKit`)
 
-		if (this.state.auto) {
-			this.state.target = target
-			this.save()
-		}
-
 		// update() changes the plugin's copy without sending anything, and refreshes HomeKit
 		this.acState.update({ targetTemperature: target })
 		this.device.updateHeaterCoolerTarget()
-	}
-
-	/**
-	 * The pod is back: the time it was offline does not count towards giving up on re-sends, and the drift is observed
-	 * afresh (onRefresh then points the AC from the fresh reading)
-	 * @param {number} now
-	 */
-	resumeAfterOffline(now) {
-		if (this.climateReactMismatchSince !== null) {
-			this.climateReactMismatchSince += now - this.offlineSince
-		}
-
-		this.offlineSince = null
-		this.offSince = null
-		this.samples = []
-	}
-
-	/**
-	 * Called after every state refresh from Sensibo
-	 */
-	onRefresh() {
-		const now = Date.now()
-		const acState = this.acState
-
-		// An offline pod's reading is frozen and commands to it fail: decide and send nothing until it is back
-		if (this.device.podOffline()) {
-			this.offlineSince ??= now
-
-			return
-		}
-
-		const resumed = this.offlineSince !== null
-
-		if (resumed) {
-			this.resumeAfterOffline(now)
-		}
-
-		if (acState.active) {
-			this.offSince = null
-			this.samples = []
-		} else {
-			this.offSince ??= now
-			this.samples.push({
-				time: now,
-				value: acState.currentTemperature
-			})
-			this.samples = this.samples.filter(sample => {
-				return sample.time >= now - WINDOW_MILLISECONDS
-			})
-		}
-
-		// Climate React left on when it should be off (e.g. the command to disable it failed during a Sensibo outage)
-		if (acState.smartMode?.enabled && !this.climateReactEnabled()) {
-			this.platform.log.info(`${this.device.name} - Auto: Climate React is still on in Sensibo, turning it off`)
-			this.device.stateManager.updateClimateReact()
-		}
-
-		// After the pod was offline, AUTO points the AC from the fresh reading below (with a direction to point it at:
-		// without one apply() would send off, an IR beep for nothing). That apply() sends Climate React too, so it counts
-		// as this tick's re-send and a single command goes out.
-		const reapply = resumed && this.state.active && this.state.auto && this.state.direction !== null
-
-		if (reapply) {
-			this.lastClimateReactResend = now
-		}
-
-		this.resendClimateReactIfNeeded(now)
-
-		if (!this.state.active || !this.state.auto) {
-			return
-		}
-
-		if (this.state.direction === null && this.historyPending && this.historyLookup === null
-			&& now - this.lastHistoryAttempt >= HISTORY_RETRY_MILLISECONDS) {
-			this.decideFromHistory()
-				.catch(error => {
-					this.platform.log.warn(`${this.device.name} - Auto: retrying Sensibo history failed: ${error?.message ?? error}`)
-				})
-		}
-
-		// The AC drifted from what AUTO points it at (e.g. a target migrated from an older version, or a change made
-		// outside HomeKit): point it back. After the pod was offline, point it from the fresh reading. Applied after the
-		// re-send check above, so the re-send give-up clock carries on from where it stopped.
-		if (reapply || (this.state.direction !== null
-			&& (acState.mode !== this.state.direction || Math.abs(acState.targetTemperature - this.state.target) > 0.01))) {
-			this.apply()
-		}
-
-		if (this.offSince === null) {
-			return
-		}
-
-		const slope = driftSlope(this.samples, this.offSince, now)
-		const direction = nextDirection(this.state.direction, acState.currentTemperature, slope, this.heatBelow, this.coolAbove)
-
-		if (direction !== this.state.direction) {
-			this.switchDirection(direction, slope, 'observed')
-		}
 	}
 
 }

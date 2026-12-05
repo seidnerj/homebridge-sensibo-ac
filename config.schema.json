@@ -192,9 +192,38 @@
 				"default": false,
 				"required": false
 			},
+			"armForces": {
+				"title": "Climate React As Auto: Resend Missed Commands",
+				"description": "Which commands AUTO sends again when the AC seems to have missed one. Unchecked ones are only logged",
+				"type": "object",
+				"required": false,
+				"properties": {
+					"off": {
+						"title": "Off After A Lost Stop",
+						"description": "The room keeps moving the way the AC pushed it after Sensibo reports it off",
+						"type": "boolean",
+						"default": true,
+						"required": true
+					},
+					"start": {
+						"title": "Start After A Lost Start",
+						"description": "The room makes no progress after Sensibo reports the AC on",
+						"type": "boolean",
+						"default": false,
+						"required": true
+					}
+				}
+			},
+			"sharedOutdoorUnit": {
+				"title": "Climate React As Auto: ACs Share One Outdoor Unit",
+				"description": "AUTO does not arm one AC for cooling or heating from its room estimate while another AC is armed for the opposite mode. Modes picked by hand are not limited",
+				"type": "boolean",
+				"default": false,
+				"required": false
+			},
 			"climateReactAsAuto": {
 				"title": "Climate React As Auto",
-				"description": "Implement HomeKit AUTO with Climate React instead of the AC's own auto mode: set one target (both AUTO handles show it), and the plugin picks cooling or heating from how the room drifts while the AC is off. COOL and HEAT also run through Climate React. Climate React is fully managed by the plugin (no Climate React switch). Needs COOL and HEAT; AUTO is always shown, even if listed in Modes To Exclude",
+				"description": "Implement HomeKit AUTO with Climate React instead of the AC's own auto mode: set one target (both AUTO handles show it), and the plugin picks cooling or heating from where the room settles while the AC is off. COOL and HEAT also run through Climate React. Climate React is fully managed by the plugin (no Climate React switch). Needs COOL and HEAT; AUTO is always shown, even if listed in Modes To Exclude",
 				"type": "boolean",
 				"default": false,
 				"required": false

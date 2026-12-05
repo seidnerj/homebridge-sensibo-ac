@@ -1,4 +1,4 @@
-function sensiboFormattedACState(device, state, brokenThermostat) {
+export function sensiboFormattedACState(device, state, brokenThermostat) {
 	device.log.easyDebug(`${device.name} -> sensiboFormattedACState start`)
 	// device.log.easyDebug(`${device.name} -> sensiboFormattedACState acState: ${JSON.stringify(acState, null, 4)}`)
 
@@ -30,7 +30,7 @@ function sensiboFormattedACState(device, state, brokenThermostat) {
 	return acState
 }
 
-function sensiboFormattedClimateReactState(device, state) {
+export function sensiboFormattedClimateReactState(device, state) {
 	device.log.easyDebug(`${device.name} -> sensiboFormattedClimateReactState start`)
 	// device.log.easyDebug(`${device.name} -> sensiboFormattedClimateReactState state: ${JSON.stringify(state, null, 4)}`)
 
@@ -145,6 +145,8 @@ export default (device, platform) => {
 
 		// TODO: check if this should be set earlier
 		platform.setProcessing = true
+		// Climate React as auto holds its own AC sends while the user's command waits for the debounce
+		device.autoClimateReact?.noteStateHandlerScheduled()
 
 		// Make sure device is not turning off when setting fanSpeed to 0 (AUTO)
 		// FIXME: check on issue / race condition that prevents AC turning off if the previous command was to set fan to 0% (auto)
@@ -167,10 +169,14 @@ export default (device, platform) => {
 			log.easyDebug(`${device.name} - before calling API to set new state`)
 			// log.easyDebug(JSON.stringify(sensiboNewACState, null, 4))
 
+			// Climate React as auto counts the user's commands, so its own queue neither repeats them nor sends over them
+			device.autoClimateReact?.noteStateHandlerSend(sensiboNewACState)
+
 			try {
 				// send state command to Sensibo
 				await sensiboApi.setDeviceACState(device.id, sensiboNewACState)
 			} catch (error) {
+				device.autoClimateReact?.stateHandlerSendDone()
 				// If something goes wrong, wait 1 second and then call refreshState to get the current Sensibo state for all devices and update to match
 				log.error(`${device.name} - StateHandler - ERROR setting ${prop} to ${value}`)
 				log.warn(`${device.name} - Error message: ${JSON.stringify(error, null, 4)}`)
@@ -193,6 +199,8 @@ export default (device, platform) => {
 
 				return
 			}
+
+			device.autoClimateReact?.stateHandlerSendDone()
 
 			setTimeout(() => {
 				log.easyDebug(`${device.name} - StateHandler - resetting setProcessing to false after successful API call, Prop: ${prop}`)
@@ -339,10 +347,14 @@ export default (device, platform) => {
 						// FIXME: check if sensiboFormattedClimateReactState is still required, could potentially be replaced with:
 						//        const sensiboNewClimateReactState = state.smartMode (or similar)??
 						const sensiboNewClimateReactState = sensiboFormattedClimateReactState(device, state)
+						const write = () => {
+							return sensiboApi.setDeviceClimateReactState(device.id, sensiboNewClimateReactState)
+						}
 
 						log.easyDebug(`${device.name} - StateHandler smartMode - before calling API to set new Climate React`)
 
-						await sensiboApi.setDeviceClimateReactState(device.id, sensiboNewClimateReactState)
+						// Climate React as auto: one Climate React writer per pod, its queue (rev 16 item 63c)
+						await (device.autoClimateReact ? device.autoClimateReact.enqueue(write) : write())
 					} catch (error) {
 						log.error(`${device.name} - StateHandler smartMode - Error occurred! -> Climate React state did not change`)
 						log.warn(`${device.name} - Error message: ${JSON.stringify(error, null, 4)}`)

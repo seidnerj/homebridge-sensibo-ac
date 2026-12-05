@@ -52,6 +52,14 @@ function updateClimateReact(device, enableClimateReactAutoSetup) {
 
 	log.easyDebug(`${device.name} updateClimateReact`)
 
+	// Climate React as auto: in AUTO the policy owns Climate React (rev 13 item 41b); a fan, swing or light change is
+	// written by its queue, with the policy's thresholds, at the next refresh
+	if (device.autoClimateReact?.state.active && device.autoClimateReact.state.auto) {
+		device.autoClimateReact.climateReactChanged()
+
+		return
+	}
+
 	// FIXME: check this
 	// If nothing (relevant) has changed should we skip...? Like we do in StateHandler for SET?
 
@@ -175,7 +183,7 @@ function setMode(device, mode) {
  */
 function leaveClimateReact(device) {
 	if (device.autoClimateReact?.state.active) {
-		device.autoClimateReact.setActive(false)
+		device.autoClimateReact.leave()
 		// A new object, so StateHandler's "already equal" check sees the change
 		device.state.smartMode = {
 			...device.state.smartMode,

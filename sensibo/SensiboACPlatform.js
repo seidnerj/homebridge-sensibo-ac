@@ -1,5 +1,6 @@
 import path from 'path'
 import migrateLegacyPersist from './persistMigration.js'
+import { parseArmForces } from '../homekit/AutoClimateReact.js'
 import refreshState from './refreshState.js'
 import SensiboApi from './SensiboAPI.js'
 import storage from 'node-persist'
@@ -129,6 +130,11 @@ class SensiboACPlatform {
 		this.climateReactAsAuto = config['climateReactAsAuto'] ?? false
 		// AUTO shows a 2-degree window around its target instead of the target on both handles
 		this.climateReactAutoWindow = config['climateReactAutoWindow'] ?? false
+		// AUTO's force-sends for a missed IR command: off (a lost stop) is sent, start only logged, unless set otherwise; a
+		// value of the wrong shape throws, which stops the plugin before it touches any AC
+		this.armForces = parseArmForces(config['armForces'])
+		// AUTO's rule for ACs that share one outdoor unit: no arming from an estimate against another AC's direction
+		this.sharedOutdoorUnit = config['sharedOutdoorUnit'] ?? false
 
 		// Climate React as auto: the plugin owns Climate React, so it is always set up and never user-facing
 		if (this.climateReactAsAuto) {
@@ -189,6 +195,8 @@ class SensiboACPlatform {
 			brokenThermostat: this.brokenThermostat,
 			carbonDioxideAlertThreshold: this.carbonDioxideAlertThreshold,
 			climateReactAsAuto: this.climateReactAsAuto,
+			armForces: this.armForces,
+			sharedOutdoorUnit: this.sharedOutdoorUnit,
 			climateReactSwitchInAccessory: this.climateReactSwitchInAccessory,
 			devicesToExclude: this.devicesToExclude,
 			disableAirConditioner: this.disableAirConditioner,

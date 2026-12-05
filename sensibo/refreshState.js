@@ -89,6 +89,13 @@ async function repeatClimateReactAction(platform, airConditioner, device) {
 	// WARNING: repeats that are far apart can override a change the user makes in between
 	for (let i = 0; i < platform.commandRepeatCount; i++) {
 		setTimeout(() => {
+			// Climate React as auto: a repeat that would turn the AC to something AUTO no longer wants is dropped
+			if (airConditioner.autoClimateReact && !airConditioner.autoClimateReact.repeatAllowed(resultingState)) {
+				log.easyDebug(`Repeat Climate React Action for ${airConditioner.name}: AUTO wants the AC otherwise now, skipping.`)
+
+				return
+			}
+
 			// Setting the special '_' property replaces the whole state and sends it to Sensibo (see StateHandler)
 			airConditioner.state._ = resultingState
 		}, platform.commandRepeatDelayMilliseconds * i)
@@ -215,6 +222,9 @@ async function refreshAllDevices(platform) {
 	const pending = []
 	// Needs to be here outside the forEach loop so that each location is only stored once
 	const occupancySensorHandledLocations = []
+	// Climate React as auto runs in two passes: every pod's report first, then each pod's decision, so a pod's
+	// neighbors on the outdoor unit are current when it decides
+	const autoPods = []
 
 	platform.devices.forEach(device => {
 		log.easyDebug(`refreshState refreshAllDevices - in forEach ${device.room?.name} (${device.id})`)
@@ -234,11 +244,17 @@ async function refreshAllDevices(platform) {
 					// Update AC state, note: updateHomeKit gets called within StateHandler.js, e.g. GET when prop === 'update'
 					accessory.state.update(airConditionerStateFromRefresh(platform, accessory, device))
 
-					// Climate React as auto watches the room drift, but only from refreshes that were applied: update()
-					// skips them while a command is being sent
-					if (!platform.setProcessing) {
-						accessory.autoClimateReact?.onRefresh()
+					// Climate React as auto decides from the raw response, but not while a command is being sent: the
+					// refresh is skipped then (rev 16 item 63a)
+					if (accessory.autoClimateReact && !platform.setProcessing) {
+						try {
+							accessory.autoClimateReact.observe(device)
+							autoPods.push([accessory, device])
+						} catch (error) {
+							log.warn(`${accessory.name} - Auto: reading the refresh failed: ${error?.message ?? error}`)
+						}
 					}
+
 					pending.push(repeatClimateReactAction(platform, accessory, device)
 						.then(lastStateRefresh => {
 							if (lastStateRefresh) {
@@ -318,6 +334,16 @@ async function refreshAllDevices(platform) {
 			})
 		}
 	})
+
+	platform.autoPass = (platform.autoPass ?? 0) + 1
+
+	for (const [accessory, device] of autoPods) {
+		try {
+			pending.push(accessory.autoClimateReact.onRefresh(device, platform.autoPass))
+		} catch (error) {
+			log.warn(`${accessory.name} - Auto: deciding failed: ${error?.message ?? error}`)
+		}
+	}
 
 	// NOTE: these must be awaited: an unawaited rejection (e.g. a 504 from getDeviceEvents) becomes an
 	//       UnhandledPromiseRejection that crashes the child bridge
