@@ -1,8 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-	currentEstimate, initialMemory, legacyDirection, migrateMemory, startAllowed, step
+	climateReactMatches, climateReactStates, currentEstimate, initialMemory, legacyDirection, migrateMemory, startAllowed, step
 } from '../homekit/autoPolicy.js'
+import { climateReactThresholds } from '../homekit/climateReactThresholds.js'
 
 const MINUTE = 60 * 1000
 const HOUR = 60 * MINUTE
@@ -52,11 +53,47 @@ function observation(time, overrides) {
 			on: false,
 			mode: 'COOL',
 			climateReact: null,
-			// Enabled whenever a setup is reported, unless a test says otherwise (a foreign setup reports null)
-			climateReactEnabled: !!overrides.reported?.climateReact,
+			// As the setup says, unless a test says otherwise (a setup the caller cannot read reports null)
+			climateReactEnabled: !!overrides.reported?.climateReact?.enabled,
 			...overrides.reported
 		}
 	}
+}
+
+/**
+ * The setup Sensibo holds once a wanted Climate React lands (rev 15 item 54b)
+ * @param {import('../homekit/autoPolicy.js').WantedClimateReact} wanted
+ * @returns {import('../homekit/autoPolicy.js').ClimateReactSetup}
+ */
+function held(wanted) {
+	return {
+		enabled: wanted.enabled,
+		low: wanted.low,
+		high: wanted.high,
+		...climateReactStates(wanted),
+		direction: wanted.direction
+	}
+}
+
+/**
+ * The setup Sensibo holds for ARMED(direction) at `target` (stop-only while the gap blocks it)
+ * @param {'COOL'|'HEAT'} direction
+ * @param {number} target
+ * @param {boolean} stopOnly
+ * @returns {import('../homekit/autoPolicy.js').ClimateReactSetup}
+ */
+function armedSetup(direction, target, stopOnly) {
+	const {
+		low, high
+	} = climateReactThresholds(direction, target, settings.thresholds)
+
+	return held({
+		enabled: true,
+		direction,
+		stopOnly,
+		low,
+		high
+	})
 }
 
 /**
@@ -386,12 +423,7 @@ test('rule 2: a user transition with a fresh estimate follows it at once', () =>
 		assert.equal(result.wanted.climateReact.direction, 'HEAT')
 		assert.equal(step(result.memory, observation(NOW + READING, {
 			room: 24,
-			reported: {
-				climateReact: {
-					direction: 'HEAT',
-					stopOnly: false
-				}
-			}
+			reported: { climateReact: held(result.wanted.climateReact) }
 		}), settings, NOW + READING).wanted.ac.mode, 'HEAT')
 	}
 
@@ -518,13 +550,18 @@ function inRun(overrides, memory) {
 	})
 }
 
+// The RUN's Climate React for COOL at target 25: stop-only, stopping at the center
+const runCool = held({
+	enabled: true,
+	direction: 'COOL',
+	stopOnly: true,
+	low: 25,
+	high: 25
+})
 const runningCool = {
 	on: true,
 	mode: 'COOL',
-	climateReact: {
-		direction: 'COOL',
-		stopOnly: true
-	}
+	climateReact: runCool
 }
 
 test('rule 3: a RUN that reaches the center ends without a cooldown and holds d for an hour', () => {
@@ -911,14 +948,21 @@ test('rule 7: off by default; with shortTermRun a RUN writes its Climate React f
 	})
 	assert.equal(opened.wanted.ac.on, false)
 
-	const landed = step(opened.memory, observation(NOW + READING, {
+	// Rev 15 item 54b: landed means Sensibo holds that setup, thresholds included; the right shape at other thresholds
+	// has not landed
+	assert.equal(step(opened.memory, observation(NOW + READING, {
 		room: 27.5,
 		reported: {
 			climateReact: {
-				direction: 'COOL',
-				stopOnly: true
+				...runCool,
+				low: 24
 			}
 		}
+	}), short, NOW + READING).memory.run.landedAt, null)
+
+	const landed = step(opened.memory, observation(NOW + READING, {
+		room: 27.5,
+		reported: { climateReact: held(opened.wanted.climateReact) }
 	}), short, NOW + READING)
 
 	assert.deepEqual(landed.wanted.ac, {
@@ -953,10 +997,8 @@ test('rule 7: the gap, a cooldown, another pod heating and a COOL decision each 
 			otherPods: [{
 				on: false,
 				mode: 'HEAT',
-				climateReact: {
-					direction: 'HEAT',
-					stopOnly: false
-				}
+				climateReact: armedSetup('HEAT', 25, false),
+				armed: null
 			}]
 		}],
 		[overheated(base), { readingTime: NOW - 6 * MINUTE }]
@@ -1033,10 +1075,7 @@ test('rule 9: UNDECIDED takes a fresh estimate at once, UNSURE its lean, and wit
  */
 function setUpFor(direction, overrides) {
 	return {
-		climateReact: {
-			direction,
-			stopOnly: false
-		},
+		climateReact: armedSetup(direction, 25, false),
 		...overrides
 	}
 }
@@ -1051,9 +1090,10 @@ test('the gap: no start in one mode within an hour of a run in the other ending,
 		}
 	})
 	const cool = setUpFor('COOL', {})
+	// While the gap blocks COOL, Sensibo holds the stop-only setup the plugin wrote (rev 7 item 1)
 	const blocked = step(memory, observation(NOW, {
 		room: 26,
-		reported: cool
+		reported: { climateReact: armedSetup('COOL', 25, true) }
 	}), settings, NOW)
 
 	assert.equal(blocked.wanted.ac.on, false)
@@ -1336,12 +1376,12 @@ test('ARMED: on past start, off past stop, as Sensibo reports in between, and an
 		mode: 'HEAT'
 	})
 
-	// Rev 13 item 35: no start until Sensibo reports Climate React set up for d; a stale COOL setup or a foreign one
-	// (reported as null) is not
+	// Rev 13 item 35: no start until Sensibo reports Climate React set up for d; none, a disabled one, a stale COOL setup,
+	// or HEAT at the old target's thresholds (rev 15 item 54b) is not
 	for (const climateReact of [null, {
-		direction: 'COOL',
-		stopOnly: false
-	}]) {
+		...armedSetup('HEAT', 25, false),
+		enabled: false
+	}, armedSetup('COOL', 25, false), armedSetup('HEAT', 26, false)]) {
 		const waiting = step(memory, observation(NOW, {
 			room: 24.9,
 			reported: { climateReact }
@@ -1354,84 +1394,25 @@ test('ARMED: on past start, off past stop, as Sensibo reports in between, and an
 		}))
 	}
 
-	// Rev 13 item 40, behind sharedOutdoorUnit (rev 14 item 43): no start in HEAT, and Climate React stop-only, while
-	// another pod cools; rev 14 item 43 waits until it has cooled for 10 minutes
+	// Rev 15 item 49 replaces rev 14 item 43's stop-only rewrite: another pod cooling holds no start, whatever the flag
 	const cooling = [{
 		on: true,
 		mode: 'COOL',
-		climateReact: null
+		climateReact: armedSetup('COOL', 25, false),
+		armed: 'COOL'
 	}]
-	const coolingFor = since => {
-		return {
-			...memory,
-			othersOnSince: {
-				COOL: since,
-				HEAT: null
-			}
-		}
-	}
-	const outdoor = step(coolingFor(NOW - 10 * MINUTE), observation(NOW, {
-		room: 24.9,
-		otherPods: cooling,
-		reported: setUpFor('HEAT', {})
-	}), shared, NOW)
 
-	assert.equal(outdoor.wanted.ac.on, false)
-	assert.equal(outdoor.wanted.climateReact.stopOnly, true)
-	assert.ok(outdoor.events.some(event => {
-		return event.type === 'outdoor'
-	}))
-
-	// Rev 14 item 43: a neighbor that started cooling 9 minutes ago (or just now) holds nothing yet
-	for (const since of [NOW - 9 * MINUTE, null]) {
-		const early = step(coolingFor(since), observation(NOW, {
+	for (const each of [settings, shared]) {
+		const busy = step(memory, observation(NOW, {
 			room: 24.9,
 			otherPods: cooling,
 			reported: setUpFor('HEAT', {})
-		}), shared, NOW)
+		}), each, NOW)
 
-		assert.equal(early.wanted.ac.on, true, String(since))
-		assert.equal(early.wanted.climateReact.stopOnly, false)
-		assert.equal(early.memory.othersOnSince.COOL, since ?? NOW)
+		assert.equal(busy.wanted.ac.on, true)
+		assert.equal(busy.wanted.climateReact.stopOnly, false)
 	}
 
-	// Rev 14 item 43: a room 1 °C past where COOL stops (24) is exempt: the lost-stop recovery wins
-	const exempt = step(coolingFor(NOW - HOUR), observation(NOW, {
-		room: 22.9,
-		otherPods: cooling,
-		reported: setUpFor('HEAT', {})
-	}), shared, NOW)
-
-	assert.equal(exempt.wanted.ac.on, true)
-	assert.equal(exempt.wanted.climateReact.stopOnly, false)
-	assert.equal(step(coolingFor(NOW - HOUR), observation(NOW, {
-		room: 23,
-		otherPods: cooling,
-		reported: setUpFor('HEAT', {})
-	}), shared, NOW).wanted.ac.on, false)
-
-	// The neighbor stopping clears the clock
-	assert.equal(step(coolingFor(NOW - HOUR), observation(NOW, { room: 25.5 }), shared, NOW).memory.othersOnSince.COOL, null)
-
-	// Running already is not a start; without the shared outdoor unit setting (the alpha.18 default) the other pod does
-	// not matter
-	assert.equal(step(coolingFor(NOW - HOUR), observation(NOW, {
-		room: 24.9,
-		otherPods: cooling,
-		reported: setUpFor('HEAT', {
-			on: true,
-			mode: 'HEAT'
-		})
-	}), shared, NOW).wanted.ac.on, true)
-
-	const separate = step(coolingFor(NOW - HOUR), observation(NOW, {
-		room: 24.9,
-		otherPods: cooling,
-		reported: setUpFor('HEAT', {})
-	}), settings, NOW)
-
-	assert.equal(separate.wanted.ac.on, true)
-	assert.equal(separate.wanted.climateReact.stopOnly, false)
 	assert.equal(at(26.1, {
 		on: true,
 		mode: 'HEAT'
@@ -2042,4 +2023,578 @@ test('no plugin start or stop when Sensibo changed the AC after the reading (Cli
 		on: true,
 		mode: 'HEAT'
 	})
+})
+
+/**
+ * AC-off readings before NOW, one every 90 s, the last READING before NOW: `count` of them along `value(i)` (i = 1 is
+ * the latest)
+ * @param {number} count
+ * @param {(i: number) => number} value
+ * @returns {{time: number, value: number, on: boolean}[]}
+ */
+function offReadings(count, value) {
+	return Array.from({ length: count }, (_, index) => {
+		const i = count - index
+
+		return {
+			time: NOW - i * READING,
+			value: value(i),
+			on: false
+		}
+	})
+}
+
+/**
+ * ARMED(HEAT) three hours after a HEAT run, target lowered to 22: the AC off since, the stretch's closest and farthest
+ * 15 minute means given, the room at `current` for the last 9 minutes, a COOL estimate (tau 3 h over-reads a slow room)
+ * and COOL sustained for 40 minutes
+ * @param {number} current
+ * @param {{low: number, high: number}} stretch
+ * @param {Object} overrides
+ * @returns {Object}
+ */
+function afterHeat(current, stretch, overrides) {
+	const offSince = overrides.offSince ?? NOW - 3 * HOUR
+
+	return memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		lastRan: {
+			COOL: null,
+			HEAT: offSince - READING
+		},
+		offSince,
+		offStretch: {
+			since: offSince,
+			bucket: null,
+			...stretch
+		},
+		readings: offReadings(6, () => {
+			return current
+		}),
+		estimates: [estimate(28, 0.3, NOW - 5 * MINUTE)],
+		pending: {
+			decision: 'COOL',
+			since: NOW - 40 * MINUTE,
+			last: NOW - READING,
+			stretch: offSince,
+			stretches: 1
+		},
+		lastStep: NOW - READING,
+		...overrides
+	})
+}
+
+test('rev 15 item 46: within 12 h of a HEAT run, rule 5 arms COOL only once the room rose 0.2 °C or sat flat for 2 h', () => {
+	/**
+	 * @param {Object} memory
+	 * @param {number} room
+	 * @returns {Object}
+	 */
+	const at = (memory, room) => {
+		return step(memory, observation(NOW, {
+			target: 22,
+			room
+		}), settings, NOW)
+	}
+	// Still falling from the run: the COOL estimate is the slow room's over-read
+	const falling = at(afterHeat(24.4, {
+		low: 24.4,
+		high: 25.4
+	}, {}), 24.4)
+
+	assert.equal(falling.memory.phase, 'ARMED')
+	assert.equal(falling.memory.direction, 'HEAT', JSON.stringify(falling.events))
+	assert.ok(falling.events.some(event => {
+		return event.type === 'memory'
+	}))
+
+	// Rising 0.3 °C past the stretch's lowest point: the room wants COOL
+	const rising = at(afterHeat(24.7, {
+		low: 24.4,
+		high: 25.4
+	}, {}), 24.7)
+
+	assert.equal(rising.memory.direction, 'COOL', JSON.stringify(rising.events))
+	// 0.1 °C is not enough
+	assert.equal(at(afterHeat(24.5, {
+		low: 24.4,
+		high: 25.4
+	}, {}), 24.5).memory.direction, 'HEAT')
+
+	// Flat within 0.2 °C over the whole 3 h stretch
+	assert.equal(at(afterHeat(24.45, {
+		low: 24.35,
+		high: 24.5
+	}, {}), 24.45).memory.direction, 'COOL')
+
+	// Flat, but off only an hour
+	assert.equal(at(afterHeat(24.45, {
+		low: 24.35,
+		high: 24.5
+	}, { offSince: NOW - HOUR }), 24.45).memory.direction, 'HEAT')
+
+	// The HEAT run more than 12 h ago: no memory
+	assert.equal(at(afterHeat(24.4, {
+		low: 24.4,
+		high: 25.4
+	}, {
+		lastRan: {
+			COOL: null,
+			HEAT: NOW - 13 * HOUR
+		}
+	}), 24.4).memory.direction, 'COOL')
+
+	// Rule 8 the same way: REST stays REST while the room still falls
+	assert.equal(at(afterHeat(24.4, {
+		low: 24.4,
+		high: 25.4
+	}, {
+		phase: 'REST',
+		direction: null
+	}), 24.4).memory.phase, 'REST')
+
+	// The mirror for summer: within 12 h of a COOL run, a room still rising does not arm HEAT
+	const summer = step(afterHeat(24.6, {
+		low: 23.6,
+		high: 24.6
+	}, {
+		direction: 'COOL',
+		lastRan: {
+			COOL: NOW - 3 * HOUR,
+			HEAT: null
+		},
+		estimates: [estimate(20, 0.3, NOW - 5 * MINUTE)],
+		pending: {
+			decision: 'HEAT',
+			since: NOW - 40 * MINUTE,
+			last: NOW - READING,
+			stretch: NOW - 3 * HOUR,
+			stretches: 1
+		}
+	}), observation(NOW, {
+		target: 25,
+		room: 24.6
+	}), settings, NOW)
+
+	assert.equal(summer.memory.direction, 'COOL', JSON.stringify(summer.events))
+})
+
+test('rev 15 item 46: within 12 h of a HEAT run, a user transition never arms COOL', () => {
+	/**
+	 * @param {Object} memory
+	 * @returns {Object}
+	 */
+	const user = memory => {
+		return step(memory, observation(NOW, {
+			target: 22,
+			room: 24.4,
+			userTransition: true
+		}), settings, NOW)
+	}
+	const fallingFrom = {
+		low: 24.4,
+		high: 25.4
+	}
+	// From the estimate: ARMED(HEAT) keeps HEAT
+	const kept = user(afterHeat(24.4, fallingFrom, {}))
+
+	assert.equal(kept.memory.phase, 'ARMED')
+	assert.equal(kept.memory.direction, 'HEAT')
+	assert.deepEqual(kept.memory.license, {
+		mode: 'HEAT',
+		since: NOW
+	})
+	assert.ok(kept.events.some(event => {
+		return event.type === 'memory'
+	}))
+
+	// From REST, the estimate or an UNSURE lean toward COOL rests
+	assert.equal(user(afterHeat(24.4, fallingFrom, {
+		phase: 'REST',
+		direction: null
+	})).memory.phase, 'REST')
+
+	const unsure = user(afterHeat(24.4, fallingFrom, {
+		phase: 'UNDECIDED',
+		direction: null,
+		estimates: [estimate(23, 1, NOW - 5 * MINUTE)]
+	}))
+
+	assert.equal(unsure.memory.phase, 'REST', JSON.stringify(unsure.events))
+
+	// From the room's position: the room guard's reversal (2 °C/h up, 2.5 °C above the target) is held too
+	const rising = {
+		estimates: [],
+		readings: offReadings(19, i => {
+			return 24.5 - 2 * i * READING / HOUR
+		})
+	}
+
+	assert.equal(user(afterHeat(24.5, fallingFrom, rising)).memory.direction, 'HEAT')
+	// Without the HEAT run it reverses
+	assert.equal(user(afterHeat(24.5, fallingFrom, {
+		...rising,
+		lastRan: {
+			COOL: null,
+			HEAT: null
+		}
+	})).memory.direction, 'COOL')
+})
+
+test('rev 15 item 47: the room guard does not read 0.1 °C noise as moving, and needs 8 readings over 12 minutes', () => {
+	/**
+	 * REST at target 25 with the room at 27 after these readings
+	 * @param {{time: number, value: number, on: boolean}[]} readings
+	 * @param {number} room
+	 * @returns {Object}
+	 */
+	const rest = (readings, room) => {
+		return step(memoryWith({
+			phase: 'REST',
+			offSince: NOW - 2 * HOUR,
+			readings
+		}), observation(NOW, { room }), settings, NOW).memory
+	}
+	// Flat at 26.95 with the pod's quantization: a 15 minute slope of 0.4 °C/h (rev 14 flipped on it), shrunk to 0
+	const noise = [26.9, 26.9, 27.0, 26.9, 26.9, 27.0, 26.9, 27.0, 27.0, 27.0]
+
+	assert.equal(rest(offReadings(noise.length, i => {
+		return noise[noise.length - i]
+	}), 27).phase, 'REST')
+	// A real rise of 2 °C/h over 30 minutes
+	assert.deepEqual([rest(offReadings(19, i => {
+		return 27 - 2 * i * READING / HOUR
+	}), 27).phase, rest(offReadings(19, i => {
+		return 27 - 2 * i * READING / HOUR
+	}), 27).direction], ['ARMED', 'COOL'])
+
+	// 3 °C/h: 8 readings (10.5 minutes) are not enough, 9 (12 minutes) are
+	assert.equal(rest(offReadings(7, i => {
+		return 27 - 3 * i * READING / HOUR
+	}), 27).phase, 'REST')
+	assert.equal(rest(offReadings(8, i => {
+		return 27 - 3 * i * READING / HOUR
+	}), 27).direction, 'COOL')
+})
+
+test('rev 15 item 48: with a stale Climate React setup in Sensibo, ARMED leaves the AC as reported, but switches off the opposite mode', () => {
+	const memory = memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT'
+	})
+	/**
+	 * Target lowered from 25 to 23 while Sensibo still holds HEAT at 25 (start 25, stop 26)
+	 * @param {number} room
+	 * @param {Object} reported
+	 * @returns {Object}
+	 */
+	const at = (room, reported) => {
+		return step(memory, observation(NOW, {
+			target: 23,
+			room,
+			reported: {
+				climateReact: armedSetup('HEAT', 25, false),
+				...reported
+			}
+		}), settings, NOW)
+	}
+	// Past the new start (23): no plugin start; past the new stop (24) while running: no plugin stop
+	const cold = at(22.5, {})
+
+	assert.deepEqual(cold.wanted.ac, {
+		on: false,
+		mode: null
+	})
+	assert.ok(cold.events.some(event => {
+		return event.type === 'wait'
+	}))
+	assert.equal(cold.wanted.climateReact.low, 23)
+	assert.deepEqual(at(24.5, {
+		on: true,
+		mode: 'HEAT'
+	}).wanted.ac, {
+		on: true,
+		mode: 'HEAT'
+	})
+	// A COOL run is still switched off
+	assert.deepEqual(at(24.5, {
+		on: true,
+		mode: 'COOL'
+	}).wanted.ac, {
+		on: false,
+		mode: null
+	})
+	// Once the new setup lands, the thresholds act again
+	assert.equal(at(22.5, { climateReact: armedSetup('HEAT', 23, false) }).wanted.ac.on, true)
+	assert.equal(at(24.5, {
+		on: true,
+		mode: 'HEAT',
+		climateReact: armedSetup('HEAT', 23, false)
+	}).wanted.ac.on, false)
+})
+
+test('rev 15 item 48: REST and the Active off latch retry a Climate React disable every refresh', () => {
+	const everyRefresh = (memory, overrides) => {
+		return step(memoryWith(memory), observation(NOW, overrides), settings, NOW).wanted.climateReactEveryRefresh
+	}
+
+	assert.equal(everyRefresh({ phase: 'REST' }, {}), true)
+	assert.equal(everyRefresh({
+		phase: 'ARMED',
+		direction: 'HEAT'
+	}, {}), false)
+	assert.equal(everyRefresh({
+		phase: 'HELD',
+		direction: 'HEAT',
+		heldUntil: NOW + HOUR
+	}, {}), false)
+	assert.equal(everyRefresh({ lastActive: true }, {
+		active: false,
+		reported: {
+			on: true,
+			mode: 'HEAT',
+			climateReact: armedSetup('HEAT', 25, false)
+		}
+	}), true)
+	// Not active and nothing latched
+	assert.equal(everyRefresh({ lastActive: false }, { active: false }), false)
+	assert.equal(everyRefresh({}, {
+		auto: false,
+		manualMode: 'HEAT'
+	}), false)
+})
+
+test('rev 15 item 50: after 6 minutes waiting for Climate React, a disabled one lets the start go ahead, with one warning', () => {
+	const memory = memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT'
+	})
+	const waited = run(memory, NOW, NOW + 9 * MINUTE, () => {
+		return { room: 24.9 }
+	}, settings)
+	const on = waited.history.map(entry => {
+		return entry.wanted.ac.on
+	})
+	const warnings = waited.history.filter(entry => {
+		return entry.events.some(event => {
+			return event.type === 'warning'
+		})
+	}).map(entry => {
+		return (entry.time - NOW) / MINUTE
+	})
+
+	assert.deepEqual(on, [false, false, false, false, true, true, true])
+	assert.deepEqual(warnings, [6])
+
+	// A foreign setup Sensibo reports enabled never lets it start (rev 15 item 48)
+	assert.ok(run(memory, NOW, NOW + 12 * MINUTE, () => {
+		return {
+			room: 24.9,
+			reported: { climateReact: armedSetup('COOL', 25, false) }
+		}
+	}, settings).history.every(entry => {
+		return !entry.wanted.ac.on
+	}))
+
+	// The room leaving the start line ends the wait: the clock starts again
+	const left = run(memory, NOW, NOW + 9 * MINUTE, time => {
+		return { room: time === NOW + 3 * MINUTE ? 25.5 : 24.9 }
+	}, settings)
+
+	assert.equal(left.history[4].wanted.ac.on, false)
+	assert.equal(left.history[6].wanted.ac.on, false)
+})
+
+test('rev 15 item 49: with sharedOutdoorUnit, an estimate never arms against a direction another pod is armed in', () => {
+	const heating = [{
+		on: false,
+		mode: 'HEAT',
+		climateReact: armedSetup('HEAT', 25, false),
+		armed: null
+	}]
+	// Armed earlier in this pass, its Climate React not written yet
+	const armedThisPass = [{
+		on: false,
+		mode: 'COOL',
+		climateReact: null,
+		armed: 'HEAT'
+	}]
+	const cool = [estimate(28, 0.3, NOW - 5 * MINUTE)]
+	const sustainedCool = {
+		decision: 'COOL',
+		since: NOW - 40 * MINUTE,
+		last: NOW - READING,
+		stretch: null,
+		stretches: 0
+	}
+	/**
+	 * @param {Object} memory
+	 * @param {Object} overrides
+	 * @param {Object} options
+	 * @returns {Object}
+	 */
+	const at = (memory, overrides, options) => {
+		return step(memoryWith({
+			estimates: cool,
+			...memory
+		}), observation(NOW, {
+			room: 26,
+			...overrides
+		}), options, NOW)
+	}
+
+	for (const otherPods of [heating, armedThisPass]) {
+		// Rule 2
+		const user = at({}, {
+			userTransition: true,
+			otherPods
+		}, shared)
+
+		assert.equal(user.memory.phase, 'REST', JSON.stringify(otherPods))
+		assert.ok(user.events.some(event => {
+			return event.type === 'group'
+		}))
+		// Rule 9
+		assert.equal(at({}, { otherPods }, shared).memory.phase, 'REST')
+		// Rule 5: rests instead
+		assert.equal(at({
+			phase: 'ARMED',
+			direction: 'HEAT',
+			pending: sustainedCool
+		}, { otherPods }, shared).memory.phase, 'REST')
+		// Rule 8: stays
+		assert.equal(at({
+			phase: 'REST',
+			pending: sustainedCool
+		}, { otherPods }, shared).memory.phase, 'REST')
+		// The flag off (the alpha.18 default): not gated
+		assert.equal(at({}, { otherPods }, settings).memory.direction, 'COOL')
+	}
+
+	// A neighbor armed the same way, or one whose setup only stops the AC, does not gate
+	for (const otherPods of [[{
+		...heating[0],
+		climateReact: armedSetup('COOL', 25, false)
+	}], [{
+		...heating[0],
+		climateReact: armedSetup('HEAT', 25, true)
+	}]]) {
+		assert.equal(at({}, { otherPods }, shared).memory.direction, 'COOL', JSON.stringify(otherPods))
+	}
+
+	// A mode the user picked is not gated, nor is the room guard
+	assert.equal(at({}, {
+		auto: false,
+		manualMode: 'COOL',
+		otherPods: heating
+	}, shared).memory.direction, 'COOL')
+	assert.equal(at({
+		phase: 'REST',
+		estimates: [],
+		offSince: NOW - 2 * HOUR,
+		readings: offReadings(19, i => {
+			return 27.5 - 2 * i * READING / HOUR
+		})
+	}, {
+		room: 27.5,
+		otherPods: heating
+	}, shared).memory.direction, 'COOL')
+})
+
+test('rev 15 item 51: migration drops an Active off latch saved more than 5 minutes ago', () => {
+	const saved = lastStep => {
+		return migrateMemory({
+			...initialMemory(null),
+			offLatch: true,
+			lastStep
+		}, null, NOW).offLatch
+	}
+
+	assert.equal(saved(NOW - MINUTE), true)
+	assert.equal(saved(NOW - 6 * MINUTE), false)
+	assert.equal(saved(null), false)
+})
+
+test('rev 15 item 52: a short run in the armed direction keeps the hour gap', () => {
+	const ended = step(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		lastStep: NOW - READING,
+		acRun: {
+			mode: 'HEAT',
+			started: NOW - 4 * MINUTE,
+			since: NOW - 4 * MINUTE,
+			startTemperature: 24.5,
+			low: 24.5,
+			high: 25,
+			nextCheck: NOW + HOUR,
+			starvedSeen: false
+		}
+	}), observation(NOW, { room: 25 }), settings, NOW).memory
+
+	assert.equal(ended.runGap.HEAT, HOUR)
+	assert.equal(startAllowed(ended, 'COOL', observation(NOW, {}).reported, NOW + 30 * MINUTE), false)
+})
+
+test('rev 15 item 54b: climateReactMatches compares thresholds within 0.05 °C (0.3 °C on Fahrenheit ACs) and the states', () => {
+	const wanted = {
+		enabled: true,
+		direction: 'HEAT',
+		stopOnly: false,
+		low: 25,
+		high: 26
+	}
+	const setup = held(wanted)
+
+	assert.equal(climateReactMatches(setup, wanted, false), true)
+	assert.equal(climateReactMatches({
+		...setup,
+		low: 25.05
+	}, wanted, false), true)
+	assert.equal(climateReactMatches({
+		...setup,
+		low: 25.06
+	}, wanted, false), false)
+	assert.equal(climateReactMatches({
+		...setup,
+		high: 26.3
+	}, wanted, true), true)
+	assert.equal(climateReactMatches({
+		...setup,
+		high: 26.4
+	}, wanted, true), false)
+	// Disabled, stop-only, the other direction, or none
+	assert.equal(climateReactMatches({
+		...setup,
+		enabled: false
+	}, wanted, false), false)
+	assert.equal(climateReactMatches(held({
+		...wanted,
+		stopOnly: true
+	}), wanted, false), false)
+	assert.equal(climateReactMatches({
+		...setup,
+		lowState: {
+			on: true,
+			mode: 'COOL'
+		}
+	}, wanted, false), false)
+	assert.equal(climateReactMatches(null, wanted, false), false)
+
+	// A wanted disable matches anything disabled
+	const disabled = {
+		enabled: false,
+		direction: null,
+		stopOnly: false,
+		low: null,
+		high: null
+	}
+
+	assert.equal(climateReactMatches(null, disabled, false), true)
+	assert.equal(climateReactMatches({
+		...setup,
+		enabled: false
+	}, disabled, false), true)
+	assert.equal(climateReactMatches(setup, disabled, false), false)
 })

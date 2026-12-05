@@ -20,14 +20,26 @@ const HOUR = 60 * MINUTE
 const SUSTAIN_MILLISECONDS = 30 * MINUTE
 // No start in one mode this soon after a run in the other ended, unless the user did something since
 const GAP_MILLISECONDS = 60 * MINUTE
-// A run shorter than SHORT_RUN_MILLISECONDS opens only a SHORT_GAP_MILLISECONDS gap (an app blip is not an hour without
-// heat)
+// A run against the armed direction shorter than SHORT_RUN_MILLISECONDS opens only a SHORT_GAP_MILLISECONDS gap (an app
+// blip is not an hour without heat)
 const SHORT_RUN_MILLISECONDS = 10 * MINUTE
 const SHORT_GAP_MILLISECONDS = 15 * MINUTE
-// sharedOutdoorUnit: another pod must have run the opposite mode this long before it holds this one's starts, and a room
-// this far (°C) past the opposite mode's stop is exempt
-const OUTDOOR_DEBOUNCE_MILLISECONDS = 10 * MINUTE
-const OUTDOOR_EXEMPT = 1
+// Opposite-mode memory: within this long of the AC running in one mode, AUTO arms the other mode from an estimate only
+// once the room moved OPPOSITE_MOVED (°C) further from the target on that side over the current AC-off stretch, or the
+// stretch lasted OPPOSITE_FLAT_MILLISECONDS with the room within OPPOSITE_FLAT (°C) (tau 3 h over-reads a slow room that
+// is still falling or rising from its last run)
+const OPPOSITE_MEMORY_MILLISECONDS = 12 * HOUR
+const OPPOSITE_MOVED = 0.2
+const OPPOSITE_FLAT = 0.2
+const OPPOSITE_FLAT_MILLISECONDS = 2 * HOUR
+// The AC-off stretch is followed as means of this long, and the room now is the mean of this long of readings
+const OFF_BUCKET_MILLISECONDS = 15 * MINUTE
+const OFF_CURRENT_MILLISECONDS = 10 * MINUTE
+// Waiting this long for Climate React to be reported for d, the start goes ahead if Sensibo reports it disabled
+const CLIMATE_REACT_WAIT_MILLISECONDS = 6 * MINUTE
+// A Climate React setup Sensibo reports matches the wanted one when its thresholds are this close (°C)
+const MATCH_CELSIUS = 0.05
+const MATCH_FAHRENHEIT = 0.3
 const HELD_MILLISECONDS = 60 * MINUTE
 // RUN: its longest, the progress it must make, when the start is sent once more, how long Climate React may take to
 // land in Sensibo, and how long no run in the same direction follows an abort or the cap
@@ -38,9 +50,17 @@ const RUN_LAND_MILLISECONDS = 6 * MINUTE
 const RUN_COOLDOWN_MILLISECONDS = 2 * HOUR
 // °C toward the target a run (or an ARMED start) must make
 const PROGRESS = 0.3
-// The room is moving away from a temperature when its slope over this window points away by more than MOVING_AWAY
+// The room's slope before a RUN is read over this window
 const SLOPE_MILLISECONDS = 15 * MINUTE
+// The room is moving away from a temperature when its slope points away by more than MOVING_AWAY (°C/h)
 const MOVING_AWAY = 0.2
+// The room guard's slope: AC-off readings over this window, at least GUARD_MIN_READINGS of them spanning at least
+// GUARD_MIN_SPAN_MILLISECONDS, shrunk toward zero by GUARD_SHRINK / (span hours * sqrt(n)) (3.5 standard errors of 0.1 °C
+// readings), so quantization noise does not read as moving
+const GUARD_WINDOW_MILLISECONDS = 30 * MINUTE
+const GUARD_MIN_READINGS = 8
+const GUARD_MIN_SPAN_MILLISECONDS = 12 * MINUTE
+const GUARD_SHRINK = 3.5 * 0.1
 // The alpha.14 room rule: drift over 30 minutes with the AC off, starting 5 minutes after it stopped, 0.4 °C/h or more
 const DRIFT_MILLISECONDS = 30 * MINUTE
 const DRIFT_SETTLE_MILLISECONDS = 5 * MINUTE
@@ -90,16 +110,24 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @typedef {import('./baseTemperature.js').BaseEstimate} BaseEstimate
  * @typedef {import('./baseTemperature.js').Sample} Sample
  *
- * @typedef {Object} ClimateReactShape  what a Climate React setup is for, as the caller reads it from Sensibo; the
- *   caller reports it only when the thresholds match what the plugin builds for it
- * @property {Direction} direction  the mode it works in
- * @property {boolean}   stopOnly   only the stop side acts (a RUN); otherwise it starts and stops the AC
+ * @typedef {Object} ClimateReactState  what Climate React sets the AC to when the room crosses a threshold
+ * @property {boolean}      on
+ * @property {null|string}  mode
+ *
+ * @typedef {Object} ClimateReactSetup  the Climate React setup Sensibo holds (rev 15 item 54b), enabled or not
+ * @property {boolean}                  enabled
+ * @property {null|number}              low        °C
+ * @property {null|number}              high       °C
+ * @property {null|ClimateReactState}   lowState   below low; null: nothing (the start side of a stop-only setup)
+ * @property {null|ClimateReactState}   highState  above high
+ * @property {null|Direction}           direction  the mode of its on state; for a stop-only setup, the direction of the
+ *   plugin's last write it matches
  *
  * @typedef {Object} Reported  what Sensibo reports for this pod
  * @property {boolean}                 on
  * @property {null|string}             mode          'COOL', 'HEAT', 'FAN', ...
- * @property {null|ClimateReactShape}  climateReact  null when Climate React is off, or set up some other way (a foreign
- *   setup)
+ * @property {null|ClimateReactSetup}  climateReact  the setup Sensibo holds, with its real thresholds (null: none, or
+ *   one the caller cannot read); see climateReactMatches
  * @property {boolean}                 climateReactEnabled  Climate React is enabled in Sensibo, whatever its setup
  * @property {null|number}             changedAt     when Sensibo's AC on/mode last changed (epoch ms, Sensibo's
  *   lastStateChange), null if unknown
@@ -108,7 +136,9 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  *   counts as on
  * @property {boolean}                 on
  * @property {null|string}             mode
- * @property {null|ClimateReactShape}  climateReact
+ * @property {null|ClimateReactSetup}  climateReact
+ * @property {null|Direction}          armed  the direction AUTO armed it in (ARMED, stop-only included), when it was
+ *   stepped earlier in this pass; null otherwise
  *
  * @typedef {Object} Observation
  * @property {boolean}           active          HomeKit Active
@@ -126,8 +156,9 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {{usesFahrenheit: boolean, overshoot: number, restartDrift: number, offset: number}} thresholds
  *   as for climateReactThresholds
  * @property {boolean}  shortTermRun       rule 7 (alpha.19)
- * @property {boolean}  sharedOutdoorUnit  no start (ARMED or a short-term run) while another pod works the other way;
- *   false in alpha.18 (rev 14 item 43)
+ * @property {boolean}  sharedOutdoorUnit  the group rule (rev 15 item 49): no arming from an estimate against the
+ *   direction another pod is armed in, and no short-term run while another pod works the other way; false in alpha.18
+ *   until Jonathan decides
  * @property {boolean}  armForces          send force-offs and force-starts; false (alpha.18) only logs "would force"
  *
  * @typedef {Object} Run  an open RUN
@@ -154,6 +185,12 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {number}     time
  * @property {number}     temperature
  *
+ * @typedef {Object} OffStretch  the current AC-off stretch past settling, as 15 minute means
+ * @property {number}                           since   its offSince
+ * @property {null|{start: number, sum: number, count: number}}  bucket  the 15 minutes being summed
+ * @property {null|number}                      low     the lowest finished mean over the whole stretch
+ * @property {null|number}                      high    the highest
+ *
  * @typedef {Object} Pending  the decision being sustained
  * @property {Decision}     decision
  * @property {number}       since
@@ -172,7 +209,11 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {{COOL: null|number, HEAT: null|number}}    lastRunEnd     the last run in that mode ended (RUN or cycle)
  * @property {{COOL: null|number, HEAT: null|number}}    runGap         the gap that run opens, milliseconds (null: an
  *   hour)
- * @property {{COOL: null|number, HEAT: null|number}}    othersOnSince  another pod has been on in that mode since then
+ * @property {{COOL: null|number, HEAT: null|number}}    lastRan        the last step Sensibo reported the AC running in
+ *   that mode (the plugin's start or Climate React's)
+ * @property {null|OffStretch}                  offStretch
+ * @property {null|number}                      waitSince       ARMED first waited for Climate React to be reported
+ * @property {boolean}                          waitWarned      the warning for this wait was logged
  * @property {null|number}                      lastUserTransition
  * @property {null|{mode: Direction, since: number}}  license  the mode a user transition chose: exempt from the gap until
  *   a run in the other mode starts
@@ -202,6 +243,8 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|WantedClimateReact}                   climateReact
  * @property {null|'off'|'start'}                         force  send this even though Sensibo already reports it (a
  *   missed IR command); only with settings.armForces
+ * @property {boolean}  climateReactEveryRefresh  a Climate React disable Sensibo has not taken yet is sent again on every
+ *   refresh, not every 3 minutes (REST, and the Active off latch: a stale setup would start the AC)
  *
  * @typedef {{type: string, reason?: string, from?: string, to?: string, base?: number, sigma?: number}} PolicyEvent
  *
@@ -261,10 +304,13 @@ export function initialMemory(direction) {
 			COOL: null,
 			HEAT: null
 		},
-		othersOnSince: {
+		lastRan: {
 			COOL: null,
 			HEAT: null
 		},
+		offStretch: null,
+		waitSince: null,
+		waitWarned: false,
 		lastUserTransition: null,
 		license: null,
 		lastActive: null,
@@ -341,6 +387,23 @@ export function migrateMemory(stored, legacyDirection, now) {
 	// Saved too long ago: the sustain clock restarts (the AC run's timing restarts at the first step, see track)
 	const recent = lastStep !== null && lastStep <= now && now - lastStep <= STEP_GAP_MILLISECONDS
 	const pending = saved.pending
+	const stretch = saved.offStretch
+	const bucket = stretch?.bucket
+	// timer() doubles as "a finite number" here
+	const offStretch = stretch && timer(stretch.since) !== null
+		? {
+				since: stretch.since,
+				bucket: bucket && timer(bucket.start) !== null && timer(bucket.sum) !== null && Number.isInteger(bucket.count)
+					? {
+							start: bucket.start,
+							sum: bucket.sum,
+							count: bucket.count
+						}
+					: null,
+				low: timer(stretch.low),
+				high: timer(stretch.high)
+			}
+		: null
 
 	return {
 		...fresh,
@@ -360,11 +423,15 @@ export function migrateMemory(stored, legacyDirection, now) {
 		cooldownUntil: pair(saved.cooldownUntil),
 		lastRunEnd: pair(saved.lastRunEnd),
 		runGap: pair(saved.runGap),
-		othersOnSince: recent ? pair(saved.othersOnSince) : fresh.othersOnSince,
+		lastRan: pair(saved.lastRan),
+		offStretch,
+		waitSince: timer(saved.waitSince),
+		waitWarned: !!saved.waitWarned,
 		lastUserTransition: timer(saved.lastUserTransition),
 		license: saved.license && isDirection(saved.license.mode) && timer(saved.license.since) !== null ? saved.license : null,
 		lastActive: typeof saved.lastActive === 'boolean' ? saved.lastActive : null,
-		offLatch: !!saved.offLatch,
+		// Rev 15 item 51: a latch saved too long ago is dropped (rev 13 item 41c)
+		offLatch: recent && !!saved.offLatch,
 		activeOffAt: timer(saved.activeOffAt),
 		lastStep,
 		readings: list(saved.readings),
@@ -402,6 +469,84 @@ export function migrateMemory(stored, legacyDirection, now) {
  */
 export function legacyDirection(memory) {
 	return memory.phase === 'REST' || memory.phase === 'UNDECIDED' ? null : memory.direction
+}
+
+/**
+ * What a wanted (enabled) Climate React setup sets the AC to on each side: heating starts low and stops high, cooling
+ * the other way round; a stop-only setup does nothing on its start side
+ * @param   {WantedClimateReact}  wanted
+ * @returns {{lowState: null|ClimateReactState, highState: null|ClimateReactState}}
+ */
+export function climateReactStates(wanted) {
+	const d = wanted.direction
+	const startState = wanted.stopOnly
+		? null
+		: {
+				on: true,
+				mode: d
+			}
+	const stopState = {
+		on: false,
+		mode: d
+	}
+
+	return {
+		lowState: d === 'HEAT' ? startState : stopState,
+		highState: d === 'HEAT' ? stopState : startState
+	}
+}
+
+/**
+ * Whether the setup Sensibo holds is the wanted one (rev 15 item 54b): a wanted disable matches anything disabled; an
+ * enabled one needs the same direction, the thresholds within 0.05 °C (0.3 °C on Fahrenheit ACs, for rounding) and
+ * the same states. Anything enabled that does not match is foreign.
+ * @param   {null|ClimateReactSetup}  reported
+ * @param   {WantedClimateReact}      wanted
+ * @param   {boolean}                 usesFahrenheit
+ * @returns {boolean}
+ */
+export function climateReactMatches(reported, wanted, usesFahrenheit) {
+	if (!wanted.enabled) {
+		return !reported?.enabled
+	}
+
+	if (!reported?.enabled || reported.direction !== wanted.direction) {
+		return false
+	}
+
+	const tolerance = (usesFahrenheit ? MATCH_FAHRENHEIT : MATCH_CELSIUS) + 1e-9
+	/**
+	 * @param   {null|number}  value
+	 * @param   {null|number}  expected
+	 * @returns {boolean}
+	 */
+	const close = (value, expected) => {
+		return Number.isFinite(value) && Number.isFinite(expected) && Math.abs(value - expected) <= tolerance
+	}
+	/**
+	 * @param   {null|ClimateReactState}  state
+	 * @param   {null|ClimateReactState}  expected
+	 * @returns {boolean}
+	 */
+	const same = (state, expected) => {
+		return !state || !expected ? !state && !expected : state.on === expected.on && (!state.on || state.mode === expected.mode)
+	}
+	const states = climateReactStates(wanted)
+
+	return close(reported.low, wanted.low) && close(reported.high, wanted.high)
+		&& same(reported.lowState, states.lowState) && same(reported.highState, states.highState)
+}
+
+/**
+ * Whether a setup Sensibo reports is armed for `direction`: enabled, and starting the AC in it on one side
+ * @param   {null|ClimateReactSetup}  setup
+ * @param   {Direction}               direction
+ * @returns {boolean}
+ */
+function armedFor(setup, direction) {
+	return !!setup?.enabled && [setup.lowState, setup.highState].some(state => {
+		return state?.on && state.mode === direction
+	})
 }
 
 /**
@@ -618,15 +763,43 @@ function closeSegment(memory, events) {
 }
 
 /**
- * A run in `mode` ended at `end`: the gap it opens is an hour, or 15 minutes for a run shorter than 10 minutes
+ * A run in `mode` ended at `end`: the gap it opens is an hour, or 15 minutes for a run against the armed direction
+ * shorter than 10 minutes (rev 15 item 52: a short run in the armed direction keeps the hour)
  * @param   {Memory}       memory
  * @param   {Direction}    mode
  * @param   {number}       end
  * @param   {null|number}  started  null when unknown (the full gap)
  */
 function stampRunEnd(memory, mode, end, started) {
+	const against = memory.direction !== null && mode === opposite(memory.direction)
+
 	memory.lastRunEnd[mode] = end
-	memory.runGap[mode] = started !== null && end - started < SHORT_RUN_MILLISECONDS ? SHORT_GAP_MILLISECONDS : GAP_MILLISECONDS
+	memory.runGap[mode] = against && started !== null && end - started < SHORT_RUN_MILLISECONDS ? SHORT_GAP_MILLISECONDS : GAP_MILLISECONDS
+}
+
+/**
+ * Add an AC-off sample past settling to the stretch's 15 minute means
+ * @param   {OffStretch}  stretch
+ * @param   {Sample}      sample
+ */
+function feedStretch(stretch, sample) {
+	const bucket = stretch.bucket
+
+	if (bucket && sample.time - bucket.start >= OFF_BUCKET_MILLISECONDS) {
+		const mean = bucket.sum / bucket.count
+
+		stretch.low = Math.min(stretch.low ?? mean, mean)
+		stretch.high = Math.max(stretch.high ?? mean, mean)
+		stretch.bucket = null
+	}
+
+	stretch.bucket ??= {
+		start: sample.time,
+		sum: 0,
+		count: 0
+	}
+	stretch.bucket.sum += sample.value
+	stretch.bucket.count++
 }
 
 /**
@@ -692,6 +865,8 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 			// A run no refresh saw has no known length: the full gap
 			stampRunEnd(memory, mode, changedAt, seen ? acRun.started : null)
 		}
+
+		memory.lastRan[mode] = Math.max(memory.lastRan[mode] ?? changedAt, changedAt)
 
 		if (seen) {
 			memory.lastStop = {
@@ -762,13 +937,8 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 		memory.acRun.starvedSeen = true
 	}
 
-	for (const mode of /** @type {Direction[]} */ (['COOL', 'HEAT'])) {
-		const on = observation.otherPods.some(pod => {
-			return pod.on && pod.mode === mode
-		})
-
-		// After a gap in the refreshes, whether they ran all along is unknown: the clock starts now
-		memory.othersOnSince[mode] = on ? (stepGap ? now : memory.othersOnSince[mode] ?? now) : null
+	if (running) {
+		memory.lastRan[running] = now
 	}
 
 	const latest = memory.estimates[memory.estimates.length - 1]
@@ -782,11 +952,21 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 	if (reported.on) {
 		closeSegment(memory, events)
 		memory.offSince = null
+		memory.offStretch = null
 
 		return
 	}
 
 	memory.offSince ??= now
+
+	if (memory.offStretch?.since !== memory.offSince) {
+		memory.offStretch = {
+			since: memory.offSince,
+			bucket: null,
+			low: null,
+			high: null
+		}
+	}
 
 	if (!newReading || observation.readingTime < memory.offSince + SETTLE_MILLISECONDS) {
 		return
@@ -796,6 +976,8 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 		time: observation.readingTime,
 		value: observation.room
 	}
+
+	feedStretch(memory.offStretch, sample)
 
 	if (breaksSegment(memory.segment[memory.segment.length - 1], sample)) {
 		closeSegment(memory, events)
@@ -912,10 +1094,34 @@ function closeRun(memory, now, cooldown) {
 }
 
 /**
- * Room guard (rule 6): the room past center -/+ reach on a side, the AC off, and moving further that way. The reach is
- * band + 1 unit, and in ARMED(d) at least 1 unit past where d's cycle stops. "Moving" reads a full 15 minutes of AC-off
- * readings, starting 10 minutes after the AC stopped. For an hour after a run the guard stays quiet while the room
- * keeps moving the way that run pushed it (the AC coasting, or a stop that never reached it).
+ * The room guard's slope, °C/h (rev 15 item 47): AC-off readings from the last 30 minutes, starting 10 minutes after
+ * the AC stopped, at least 8 of them spanning at least 12 minutes, shrunk toward zero by 3.5 standard errors of 0.1 °C
+ * readings; null with too few
+ * @param   {Memory}  memory
+ * @param   {number}  now
+ * @returns {null|number}
+ */
+function guardSlope(memory, now) {
+	const readings = memory.readings.filter(reading => {
+		return !reading.on && reading.time >= now - GUARD_WINDOW_MILLISECONDS && reading.time >= memory.offSince + GUARD_SETTLE_MILLISECONDS
+	})
+	const span = readings.length ? readings[readings.length - 1].time - readings[0].time : 0
+
+	if (readings.length < GUARD_MIN_READINGS || span < GUARD_MIN_SPAN_MILLISECONDS) {
+		return null
+	}
+
+	const slope = slopeOf(readings)
+	const shrink = GUARD_SHRINK / (span / HOUR * Math.sqrt(readings.length))
+
+	return Math.sign(slope) * Math.max(0, Math.abs(slope) - shrink)
+}
+
+/**
+ * Room guard (rule 6): the room past center -/+ reach on a side, the AC off, and moving further that way (guardSlope).
+ * The reach is band + 1 unit, and in ARMED(d) at least 1 unit past where d's cycle stops. For an hour after a run the
+ * guard stays quiet while the room keeps moving the way that run pushed it (the AC coasting, or a stop that never
+ * reached it).
  * @param   {Memory}          memory
  * @param   {Observation}     observation
  * @param   {Settings}        settings
@@ -925,15 +1131,16 @@ function closeRun(memory, now, cooldown) {
  * @returns {null|Direction}  the direction the room asks for
  */
 function roomGuard(memory, observation, settings, ctx, d, now) {
-	const windowStart = now - SLOPE_MILLISECONDS
-
-	if (observation.reported.on || memory.offSince === null || windowStart < memory.offSince + GUARD_SETTLE_MILLISECONDS) {
+	if (observation.reported.on || memory.offSince === null) {
 		return null
 	}
 
-	const slope = slopeOf(memory.readings.filter(reading => {
-		return reading.time >= windowStart && !reading.on
-	}))
+	const slope = guardSlope(memory, now)
+
+	if (slope === null) {
+		return null
+	}
+
 	const stop = memory.lastStop
 
 	if (stop && now - stop.time < GUARD_AFTER_RUN_MILLISECONDS && moving(slope, stop.mode === 'HEAT' ? 'up' : 'down')) {
@@ -952,6 +1159,115 @@ function roomGuard(memory, observation, settings, ctx, d, now) {
 	}
 
 	return null
+}
+
+/**
+ * The mode the AC last ran in, if within 12 hours (the later one when both did)
+ * @param   {Memory}  memory
+ * @param   {number}  now
+ * @returns {null|Direction}
+ */
+function recentMode(memory, now) {
+	/** @type {null|Direction} */
+	let latest = null
+
+	for (const mode of /** @type {Direction[]} */ (['COOL', 'HEAT'])) {
+		const ran = memory.lastRan[mode]
+
+		if (ran !== null && ran <= now && now - ran <= OPPOSITE_MEMORY_MILLISECONDS && (latest === null || ran > memory.lastRan[latest])) {
+			latest = mode
+		}
+	}
+
+	return latest
+}
+
+/**
+ * Opposite-mode memory for rules 5 and 8 (rev 15 item 46): within 12 hours of a run in m, a sustained decision may arm
+ * opposite(m) only while the room has moved at least 0.2 °C further from the target on that side over the current
+ * AC-off stretch (its 10 minute mean against the closest 15 minute mean of the stretch), or after 2 hours of AC off with
+ * the room within 0.2 °C over the whole stretch (its 15 minute means and the current mean). The whole stretch, not the
+ * last 2 hours: a 40 h room still falling 0.1 °C/h reads as flat over 2 hours (125 of 1500 pods started the wrong mode
+ * in the target change scenarios that way, 2 of 1500 with the whole stretch).
+ * @param   {Memory}     memory
+ * @param   {Context}    ctx
+ * @param   {Direction}  side  the direction about to be armed
+ * @param   {number}     now
+ * @returns {boolean}
+ */
+function oppositeAllowed(memory, ctx, side, now) {
+	const m = recentMode(memory, now)
+	const stretch = memory.offStretch
+
+	if (m === null || side !== opposite(m)) {
+		return true
+	}
+
+	if (!stretch || memory.offSince === null) {
+		return false
+	}
+
+	const recent = memory.readings.filter(reading => {
+		return !reading.on && reading.time >= now - OFF_CURRENT_MILLISECONDS && reading.time >= memory.offSince + SETTLE_MILLISECONDS
+	})
+
+	if (recent.length < 3) {
+		return false
+	}
+
+	const current = recent.reduce((sum, reading) => {
+		return sum + reading.value
+	}, 0) / recent.length
+	// The stretch's closest point to the target on that side (a mean on the other side counts as the target itself)
+	const closest = side === 'COOL' ? stretch.low : stretch.high
+	const moved = closest === null
+		? -Infinity
+		: side === 'COOL' ? current - Math.max(closest, ctx.center) : Math.min(closest, ctx.center) - current
+
+	if (moved >= OPPOSITE_MOVED - 1e-9) {
+		return true
+	}
+
+	if (now - memory.offSince < OPPOSITE_FLAT_MILLISECONDS) {
+		return false
+	}
+
+	// The whole stretch, at least 2 hours of it (its 15 minute means and the current mean), within 0.2 °C
+	return stretch.low !== null && Math.max(stretch.high, current) - Math.min(stretch.low, current) <= OPPOSITE_FLAT + 1e-9
+}
+
+/**
+ * The group rule (rev 15 item 49, sharedOutdoorUnit): another pod reports Climate React armed for the opposite of
+ * `direction`, or AUTO armed it so earlier in this pass
+ * @param   {Observation}  observation
+ * @param   {Settings}     settings
+ * @param   {Direction}    direction
+ * @returns {boolean}
+ */
+function groupBlocks(observation, settings, direction) {
+	return settings.sharedOutdoorUnit && observation.otherPods.some(pod => {
+		return pod.armed === opposite(direction) || armedFor(pod.climateReact, opposite(direction))
+	})
+}
+
+/**
+ * The Climate React a RUN in r wants: only its stop side acts, and it stops at the center
+ * @param   {Direction}    r
+ * @param   {Observation}  observation
+ * @param   {Settings}     settings
+ * @param   {Context}      ctx
+ * @returns {WantedClimateReact}
+ */
+function runClimateReact(r, observation, settings, ctx) {
+	const thresholds = climateReactThresholds(r, observation.target, settings.thresholds)
+
+	return {
+		enabled: true,
+		direction: r,
+		stopOnly: true,
+		low: r === 'COOL' ? ctx.center : thresholds.low,
+		high: r === 'COOL' ? thresholds.high : ctx.center
+	}
 }
 
 /**
@@ -1041,7 +1357,7 @@ function shortTermRunDue(memory, observation, settings, ctx, estimate, decision,
 	}
 
 	return !settings.sharedOutdoorUnit || !observation.otherPods.some(pod => {
-		return (pod.on && pod.mode === d) || (pod.climateReact && !pod.climateReact.stopOnly && pod.climateReact.direction === d)
+		return (pod.on && pod.mode === d) || armedFor(pod.climateReact, d)
 	})
 }
 
@@ -1050,20 +1366,21 @@ function shortTermRunDue(memory, observation, settings, ctx, estimate, decision,
  * HELD(d) for an hour
  * @param   {Memory}          memory
  * @param   {Observation}     observation
+ * @param   {Settings}        settings
  * @param   {Context}         ctx
  * @param   {null|Direction}  sustainedSide
  * @param   {number}          now
  * @param   {PolicyEvent[]}   events
  * @returns {null|'start'}
  */
-function runRule(memory, observation, ctx, sustainedSide, now, events) {
+function runRule(memory, observation, settings, ctx, sustainedSide, now, events) {
 	const run = memory.run
 	const r = run.direction
 	const { reported } = observation
 	const toward = r === 'COOL' ? -1 : 1
 	const onInR = reported.on && reported.mode === r
 
-	if (run.landedAt === null && reported.climateReact?.direction === r && reported.climateReact.stopOnly) {
+	if (run.landedAt === null && climateReactMatches(reported.climateReact, runClimateReact(r, observation, settings, ctx), settings.thresholds.usesFahrenheit)) {
 		run.landedAt = now
 	}
 
@@ -1171,6 +1488,8 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 	// 2. User transition
 	if (observation.userTransition) {
 		const keeps = memory.phase === 'ARMED' || memory.phase === 'HELD' || memory.phase === 'RUN'
+		/** @type {null|{phase: Phase, direction: null|Direction, reason: string, estimated: boolean}} */
+		let next
 
 		memory.lastUserTransition = now
 
@@ -1179,21 +1498,88 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 		}
 
 		if (decision === 'HEAT' || decision === 'COOL') {
-			setPhase(memory, 'ARMED', decision, 'user, estimate', events)
+			next = {
+				phase: 'ARMED',
+				direction: decision,
+				reason: 'user, estimate',
+				estimated: true
+			}
 		} else if (decision === 'REST') {
-			setPhase(memory, 'REST', null, 'user, estimate', events)
+			next = {
+				phase: 'REST',
+				direction: null,
+				reason: 'user, estimate',
+				estimated: true
+			}
 		} else if (decision === 'UNSURE') {
-			setPhase(memory, 'ARMED', keeps ? d : lean(estimate, ctx), 'user, estimate unsure', events)
+			next = {
+				phase: 'ARMED',
+				direction: keeps ? d : lean(estimate, ctx),
+				reason: 'user, estimate unsure',
+				estimated: true
+			}
 		} else if (keeps) {
 			const guard = roomGuard(memory, observation, settings, ctx, d, now)
 
-			setPhase(memory, 'ARMED', guard && guard !== d ? guard : d, guard && guard !== d ? 'user, room guard' : 'user', events)
+			next = {
+				phase: 'ARMED',
+				direction: guard && guard !== d ? guard : d,
+				reason: guard && guard !== d ? 'user, room guard' : 'user',
+				estimated: false
+			}
 		} else {
 			const rule = roomRule(memory, observation, ctx, now)
 
-			if (rule) {
-				setPhase(memory, 'ARMED', rule, 'user, room rule', events)
+			next = rule
+				? {
+						phase: 'ARMED',
+						direction: rule,
+						reason: 'user, room rule',
+						estimated: false
+					}
+				: null
+		}
+
+		const m = recentMode(memory, now)
+
+		// Rev 15 item 46: within 12 hours of a run in m, a user transition never arms opposite(m), not from the estimate,
+		// its lean or the room's position; ARMED(m) keeps m, anything else rests
+		if (next?.phase === 'ARMED' && m !== null && next.direction === opposite(m) && !(keeps && d === next.direction)) {
+			events.push({
+				type: 'memory',
+				reason: `the AC ran in ${m} within 12 hours: not arming ${opposite(m)}`
+			})
+			next = keeps && d === m
+				? {
+						phase: 'ARMED',
+						direction: m,
+						reason: 'user, opposite-mode memory',
+						estimated: false
+					}
+				: {
+						phase: 'REST',
+						direction: null,
+						reason: 'user, opposite-mode memory',
+						estimated: false
+					}
+		}
+
+		// Rev 15 item 49: no arming from an estimate against the direction another pod is armed in
+		if (next?.phase === 'ARMED' && next.estimated && groupBlocks(observation, settings, next.direction)) {
+			events.push({
+				type: 'group',
+				reason: `another pod is armed in ${opposite(next.direction)}`
+			})
+			next = {
+				phase: 'REST',
+				direction: null,
+				reason: 'user, group',
+				estimated: false
 			}
+		}
+
+		if (next) {
+			setPhase(memory, next.phase, next.direction, next.reason, events)
 		}
 
 		memory.license = memory.phase === 'ARMED'
@@ -1213,7 +1599,7 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 
 	// 3. RUN
 	if (memory.phase === 'RUN') {
-		return runRule(memory, observation, ctx, sustainedSide, now, events)
+		return runRule(memory, observation, settings, ctx, sustainedSide, now, events)
 	}
 
 	// 4. HELD
@@ -1227,10 +1613,47 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 		return null
 	}
 
+	/**
+	 * Rev 15 items 46 and 49 for rules 5, 8 and 9: whether an estimate may arm `side` now. Opposite-mode memory leaves the
+	 * phase as it is; the group rule rests the pod instead.
+	 * @param   {Direction}  side
+	 * @param   {boolean}    remembered  apply the opposite-mode memory (rules 5 and 8)
+	 * @returns {'arm'|'stay'|'rest'}
+	 */
+	const mayArm = (side, remembered) => {
+		if (remembered && !oppositeAllowed(memory, ctx, side, now)) {
+			events.push({
+				type: 'memory',
+				reason: `the AC ran in ${opposite(side)} within 12 hours and the room has not moved toward ${side}: not arming ${side}`
+			})
+
+			return 'stay'
+		}
+
+		if (groupBlocks(observation, settings, side)) {
+			events.push({
+				type: 'group',
+				reason: `another pod is armed in ${opposite(side)}`
+			})
+
+			return 'rest'
+		}
+
+		return 'arm'
+	}
+
 	if (memory.phase === 'ARMED') {
 		// 5. The opposite decision, or REST, sustained
-		if (estimate && sustained === opposite(d)) {
-			setPhase(memory, 'ARMED', sustained, 'sustained', events)
+		const verdict = estimate && sustained === opposite(d) ? mayArm(opposite(d), true) : null
+
+		if (verdict === 'arm') {
+			setPhase(memory, 'ARMED', opposite(d), 'sustained', events)
+
+			return null
+		}
+
+		if (verdict === 'rest') {
+			setPhase(memory, 'REST', null, 'sustained, group', events)
 
 			return null
 		}
@@ -1284,7 +1707,7 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 		}
 
 		// 8. HEAT or COOL sustained
-		if (sustainedSide) {
+		if (sustainedSide && mayArm(sustainedSide, true) === 'arm') {
 			setPhase(memory, 'ARMED', sustainedSide, 'sustained', events)
 		}
 
@@ -1292,12 +1715,16 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 	}
 
 	// 9. UNDECIDED
-	if (decision === 'HEAT' || decision === 'COOL') {
-		setPhase(memory, 'ARMED', decision, 'estimate', events)
+	const side = decision === 'HEAT' || decision === 'COOL' ? decision : decision === 'UNSURE' ? lean(estimate, ctx) : null
+
+	if (side) {
+		if (mayArm(side, false) === 'arm') {
+			setPhase(memory, 'ARMED', side, decision === 'UNSURE' ? 'estimate unsure' : 'estimate', events)
+		} else {
+			setPhase(memory, 'REST', null, 'estimate, group', events)
+		}
 	} else if (decision === 'REST') {
 		setPhase(memory, 'REST', null, 'estimate', events)
-	} else if (decision === 'UNSURE') {
-		setPhase(memory, 'ARMED', lean(estimate, ctx), 'estimate unsure', events)
 	} else {
 		const rule = roomRule(memory, observation, ctx, now)
 
@@ -1428,8 +1855,13 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 					}
 				: null,
 			climateReact: off,
-			force: null
+			force: null,
+			// Rev 15 item 48: while the latch holds, a Climate React disable Sensibo has not taken is retried every refresh
+			climateReactEveryRefresh: memory.offLatch
 		}
+
+		memory.waitSince = null
+		memory.waitWarned = false
 
 		if (valid && missedStop && memory.activeOffAt !== null && memory.lastStop.time >= memory.activeOffAt) {
 			memory.lastForcedOff = now
@@ -1440,10 +1872,14 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 	}
 
 	if (!observation.auto) {
+		memory.waitSince = null
+		memory.waitWarned = false
+
 		return {
 			ac: null,
 			climateReact: null,
-			force: null
+			force: null,
+			climateReactEveryRefresh: false
 		}
 	}
 
@@ -1474,6 +1910,8 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 	}
 	/** @type {Wanted} */
 	let wanted
+	// Set below while ARMED waits for Climate React
+	let waiting = false
 
 	if (memory.phase === 'ARMED') {
 		const d = memory.direction
@@ -1481,16 +1919,21 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 		const pastStart = d === 'COOL' ? observation.room > thresholds.start : observation.room < thresholds.start
 		const pastStop = d === 'COOL' ? observation.room < thresholds.stop : observation.room > thresholds.stop
 		const running = reported.on && reported.mode === d
-		// With a shared outdoor unit, no start in d once another pod has worked the other way for 10 minutes: it would get
-		// nothing. A room already 1 °C past where the other mode stops is exempt (a lost stop: recovering it wins).
-		const othersSince = memory.othersOnSince[opposite(d)]
-		const otherStop = climateReactThresholds(opposite(d), observation.target, settings.thresholds).stop
-		const exempt = d === 'COOL' ? observation.room > otherStop + OUTDOOR_EXEMPT : observation.room < otherStop - OUTDOOR_EXEMPT
-		const outdoorBusy = settings.sharedOutdoorUnit && othersSince !== null && othersSince <= now
-			&& now - othersSince >= OUTDOOR_DEBOUNCE_MILLISECONDS && !exempt
+		/** @type {WantedClimateReact} */
+		const climateReact = {
+			enabled: true,
+			direction: d,
+			// While the gap blocks d, Climate React may not start d by a crossing either: only its stop side acts
+			stopOnly: !startAllowed(memory, d, reported, now),
+			low: thresholds.low,
+			high: thresholds.high
+		}
+		const setUp = climateReactMatches(reported.climateReact, climateReact, settings.thresholds.usesFahrenheit)
 		/**
-		 * A new start in d: only once Sensibo reports Climate React set up for d (a stale setup for the other side is
-		 * still armed and would switch the AC at the shared start line), the outdoor unit free and the gap allowing it
+		 * A new start in d: only once Sensibo reports the wanted Climate React (a stale setup for the other side is still
+		 * armed and would switch the AC at the shared start line), and the gap allowing it. After 6 minutes of waiting,
+		 * a Climate React Sensibo reports disabled lets the start go ahead (nothing armed could switch the AC; the
+		 * past-stop off is the backstop), with one warning per wait.
 		 * @returns {boolean}
 		 */
 		const startD = () => {
@@ -1498,44 +1941,53 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 				return true
 			}
 
-			if (valid && reported.climateReact?.direction !== d) {
-				events.push({
-					type: 'wait',
-					reason: `Climate React is not set up for ${d} yet`
-				})
+			if (valid && !setUp) {
+				waiting = true
+				memory.waitSince ??= now
 
-				return false
-			}
+				if (now - memory.waitSince < CLIMATE_REACT_WAIT_MILLISECONDS || memory.waitSince > now) {
+					events.push({
+						type: 'wait',
+						reason: `Climate React is not set up for ${d} yet`
+					})
 
-			if (valid && outdoorBusy) {
-				events.push({
-					type: 'outdoor',
-					reason: `another pod works in ${opposite(d)}`
-				})
+					return false
+				}
 
-				return false
+				if (!memory.waitWarned) {
+					memory.waitWarned = true
+					events.push({
+						type: 'warning',
+						reason: `Climate React for ${d} not reported after 6 minutes and disabled in Sensibo: starting without it`
+					})
+				}
 			}
 
 			return start(d)
 		}
+		// Rev 15 item 48: while Sensibo reports Climate React enabled with a setup that is not the wanted one, that setup
+		// still acts on its own lines: the AC is wanted as reported (no plugin start or stop from the thresholds), except
+		// that an AC on in another mode (the opposite one) is switched off
+		const stale = reported.climateReactEnabled && !setUp
+
+		if (stale && valid) {
+			events.push({
+				type: 'wait',
+				reason: `Sensibo holds another Climate React setup: the AC is left as reported until ${d}'s lands`
+			})
+		}
+
 		// Between the thresholds Climate React's cycle is left alone, but an AC on in the wrong mode is a mismatch
-		const on = pastStart ? startD() : !pastStop && running
+		const on = stale ? running : pastStart ? startD() : !pastStop && running
 
 		wanted = {
 			ac: {
 				on,
 				mode: on ? d : null
 			},
-			climateReact: {
-				enabled: true,
-				direction: d,
-				// While the gap blocks d, or another pod works the other way, Climate React may not start d by a crossing
-				// either: only its stop side acts
-				stopOnly: !startAllowed(memory, d, reported, now) || outdoorBusy,
-				low: thresholds.low,
-				high: thresholds.high
-			},
-			force: null
+			climateReact,
+			force: null,
+			climateReactEveryRefresh: false
 		}
 
 		if (valid && on && reported.on && missedStartDue(memory, observation, d, now)) {
@@ -1543,7 +1995,6 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 		}
 	} else if (memory.phase === 'RUN') {
 		const r = memory.run.direction
-		const thresholds = climateReactThresholds(r, observation.target, settings.thresholds)
 		// The AC is started only once Sensibo has the RUN's Climate React, which stops it at the center
 		const on = memory.run.landedAt !== null ? start(r) : reported.on && reported.mode === r
 
@@ -1552,14 +2003,9 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 				on,
 				mode: on ? r : null
 			},
-			climateReact: {
-				enabled: true,
-				direction: r,
-				stopOnly: true,
-				low: r === 'COOL' ? ctx.center : thresholds.low,
-				high: r === 'COOL' ? thresholds.high : ctx.center
-			},
-			force: on ? ruleForce : null
+			climateReact: runClimateReact(r, observation, settings, ctx),
+			force: on ? ruleForce : null,
+			climateReactEveryRefresh: false
 		}
 	} else {
 		wanted = {
@@ -1568,8 +2014,15 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 				mode: null
 			},
 			climateReact: off,
-			force: null
+			force: null,
+			// Rev 15 item 48: a Climate React left enabled in REST would start the AC; the disable is retried every refresh
+			climateReactEveryRefresh: memory.phase === 'REST'
 		}
+	}
+
+	if (!waiting) {
+		memory.waitSince = null
+		memory.waitWarned = false
 	}
 
 	// Sensibo's AC changed after the reading (Climate React acted on a newer one): no start or stop until a newer reading
