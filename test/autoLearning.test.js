@@ -113,7 +113,10 @@ const LEARN_WALLS = [5, 8, 12, 20]
 const LEARN_RUNS = 2
 const LEARN_AT = START + WARMUP_HOURS * HOUR
 const LEARN_WATCH_HOURS = 24
-// F5 learned: time to the right mode's first start, the median of each wall time's pods (both seasons) under 3 h
+// F5 learned: time to the right mode's first start, the median of each wall time's pods (both seasons) under 3 h.
+// Measured on this build: 0.9, 1.1, 2.5 and 1.3 h at walls 5, 8, 12 and 20 h; the same runs with learning switched off
+// 12.8, 13.8, 11.5 and 5.5 h. At walls 20 h few rooms learn before the change; most get their third fit from the
+// stretch after it.
 const LEARNED_SWITCH_HOURS = 3
 
 /**
