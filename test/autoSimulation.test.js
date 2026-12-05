@@ -3230,3 +3230,159 @@ test(`item 79 F5: a target moved across the base, walls ${ACROSS_WALLS.join('/')
 	assert.deepEqual(failures, [])
 	assert.ok(stuck.length <= pods / 100, `${stuck.length} of ${pods} pods stuck: ${stuck.join('; ')}`)
 })
+
+// MG (gentle morning self-warming): winter rooms (bases 21.5-22) at target 23, the AC Active off overnight and AUTO
+// on at 07:00 (the room 1-1.5 °C under the target, so a HEAT run is right), then 2-4 °C/h of sun into the air for 5
+// hours from 08:00, with 20% 429s, at walls 5 and 12 h and restartDrift 0 and 1. A COOL start within 3 hours after a
+// HEAT run is right only when the room needs it, so each run has a HEAT-only twin (manual HEAT from 07:02, no 429s:
+// a manual HEAT whose Climate React write fails runs unbounded in the simulator) that shows how far the room goes
+// without COOL. Asserted: a COOL start within 3 h after a HEAT run in a pod whose twin peaks at most 1.5 °C past the
+// target on at most 5% of pod-days per restart drift. Measured on this build over seeds 11-30 (200 pod-days a drift,
+// sun at 08:00): the twins peak median 2.13 °C, p90 3.09 °C, 162 of 200 past 1.5 °C; with the AC never on at all,
+// median 1.15 °C, 119 of 200 past 1 °C. COOL after HEAT, by the twin's peak (<= 1.5 / 1.5-2 / > 2 °C): drift 1 0 of
+// 38, 28 of 49, 72 of 113; drift 0 10 of 38 (twin peaks 1.25-1.47 °C, past drift 0's COOL start line, the target, by
+// over 1.25 °C), 48 of 49, 112 of 113. Sun at 11:00: drift 1 0/54, 1/61, 0/85; drift 0 3/41, 15/56, 20/103.
+const MG_SEEDS = [11, 12, 13, 14, 15]
+const MG_WALLS = [5, 12]
+const MG_ON = START + 7 * HOUR
+const MG_SUN = START + 8 * HOUR
+
+/**
+ * One MG run, or its HEAT-only twin
+ * @param {number} seed
+ * @param {number} wallHours
+ * @param {number} restartDrift
+ * @param {boolean} heatOnly
+ * @returns {Object}
+ */
+function morningSun(seed, wallHours, restartDrift, heatOnly) {
+	const random = prng(seed * 31 + wallHours)
+	const bases = [0, 1, 2, 3, 4].map(() => {
+		return Math.round((21.5 + 0.5 * random()) * 10) / 10
+	})
+	const pulses = [0, 1, 2, 3, 4].map(pod => {
+		return {
+			pod,
+			from: MG_SUN,
+			to: MG_SUN + 5 * HOUR,
+			rate: Math.round((2 + 2 * random()) * 10) / 10
+		}
+	})
+
+	return runSimulation(options(bases[0], {
+		bases,
+		target: 23,
+		wallHours,
+		restartDrift,
+		seed,
+		hours: 24,
+		failures: heatOnly ? [] : throttledFor(24),
+		pulses,
+		actions: [0, 1, 2, 3, 4].flatMap(pod => {
+			return [{
+				pod,
+				action: 'activeOff',
+				time: START
+			}, {
+				pod,
+				action: 'activeOn',
+				time: MG_ON
+			}, ...heatOnly
+				? [{
+						pod,
+						action: 'manual',
+						value: 'HEAT',
+						time: MG_ON + 2 * MINUTE
+					}]
+				: []]
+		})
+	}))
+}
+
+/**
+ * The air's peak past the target from AUTO on
+ * @param {Object} pod
+ * @returns {number}
+ */
+function morningPeak(pod) {
+	return Math.max(...pod.readings.filter(reading => {
+		return reading.time >= MG_ON
+	}).map(reading => {
+		return reading.air
+	})) - pod.target
+}
+
+test(`MG: gentle morning sun after a heat run, walls ${MG_WALLS.join('/')} h, restartDrift 0 and 1, 20% 429s, ${MG_SEEDS.length * MG_WALLS.length * 5} pod-days a drift: a COOL start within 3 h after a HEAT run where the HEAT-only twin peaks at most 1.5 °C past the target on at most 5% of pod-days`, t => {
+	const failures = []
+
+	for (const restartDrift of DRIFTS) {
+		const wrong = []
+		const needless = []
+		const rows = []
+
+		for (const seed of MG_SEEDS) {
+			for (const wallHours of MG_WALLS) {
+				const sim = morningSun(seed, wallHours, restartDrift, false)
+				const twin = morningSun(seed, wallHours, restartDrift, true)
+
+				try {
+					assertPlugin(sim)
+				} catch (error) {
+					failures.push(`drift ${restartDrift} walls ${wallHours} seed ${seed}: ${error.message.split('\n')[0]}`)
+				}
+
+				for (const pod of sim.pods) {
+					const starts = pod.starts.filter(start => {
+						return start.time >= MG_ON
+					})
+					const cool = starts.filter(start => {
+						return start.mode === 'COOL' && pod.ends.some(end => {
+							return end.mode === 'HEAT' && end.time <= start.time && start.time - end.time < 3 * HOUR
+						})
+					})
+					const twinPeak = morningPeak(twin.pods[pod.index])
+					const label = `seed ${seed} walls ${wallHours} pod ${pod.index} (twin peak ${twinPeak.toFixed(2)} °C) ${minutes(cool)}`
+
+					rows.push({
+						starts: starts.length,
+						on: pod.readings.filter(reading => {
+							return reading.time >= MG_ON && reading.on
+						}).length * 1.5,
+						peak: morningPeak(pod),
+						twinPeak
+					})
+
+					if (cool.length) {
+						wrong.push(label)
+					}
+
+					if (cool.length && twinPeak <= 1.5 + 1e-9) {
+						needless.push(label)
+					}
+				}
+			}
+		}
+
+		const line = `drift ${restartDrift}: COOL within 3 h after HEAT ${wrong.length} of ${rows.length} pod-days, ${needless.length} of them with the twin at most 1.5 °C past the target${needless.length ? ` (${needless.join('; ')})` : ''}; starts per day ${(rows.reduce((sum, row) => {
+			return sum + row.starts
+		}, 0) / rows.length).toFixed(2)}, AC on median ${quantile(rows.map(row => {
+			return row.on
+		}), 0.5).toFixed(0)} min a day, peak past the target median ${quantile(rows.map(row => {
+			return row.peak
+		}), 0.5).toFixed(2)} °C max ${Math.max(...rows.map(row => {
+			return row.peak
+		})).toFixed(2)} °C, twins median ${quantile(rows.map(row => {
+			return row.twinPeak
+		}), 0.5).toFixed(2)} °C`
+
+		t.diagnostic(line)
+
+		if (needless.length > rows.length * 0.05 + 1e-9) {
+			failures.push(line)
+		}
+	}
+
+	assert.deepEqual(failures, [])
+})
+
+test.todo('MG: a COOL start within 3 h after a HEAT run on at most 5% of pod-days, whatever the room does: measured over seeds 11-30 (200 pod-days a drift) at sun 08:00, drift 1 100 (59 started by Climate React), drift 0 170; sun 11:00, drift 1 1, drift 0 38. Not met by design: without COOL the room goes past the COOL start line, the HEAT-only twins peak median 2.13 °C past the target and 162 of 200 past 1.5 °C (the morning HEAT run stores about 1 °C in the walls; with the AC never on, median 1.15 °C). Meeting it would leave those rooms 1.5-3.5 °C over the target, against F2.')
