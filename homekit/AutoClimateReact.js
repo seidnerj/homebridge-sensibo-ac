@@ -5,7 +5,7 @@ import {
 	climateReactThresholds, targetFromThresholds, thresholdSettings
 } from './climateReactThresholds.js'
 import {
-	sensiboFormattedACState, sensiboFormattedClimateReactState
+	quietFanLevel, sensiboFormattedACState, sensiboFormattedClimateReactState
 } from './StateHandler.js'
 import { isRefusal } from '../sensibo/SensiboAPI.js'
 
@@ -273,6 +273,57 @@ export default class AutoClimateReact {
 			.catch(error => {
 				this.platform.log.warn(`${this.device.name} - Auto: could not save its state: ${error?.message ?? error}`)
 			})
+	}
+
+	/**
+	 * AUTO is selected and on: nothing sent for this pod asks for the AC's own auto mode or its auto fan (see
+	 * sendableMode, quietFanLevel). Not after Active off or FAN/DRY, which leave AUTO.
+	 * @returns {boolean}
+	 */
+	autoActive() {
+		return !!this.state.active && !!this.state.auto
+	}
+
+	/**
+	 * The mode to send in AUTO: the AC's own AUTO (e.g. set from the Sensibo app) becomes the policy's direction
+	 * @param   {string}  mode  the plugin's mode ('COOL', 'HEAT', 'AUTO', ...)
+	 * @returns {string}
+	 */
+	sendableMode(mode) {
+		if (mode !== 'AUTO') {
+			return mode
+		}
+
+		return this.memory.direction ?? (isDirection(this.state.lastMode) ? this.state.lastMode : 'COOL')
+	}
+
+	/**
+	 * A Climate React state Sensibo holds, made safe to send in AUTO: no auto mode, no auto fan
+	 * @param   {null|Object}  state  a smartMode low/high state, in Sensibo's terms
+	 * @returns {null|Object}
+	 */
+	sendableClimateReactState(state) {
+		if (!state || !this.autoActive()) {
+			return state
+		}
+
+		const sent = { ...state }
+
+		if (typeof sent.mode === 'string' && sent.mode.toUpperCase() === 'AUTO') {
+			sent.mode = this.sendableMode('AUTO').toLowerCase()
+		}
+
+		if (sent.fanLevel === 'auto') {
+			const quiet = quietFanLevel(this.device.capabilities[String(sent.mode).toUpperCase()]?.fanSpeeds)
+
+			if (quiet) {
+				sent.fanLevel = quiet
+			} else {
+				delete sent.fanLevel
+			}
+		}
+
+		return sent
 	}
 
 	/**
@@ -1079,7 +1130,7 @@ export default class AutoClimateReact {
 	acStateToSend(on, mode) {
 		const device = this.device
 		const current = device.Utils.airConditionerStateFromDevice(this.raw)
-		const offMode = device.capabilities[current.mode] ? current.mode : this.memory.direction ?? 'COOL'
+		const offMode = current.mode !== 'AUTO' && device.capabilities[current.mode] ? current.mode : this.memory.direction ?? 'COOL'
 		const sendMode = on ? mode : offMode
 
 		return {
@@ -1184,6 +1235,8 @@ export default class AutoClimateReact {
 			return sensiboFormattedClimateReactState(device, {
 				smartMode: {
 					...raw.smartMode,
+					lowTemperatureState: this.sendableClimateReactState(raw.smartMode?.lowTemperatureState ?? null),
+					highTemperatureState: this.sendableClimateReactState(raw.smartMode?.highTemperatureState ?? null),
 					enabled: false
 				}
 			})
@@ -1212,6 +1265,17 @@ export default class AutoClimateReact {
 
 			if ('fanSpeeds' in capabilities && 'fanSpeed' in current) {
 				built.fanLevel = device.Utils.percentToFanLevel(current.fanSpeed, capabilities.fanSpeeds)
+			}
+
+			// Never the auto fan in AUTO
+			if (built.fanLevel === 'auto' && this.autoActive()) {
+				const quiet = quietFanLevel(capabilities.fanSpeeds)
+
+				if (quiet) {
+					built.fanLevel = quiet
+				} else {
+					delete built.fanLevel
+				}
 			}
 
 			if ('light' in current) {

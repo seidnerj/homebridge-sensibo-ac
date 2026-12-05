@@ -1,27 +1,54 @@
+/**
+ * The fan level sent instead of 'auto' while Climate React as auto runs AUTO: 'low' (quiet), else the lowest level that
+ * is not auto; null when the mode has no other level
+ * @param   {undefined|string[]}  fanLevels  the mode's fan levels, as Sensibo lists them (lowest first)
+ * @returns {null|string}
+ */
+export function quietFanLevel(fanLevels) {
+	const levels = (fanLevels ?? []).filter(level => {
+		return level !== 'auto'
+	})
+
+	return levels.includes('low') ? 'low' : levels[0] ?? null
+}
+
 export function sensiboFormattedACState(device, state, brokenThermostat) {
 	device.log.easyDebug(`${device.name} -> sensiboFormattedACState start`)
 	// device.log.easyDebug(`${device.name} -> sensiboFormattedACState acState: ${JSON.stringify(acState, null, 4)}`)
 
+	// Climate React as auto in AUTO never sends the AC's own auto mode, nor its auto fan
+	const auto = device.autoClimateReact?.autoActive() ? device.autoClimateReact : null
+	const mode = auto ? auto.sendableMode(state.mode) : state.mode
 	// Broken thermostat: the AC gets its extreme setting, the user's target stays in state (and HomeKit)
-	const targetTemperature = brokenThermostat && (state.mode === 'COOL' || state.mode === 'HEAT')
-		? device.Utils.brokenThermostatTemperature(state.mode)
+	const targetTemperature = brokenThermostat && (mode === 'COOL' || mode === 'HEAT')
+		? device.Utils.brokenThermostatTemperature(mode)
 		: state.targetTemperature
 	const acState = {
 		on: state.active,
-		mode: state.mode.toLowerCase(),
+		mode: mode.toLowerCase(),
 		targetTemperature: device.usesFahrenheit ? device.Utils.toFahrenheit(targetTemperature) : targetTemperature,
 		temperatureUnit: device.temperatureUnit
 	}
-	const swingModes = device.Utils.sensiboFormattedSwingModes(device.capabilities[state.mode], state)
+	const swingModes = device.Utils.sensiboFormattedSwingModes(device.capabilities[mode], state)
 
 	// be mindful .assign() copies references (not a deep clone): https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Object/assign#examples
 	Object.assign(acState, swingModes)
 
-	if ('fanSpeeds' in device.capabilities[state.mode]) {
-		acState.fanLevel = device.Utils.percentToFanLevel(state.fanSpeed, device.capabilities[state.mode].fanSpeeds)
+	if ('fanSpeeds' in device.capabilities[mode]) {
+		acState.fanLevel = device.Utils.percentToFanLevel(state.fanSpeed, device.capabilities[mode].fanSpeeds)
+
+		if (auto && acState.fanLevel === 'auto') {
+			const quiet = quietFanLevel(device.capabilities[mode].fanSpeeds)
+
+			if (quiet) {
+				acState.fanLevel = quiet
+			} else {
+				delete acState.fanLevel
+			}
+		}
 	}
 
-	if ('light' in device.capabilities[state.mode]) {
+	if ('light' in device.capabilities[mode]) {
 		acState.light = state.light ? 'on' : 'off'
 	}
 

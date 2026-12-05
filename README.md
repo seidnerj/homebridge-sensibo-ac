@@ -291,6 +291,7 @@ Many ACs have no real auto mode, or a poor one. With `"climateReactAsAuto": true
 - After the AC stops, a room that keeps moving the way the AC pushed it (a stop command the AC missed) is switched off again; `armForces` controls this (see Available settings).
 - COOL and HEAT work the same way with the direction fixed and a single target. FAN and DRY take the AC out of Climate React.
 - While Climate React holds the AC off, the Home app shows it on and idle.
+- In AUTO the plugin never sends the AC's own auto mode or auto fan, to the AC or in Climate React: an auto fan is sent as `low` (or the lowest other level the AC has), and an AC found in its own auto mode is sent the direction AUTO is in. COOL, HEAT, FAN and DRY send the fan as set.
 
 Requires both COOL and HEAT. AUTO is always shown: if `modesToExclude` lists it, that entry is ignored with a warning. The Climate React switches are turned off, since the plugin owns Climate React.
 

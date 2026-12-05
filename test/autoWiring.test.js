@@ -134,7 +134,7 @@ async function flushCommands() {
  * An AC in Climate React as auto, with a fake Sensibo behind it that takes the plugin's writes: a refresh returns what
  * was last written, the room at `room`
  * @param   {Object}  config     platform settings to override
- * @param   {Object}  initial    {on, mode, room, smartMode}
+ * @param   {Object}  initial    {on, mode, room, smartMode, fanLevel}
  * @param   {Object}  [cached]   cachedState.autoClimateReact.pod1, as an earlier version saved it
  * @returns {Object}
  */
@@ -144,6 +144,7 @@ function autoAc(config, initial, cached) {
 		mode: initial.mode,
 		targetTemperature: 24,
 		smartMode: initial.smartMode ?? { enabled: false },
+		fanLevel: initial.fanLevel,
 		changed: NOW - 60 * MINUTE,
 		room: initial.room
 	}
@@ -162,7 +163,8 @@ function autoAc(config, initial, cached) {
 		...config
 	}, {
 		on: initial.on,
-		mode: initial.mode
+		mode: initial.mode,
+		...(initial.fanLevel ? { fanLevel: initial.fanLevel } : {})
 	})
 	const api = made.platform.sensiboApi
 	const failures = []
@@ -201,7 +203,8 @@ function autoAc(config, initial, cached) {
 		return acDevice({
 			on: sensibo.on,
 			mode: sensibo.mode,
-			targetTemperature: sensibo.targetTemperature
+			targetTemperature: sensibo.targetTemperature,
+			...(sensibo.fanLevel ? { fanLevel: sensibo.fanLevel } : {})
 		}, {
 			lastStateChange: { time: new Date(sensibo.changed).toISOString() },
 			measurements: {
@@ -710,6 +713,148 @@ describe('AUTO wiring: leaving AUTO for COOL', () => {
 			assert.equal(climateReact.highTemperatureThreshold, 23)
 		})
 	}
+})
+
+describe('AUTO wiring: never the AC\'s own auto in AUTO', () => {
+	const autoSmartMode = {
+		enabled: false,
+		type: 'temperature',
+		lowTemperatureThreshold: 24,
+		highTemperatureThreshold: 26,
+		lowTemperatureState: {
+			on: true,
+			mode: 'auto',
+			fanLevel: 'auto',
+			targetTemperature: 25,
+			temperatureUnit: 'C'
+		},
+		highTemperatureState: {
+			on: false,
+			mode: 'heat',
+			fanLevel: 'auto',
+			targetTemperature: 25,
+			temperatureUnit: 'C'
+		}
+	}
+	/**
+	 * @param   {Object[]}  sends  AC states and Climate React setups as sent
+	 * @returns {string[]}         every mode and fanLevel in them that is 'auto'
+	 */
+	const autos = sends => {
+		return sends.flatMap(sent => {
+			return [sent, sent.lowTemperatureState, sent.highTemperatureState].filter(Boolean)
+		}).flatMap(state => {
+			return [state.mode, state.fanLevel]
+		}).filter(value => {
+			return value === 'auto'
+		})
+	}
+
+	test('an AC on the auto fan, with Climate React states on auto, gets low in AUTO: AC writes and Climate React', async () => {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'cool',
+			room: 20,
+			smartMode: autoSmartMode,
+			fanLevel: 'auto'
+		})
+
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		ac.auto.setTarget(25)
+		await run(ac, 6, 0)
+		ac.sensibo.room = 26.3
+		await run(ac, 3, 0)
+
+		const sends = [...ac.acSends(), ...ac.climateReactSends()]
+
+		assert.ok(ac.acSends().length >= 2 && ac.climateReactSends().length >= 1, JSON.stringify(sends))
+		assert.deepEqual(autos(sends), [], JSON.stringify(sends))
+		assert.equal(ac.acSends()[0].fanLevel, 'low')
+		assert.equal(ac.climateReactSends()[0].lowTemperatureState.fanLevel, 'low')
+	})
+
+	test('an AC in its own auto mode is sent off in a direction, not in auto', async () => {
+		const ac = autoAc({}, {
+			on: true,
+			mode: 'auto',
+			room: 27,
+			fanLevel: 'auto'
+		}, {
+			active: true,
+			auto: true,
+			direction: 'HEAT',
+			target: 25
+		})
+
+		await run(ac, 6, 0)
+
+		assert.ok(ac.acSends().length >= 1)
+		assert.deepEqual(autos([...ac.acSends(), ...ac.climateReactSends()]), [])
+	})
+
+	test('a Climate React disable carries Sensibo\'s states without auto mode or fan', async () => {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'cool',
+			room: 20,
+			smartMode: {
+				...autoSmartMode,
+				enabled: true
+			}
+		})
+
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await ac.refresh()
+
+		const payload = ac.auto.climateReactPayload({ enabled: false })
+
+		assert.equal(payload.enabled, false)
+		assert.deepEqual(autos([payload]), [], JSON.stringify(payload))
+		assert.equal(payload.lowTemperatureState.mode, ac.auto.memory.direction.toLowerCase())
+	})
+
+	test('a HomeKit fan speed of 0 (auto) in AUTO is sent as low', async () => {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'cool',
+			room: 20
+		})
+
+		ac.auto.setTarget(25)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await ac.refresh()
+
+		const before = ac.acSends().length
+
+		await homeKitSet(ac.ac, 'ACRotationSpeed', 0)
+		await flushCommands()
+
+		const fanSend = ac.acSends().slice(before)
+
+		mock.timers.tick(1.5 * MINUTE)
+		await ac.refresh()
+
+		const sends = [...ac.acSends(), ...ac.climateReactSends()]
+
+		assert.equal(fanSend.length, 1, JSON.stringify(fanSend))
+		assert.equal(fanSend[0].fanLevel, 'low')
+		assert.deepEqual(autos(sends), [], JSON.stringify(sends))
+	})
+
+	test('manual COOL keeps the auto fan as it is', async () => {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'cool',
+			room: 27
+		})
+
+		await homeKitSet(ac.ac, 'ACRotationSpeed', 0)
+		await pressMode(ac.ac, TargetHeaterCoolerState.COOL)
+		await flushCommands()
+		await ac.auto.queue
+
+		assert.equal(ac.acSends().at(-1).fanLevel, 'auto')
+	})
 })
 
 describe('AUTO wiring: what Sensibo answers', () => {
