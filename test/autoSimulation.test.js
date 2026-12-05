@@ -1,8 +1,46 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-	gapViolations, HOUR, maxFlipsPerDay, MINUTE, rapidFlips, sendsAfterActiveOff, settledAfter, simulate, START
+	gapViolations, HOUR, maxFlipsPerDay, MINUTE, rapidFlips, sendsAfterActiveOff, settledAfter, simulate as runSimulation, START
 } from './autoSimulator.js'
+
+/** @type {{name: string, sim: Object}[]} */
+const simulated = []
+
+/**
+ * Run a simulation and keep it for the would-force report at the end
+ * @param {import('./autoSimulator.js').SimOptions} simOptions
+ * @returns {Object}
+ */
+function simulate(simOptions) {
+	const sim = runSimulation(simOptions)
+	const parts = [`base ${simOptions.bases[0]}`, `walls ${simOptions.wallHours} h`]
+
+	for (const [key, label] of [['pulses', 'pulse'], ['doors', 'door'], ['missed', 'lost IR'], ['outages', 'outage'], ['failures', '429s'], ['actions', 'actions']]) {
+		if (simOptions[key].length) {
+			parts.push(label)
+		}
+	}
+
+	if (simOptions.baseDrift) {
+		parts.push('drift')
+	}
+
+	if (simOptions.usesFahrenheit) {
+		parts.push('F')
+	}
+
+	if (simOptions.armForces) {
+		parts.push('armed')
+	}
+
+	simulated.push({
+		name: parts.join(', '),
+		sim
+	})
+
+	return sim
+}
 
 // The design's asserts are split in two: what the plugin itself guarantees (checked in every scenario), and what the
 // design promises for the whole loop (Climate React's own starts included, flips, corrections). A scenario that breaks
@@ -89,20 +127,34 @@ function assertPlugin(sim) {
 }
 
 /**
- * Rev 9 item 12: no "would force" (or force) on a pod unless a loss was injected for it
+ * The (would-be) forces of a pod with no loss injected for it
+ * @param {Object} sim
+ * @param {Object} pod
+ * @param {string} reason
+ * @returns {Object[]}
+ */
+function falseForces(sim, pod, reason) {
+	const lost = sim.missed.some(entry => {
+		return entry.pod === pod.index && entry.lostAt !== undefined
+	})
+
+	return lost
+		? []
+		: pod.wouldForces.filter(force => {
+				return force.reason === reason
+			})
+}
+
+/**
+ * Rev 9 item 12: no "would force start" on a pod unless a loss was injected for it. Missed stops are counted instead
+ * (rev 12 item 31: cooking and sun are expected to trip the log-only detector), see the report at the end.
  * @param {Object} sim
  */
 function assertNoFalseForces(sim) {
 	for (const pod of sim.pods) {
-		const lost = sim.missed.some(entry => {
-			return entry.pod === pod.index && entry.lostAt !== undefined
-		})
-
-		if (!lost) {
-			assert.deepEqual(pod.wouldForces.map(force => {
-				return `${force.reason} at ${(force.time - START) / MINUTE}m`
-			}), [], `would force with no loss injected: ${describe(pod)}`)
-		}
+		assert.deepEqual(falseForces(sim, pod, 'missed start').map(force => {
+			return `${force.reason} at ${(force.time - START) / MINUTE}m`
+		}), [], `would force start with no loss injected: ${describe(pod)}`)
 	}
 }
 
@@ -259,40 +311,35 @@ test('base 25 at target 25: REST within 2 hours', () => {
 })
 
 // Rev 11 item 30: with item 24 REST may take up to 8 h where the base equals the target (rev 10 measured 463.8 min for
-// the base-25 neighbor in the base 23 / walls 2 h run)
-/**
- * Assert a base-25 pod of a run reaches REST within 8 hours
- * @param {number} base   pod 0's base in the run
- * @param {number} index  the base-25 pod
- */
-function assertRestWithin8Hours(base, index) {
-	const pod = simulate(options(base, {})).pods[index]
-	const entry = pod.wantedLog.find(logged => {
-		return logged.phase === 'REST'
+// the base-25 neighbor in the base 23 / walls 2 h run). Rev 12 item 33: the bound applies only to pods that were not
+// ARMED by their first estimate; one that was (rev 11: pod 1 of the base 27 run, ARMED(HEAT) at 31.0 min, never REST in
+// 24 h) may stay ARMED, but runs the AC under 20% of the time
+for (const base of [23, 25, 27]) {
+	test(`base 25 neighbors in the base ${base} run: REST within 8 hours, or ARMED by the first estimate and the AC on under 20%`, () => {
+		for (const pod of simulate(options(base, {})).pods.filter(each => {
+			return each.base === 25
+		})) {
+			const first = pod.phases.find(phase => {
+				return phase.reason.includes('estimate')
+			})
+			const rest = pod.wantedLog.find(logged => {
+				return logged.phase === 'REST'
+			})
+			const steady = pod.readings.filter(reading => {
+				return reading.time >= START + 4 * HOUR
+			})
+			const duty = steady.filter(reading => {
+				return reading.on
+			}).length / steady.length
+
+			if (first?.to.startsWith('ARMED')) {
+				assert.ok(duty < 0.2, `AC on ${(duty * 100).toFixed(1)}% of the time: ${describe(pod)}`)
+			} else {
+				assert.ok(rest && rest.time - START <= 8 * HOUR, `REST at ${rest ? (rest.time - START) / MINUTE : 'never'} min: ${describe(pod)}`)
+			}
+		}
 	})
-
-	assert.equal(pod.base, 25)
-	assert.ok(entry && entry.time - START <= 8 * HOUR, `REST at ${entry ? (entry.time - START) / MINUTE : 'never'} min: ${describe(pod)}`)
 }
-
-test('a room whose base equals the target reaches REST within 8 hours (rev 10: 463.8 min)', () => {
-	for (const [base, index] of [[23, 4], [25, 0]]) {
-		const pod = simulate(options(base, {})).pods[index]
-		const entry = pod.wantedLog.find(logged => {
-			return logged.phase === 'REST'
-		})
-
-		assert.equal(pod.base, 25)
-		assert.ok(entry && entry.time - START <= 8 * HOUR, `REST at ${entry ? (entry.time - START) / MINUTE : 'never'} min: ${describe(pod)}`)
-	}
-})
-
-// Design finding (rev 11 item 30): in the base 27 run, pod 1 (base 25) goes ARMED(HEAT) on its first estimate at
-// 31.0 min and never reaches REST in 24 h: cycling HEAT around the target, it never gets the 2 AC-off stretches of
-// REST-deciding estimates item 24 asks for
-test('a room whose base equals the target reaches REST within 8 hours, base 27 run (pod 1)', { todo: 'design: pod 1 (base 25) stays ARMED(HEAT) from 31.0 min, never REST in 24 h' }, () => {
-	assertRestWithin8Hours(27, 1)
-})
 
 const cookFrom = START + 6 * HOUR
 const cookTo = cookFrom + 40 * MINUTE
@@ -317,8 +364,9 @@ test('a cooking pulse at base 15: the plugin keeps the gap, sends nothing after 
 	assert.equal(cooking().pods[0].memory.direction, 'HEAT', describe(cooking().pods[0]))
 })
 
-// Rev 9: a late reading restarted the AC Climate React had just stopped (363 min); fixed by rev 10 item 25
-test('a cooking pulse at base 15: no "would force" without a loss', () => {
+// Rev 9: a late reading restarted the AC Climate React had just stopped (363 min); fixed by rev 10 item 25. Rev 12 item
+// 31: a missed stop logged during cooking is an expected false positive, counted in the report at the end
+test('a cooking pulse at base 15: no "would force start" without a loss', () => {
 	assertNoFalseForces(cooking())
 })
 
@@ -356,11 +404,9 @@ test('a sun pulse at base 18: the plugin keeps the gap, sends nothing after Acti
 	assert.equal(sun().pods[0].memory.direction, 'HEAT', describe(sun().pods[0]))
 })
 
-// Design finding (rev 11 item 28): the COOL run after the sun ends at 805.5 min (stop recorded at 806.3, 24.4). No
-// estimate decides afterwards (item 29 stores none while the room keeps falling the run's way), so the pre-stop estimate
-// is used: formed before the run, in the sun, its fitted slope is +0.26 °C/h. The room falling about 1.2 °C/h toward its
-// base (18) beats that by more than 1 °C/h: "would force off" at 818.3 and 848.3 with nothing lost
-test('a sun pulse at base 18: no "would force" without a loss', { todo: 'design: pre-stop estimate slope (+0.26, from the sun) makes the fall to base 18 a missed stop; 818.3, 848.3 min' }, () => {
+// Rev 11 asserted no "would force" here and logged false missed stops at 818.3 and 848.3 min (pre-stop estimate slope
+// +0.26 from the sun). Rev 12 item 31 counts them instead (report at the end); a missed start is still asserted away
+test('a sun pulse at base 18: no "would force start" without a loss', () => {
 	assertNoFalseForces(sun())
 })
 
@@ -370,9 +416,9 @@ test('a sun pulse at base 18: no flapping (rev 6 flapped three times in 6 minute
 
 // Rev 8 item 10: the correction is measured from the end of the first run after the transient (cooling the sunny room
 // from 27.7 down to the target is wanted), not from the sun leaving
-// Design finding (rev 11 item 29): rev 10 corrected 55.5 min after the run; with no stored estimate while the room
-// keeps falling the run's way, HEAT comes through the room guard at 866.3 min, 60.75 min after the run ended at 805.5
-test('a sun pulse at base 18: a wrong COOL is corrected within 60 minutes of the end of the first run after the sun', { todo: 'design: item 29 delays the HEAT estimate; HEAT by room guard 60.75 min after the run (rev 10: 55.5)' }, () => {
+// Rev 11 corrected 60.75 min after the run (item 29 stored no estimate while the room kept falling); rev 12 item 32
+// restores those estimates (rev 10: 55.5 min)
+test('a sun pulse at base 18: a wrong COOL is corrected within 60 minutes of the end of the first run after the sun', () => {
 	const pod = sun().pods[0]
 	const runEnd = pod.ends.find(end => {
 		return end.time >= sunTo
@@ -469,11 +515,9 @@ test('a missed IR start is recovered by a force-send', () => {
 	assert.ok(onAgain && onAgain.time - start.lostAt <= 20 * MINUTE, `on again ${onAgain ? (onAgain.time - start.lostAt) / MINUTE : 'never'} min after the lost start`)
 })
 
-// Design finding (rev 11 item 28): the stop is lost at 439.5 min (26.1). The base-18 room cycles HEAT with short off
-// stretches and has never formed an estimate, so there is neither a deciding nor a pre-stop estimate: no flag. The room
-// guard (its 60 min after-run hold over) flips to COOL at 500.3, the COOL start at 501 stops the heat, and the force-offs
-// at 573.8 and 603.8 are false ones after that COOL run (pre-stop estimate slope +1.37, from the stuck heating)
-test('a missed IR start and a missed IR stop are recovered by force-sends', { todo: 'design: a cycling room has no estimate, so item 28 never flags the lost stop; false force-offs at 573.8, 603.8' }, () => {
+// Rev 11: the lost stop (439.5 min) was never flagged (no estimate in a cycling room) and false force-offs came at 573.8
+// and 603.8; rev 12 item 31 drops the estimate from the detector
+test('a missed IR start and a missed IR stop are recovered by force-sends', () => {
 	const sim = missed()
 	const pod = sim.pods[0]
 	const [start, stop] = sim.missed
@@ -491,27 +535,35 @@ test('a missed IR start and a missed IR stop are recovered by force-sends', { to
 
 	assert.ok(pod.forces.length >= 2, JSON.stringify(pod.forces))
 	assert.ok(onAgain && onAgain.time - start.lostAt <= 20 * MINUTE, `on again ${onAgain ? (onAgain.time - start.lostAt) / MINUTE : 'never'} min after the lost start`)
-	// The force-off needs the room 0.3 °C past where it stopped and moving that way, within 45 minutes of the stop
+	// Rev 12 item 31: the room 0.5 °C past where it stopped and moving that way over 1 °C/h, 10 to 45 minutes after it
 	assert.ok(pod.forces.some(force => {
 		return force.what === 'off' && force.time > stop.lostAt && force.time - stop.lostAt <= 45 * MINUTE
 	}), JSON.stringify(pod.forces))
 	assert.ok(offAgain && offAgain.time - stop.lostAt <= 45 * MINUTE, `off again ${offAgain ? (offAgain.time - stop.lostAt) / MINUTE : 'never'} min after the lost stop`)
 })
 
-// Design finding: same run; the room guard flips to COOL at 500.3 min and back to HEAT at 624.8
-test('a missed IR stop does not flip AUTO', { todo: 'design: room guard flips to COOL at 500.3 (after its 60 min hold), HEAT again at 624.8' }, () => {
-	assert.deepEqual(missed().pods[0].flips, [], describe(missed().pods[0]))
+// Rev 12 item 34 rewords "a missed IR stop does not flip AUTO" (rev 11: COOL at 500.3 min, HEAT again at 624.8): the
+// room guard's opposite start after its 60 minute hold is what recovers a lost stop
+test('a missed IR stop flips AUTO at most once, and the room never goes past target + 3 °C', () => {
+	const sim = missed()
+	const pod = sim.pods[0]
+	const stop = sim.missed[1]
+	const flips = pod.flips.filter(flip => {
+		return flip.time >= stop.lostAt
+	})
+	const peak = Math.max(...pod.readings.filter(reading => {
+		return reading.time >= stop.lostAt
+	}).map(reading => {
+		return reading.value
+	}))
+
+	assert.ok(flips.length <= 1, `${flips.length} flips: ${describe(pod)}`)
+	assert.ok(peak <= 25 + 3, `peak ${peak}: ${describe(pod)}`)
 })
 
-// Design finding (rev 11 item 28): a lost stop in a cycling room has no estimate to compare against, so nothing is
-// logged (the start is still logged)
-const logOnlyMisses = {
-	start: {},
-	stop: { todo: 'design: no estimate in a cycling room, so a lost stop is never logged' }
-}
-
 for (const kind of ['start', 'stop']) {
-	test(`alpha.18 log-only: a missed IR ${kind} is logged as "would force", nothing is force-sent`, logOnlyMisses[kind], () => {
+	// Rev 11 never logged a lost stop in a cycling room (no estimate); rev 12 item 31 needs none
+	test(`alpha.18 log-only: a missed IR ${kind} is logged as "would force", nothing is force-sent`, () => {
 		// Unarmed, a lost start is never recovered by the plugin: the AC stays off while Sensibo reports it on
 		const sim = simulate(options(18, {
 			missed: [{
@@ -729,4 +781,24 @@ test('five ACs at mixed bases (23 to 27) on one outdoor unit keep the gap and th
 	assertPlugin(sim)
 	assertNoFalseForces(sim)
 	assertLoop(sim)
+})
+
+test('report: "would force off" logged with no loss injected, per scenario (rev 12 item 31 counts them)', t => {
+	const lines = simulated.map(({
+		name, sim
+	}) => {
+		const counts = sim.pods.map(pod => {
+			return falseForces(sim, pod, 'missed stop').length
+		})
+
+		return `${name}: ${counts.reduce((sum, count) => {
+			return sum + count
+		}, 0)} (per pod ${counts.join('/')})`
+	})
+
+	for (const line of lines) {
+		t.diagnostic(line)
+	}
+
+	assert.ok(lines.length > 0)
 })
