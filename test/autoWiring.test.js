@@ -580,6 +580,44 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 		assert.equal(restarted.auto.state.reportedBefore.changedAt, stored.reportedBefore.changedAt)
 	})
 
+	test('what is saved leaves out the estimates that no longer count; the live memory keeps them', async () => {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'cool',
+			room: 20
+		})
+		/**
+		 * @param   {number}  time
+		 * @returns {Object}
+		 */
+		const estimate = time => {
+			return {
+				base: 22,
+				sigma: 0.3,
+				statVariance: 0.09,
+				tauTerm: 0,
+				slope: 0,
+				time,
+				paused: 0,
+				source: 'level',
+				segmentStart: time
+			}
+		}
+
+		ac.auto.setTarget(25)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		ac.auto.memory.estimates = [estimate(Date.now() - 5 * 60 * MINUTE), estimate(Date.now() - 30 * MINUTE)]
+		await ac.refresh()
+
+		assert.deepEqual(ac.auto.memory.estimates.map(kept => {
+			return kept.time
+		}), [NOW - 5 * 60 * MINUTE, NOW - 30 * MINUTE])
+		assert.deepEqual(ac.platform.cachedState.autoClimateReact.pod1.memory.estimates.map(kept => {
+			return kept.time
+		}), [NOW - 30 * MINUTE])
+		assert.equal(ac.platform.cachedState.autoClimateReact.pod1.memory.phase, ac.auto.memory.phase)
+	})
+
 	test('manual COOL: the smartMode write goes through the pod\'s queue', async () => {
 		const ac = autoAc({}, {
 			on: false,

@@ -10,7 +10,7 @@
  */
 
 import {
-	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, opposite, startAllowed, step
+	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, opposite, persistedMemory, startAllowed, step
 } from '../homekit/autoPolicy.js'
 import { climateReactThresholds } from '../homekit/climateReactThresholds.js'
 
@@ -733,7 +733,8 @@ export function simulate(options) {
 		if (!pod.saved || changed || now - pod.saved.time >= SAVE) {
 			pod.saved = {
 				time: now,
-				json: JSON.stringify(pod.memory)
+				// As the plugin saves it: without the estimates that no longer count
+				json: JSON.stringify(persistedMemory(pod.memory, now))
 			}
 		}
 

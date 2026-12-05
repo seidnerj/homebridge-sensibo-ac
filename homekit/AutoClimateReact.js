@@ -1,5 +1,5 @@
 import {
-	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, step
+	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, persistedMemory, step
 } from './autoPolicy.js'
 import {
 	climateReactThresholds, targetFromThresholds, thresholdSettings
@@ -204,7 +204,8 @@ export default class AutoClimateReact {
 		// alpha.17 stored only a direction; the policy memory starts from it (rev 17 item 66)
 		/** @type {Memory} */
 		this.memory = migrateMemory(this.state.memory, this.state.direction ?? null, this.state.lastMode ?? null, Date.now())
-		this.state.memory = this.memory
+		// What is saved (with every save of the cached state, each refresh): without the estimates that no longer count
+		this.state.memory = persistedMemory(this.memory, Date.now())
 
 		// The per-pod send queue: the next send waits for the previous one
 		/** @type {Promise<unknown>} */
@@ -772,7 +773,7 @@ export default class AutoClimateReact {
 		this.armedPass = pass
 		this.armedDirection = this.memory.phase === 'ARMED' ? this.memory.direction : null
 		this.lastStepOn = this.reported.on
-		this.state.memory = this.memory
+		this.state.memory = persistedMemory(this.memory, now)
 		this.state.direction = legacyDirection(this.memory)
 
 		let important = userTransition || wasOn !== this.reported.on

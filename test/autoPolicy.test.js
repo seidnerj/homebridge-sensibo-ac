@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-	climateReactMatches, climateReactStates, currentEstimate, initialMemory, lastMode, legacyDirection, migrateMemory, startAllowed, step
+	climateReactMatches, climateReactStates, currentEstimate, initialMemory, lastMode, legacyDirection, migrateMemory, persistedMemory,
+	startAllowed, step
 } from '../homekit/autoPolicy.js'
 import { climateReactThresholds } from '../homekit/climateReactThresholds.js'
 
@@ -3780,4 +3781,29 @@ test('rev 18 item 72: the stretch keeps the level before its lowest and highest 
 		lowAtHigh: 23.7,
 		preRunLevel: 23.9
 	}).lowAtHigh, migrated({ preRunLevel: 23.9 }).preRunLevel], [null, 23.7, 23.9])
+})
+
+test('persistedMemory leaves out the estimates that are no longer fresh, keeps paused ones, and changes nothing in memory', () => {
+	const ctx = {
+		center: 25,
+		band: 0.5,
+		unit: 1
+	}
+	const old = estimate(23, 0.3, NOW - 4 * HOUR)
+	const paused = {
+		...estimate(24, 0.3, NOW - 5 * HOUR),
+		paused: 3 * HOUR
+	}
+	const recent = estimate(25, 0.3, NOW - HOUR)
+	const memory = memoryWith({ estimates: [old, paused, recent] })
+	const persisted = persistedMemory(memory, NOW)
+
+	assert.deepEqual(persisted.estimates, [paused, recent])
+	assert.equal(memory.estimates.length, 3)
+	assert.deepEqual({
+		...persisted,
+		estimates: memory.estimates
+	}, memory)
+	// what a restart reads back decides the same
+	assert.deepEqual(currentEstimate(migrateMemory(JSON.parse(JSON.stringify(persisted)), null, null, NOW), ctx, NOW), currentEstimate(memory, ctx, NOW))
 })

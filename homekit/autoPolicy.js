@@ -386,6 +386,23 @@ export function initialMemory(direction) {
 }
 
 /**
+ * The memory to persist: the estimates that can no longer count are left out, so a save stays a few kilobytes instead
+ * of a day of estimates. Only fresh estimates feed a decision (see currentEstimate), and an estimate that is no longer
+ * fresh never becomes fresh again (its age less its pause only grows), so dropping it changes no decision.
+ * @param   {Memory}  memory
+ * @param   {number}  now
+ * @returns {Memory}  a shallow copy; memory itself is not changed
+ */
+export function persistedMemory(memory, now) {
+	return {
+		...memory,
+		estimates: memory.estimates.filter(estimate => {
+			return isFresh(estimate, now)
+		})
+	}
+}
+
+/**
  * Memory as persisted, made safe to step: anything missing or invalid is reset (timers to expired), and memory from
  * before this version starts from the stored direction. With no usable memory, the mode the AC last ran in is seeded
  * just over 12 hours ago (rev 16 item 55e, rev 17 item 66): state.lastMode when present, else the stored direction. The
