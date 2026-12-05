@@ -51,6 +51,11 @@ class HumiditySensor extends SensiboAccessory {
 	}
 
 	updateHomeKit() {
+		// An offline pod's reading is frozen: not logged or pushed, reads answer No Response (StateManager)
+		if (this.podOffline()) {
+			return
+		}
+
 		// log new state with FakeGato
 		if (this.loggingService) {
 			this.log.easyDebug(`${this.name} - Making FakeGato log entry`)

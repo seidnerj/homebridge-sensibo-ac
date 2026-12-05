@@ -2,6 +2,16 @@ let Characteristic
 let log
 let MINIMUM_NODE
 let platformPrivate
+// Getters whose value comes from the pod's readings
+const MEASURED_CHARACTERISTICS = [
+	'CurrentTemperature',
+	'CurrentRelativeHumidity',
+	'AirQuality',
+	'VOCDensity',
+	'PM2_5Density',
+	'CarbonDioxideDetected',
+	'CarbonDioxideLevel'
+]
 
 function characteristicToMode(characteristic) {
 	// log.easyDebug(`characteristicToMode - characteristic: ${characteristic}`)
@@ -181,8 +191,7 @@ export default (device, platform) => {
 	platformPrivate = platform
 
 	const enableClimateReactAutoSetup = platform.enableClimateReactAutoSetup
-
-	return {
+	const stateManager = {
 
 		updateClimateReact: () => {
 			updateClimateReact(device, enableClimateReactAutoSetup)
@@ -885,4 +894,22 @@ export default (device, platform) => {
 		}
 
 	}
+
+	// A pod that is offline still comes back from Sensibo with its last readings. Reads of anything measured by it fail
+	// instead, so the Home app shows No Response and history apps log nothing.
+	for (const name of MEASURED_CHARACTERISTICS) {
+		const read = stateManager.get[name]
+
+		stateManager.get[name] = callback => {
+			if (device.podOffline?.()) {
+				log.easyDebug(device.name, `(GET) - ${name}: the Sensibo pod is offline, answering No Response`)
+
+				return callback(new platform.api.hap.HapStatusError(platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE))
+			}
+
+			return read(callback)
+		}
+	}
+
+	return stateManager
 }

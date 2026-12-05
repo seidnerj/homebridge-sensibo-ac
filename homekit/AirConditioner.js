@@ -65,6 +65,12 @@ class AirConditioner extends SensiboAccessory {
 			}) ?? freshState.targetTemperature
 		}
 
+		// An offline pod's readings are frozen: keep the stored ones rather than caching those (see podConnection.js)
+		if (this.podOffline()) {
+			freshState.currentTemperature = previousState?.currentTemperature
+			freshState.relativeHumidity = previousState?.relativeHumidity
+		}
+
 		this.state = this.cachedState.devices[this.id] = freshState
 		this.state = new Proxy(this.state, StateHandler(this, platform))
 		this.stateManager = StateManager(this, platform)
@@ -660,8 +666,11 @@ class AirConditioner extends SensiboAccessory {
 	}
 
 	updateHomeKit() {
+		// An offline pod's readings are frozen: they are neither logged nor pushed, reads answer No Response (StateManager)
+		const readingsLive = !this.podOffline()
+
 		// log new state with FakeGato
-		if (this.loggingService) {
+		if (this.loggingService && readingsLive) {
 			this.log.easyDebug(`${this.name} - Making FakeGato log entry`)
 
 			const logEntry = {
@@ -683,7 +692,7 @@ class AirConditioner extends SensiboAccessory {
 			this.Utils.updateValue('ClimateReactService', 'On', smartModeEnabledState)
 		}
 
-		if (this.HeaterCoolerService) {
+		if (this.HeaterCoolerService && readingsLive) {
 			// update measurements (temp, relativeHumidity)
 			this.Utils.updateValue('HeaterCoolerService', 'CurrentTemperature', this.state.currentTemperature)
 
@@ -693,7 +702,7 @@ class AirConditioner extends SensiboAccessory {
 		}
 
 		// Update relativeHumidity for Dry (dehumidifer) separately
-		if (this.DryService) {
+		if (this.DryService && readingsLive) {
 			this.Utils.updateValue('DryService', 'CurrentRelativeHumidity', this.state.relativeHumidity)
 		}
 

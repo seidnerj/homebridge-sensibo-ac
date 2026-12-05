@@ -1,4 +1,5 @@
 import fakegato from 'fakegato-history'
+import { isPodOffline } from '../sensibo/podConnection.js'
 
 /**
  * What every accessory of the plugin shares: finding or registering its PlatformAccessory, the information service and
@@ -12,8 +13,11 @@ class SensiboAccessory {
 	constructor(platform) {
 		this.log = platform.log
 		this.api = platform.api
+		this.platform = platform
 
 		// Set by the subclass constructor after super()
+		/** @type {string} */
+		this.id = undefined
 		/** @type {string} */
 		this.name = undefined
 		/** @type {string} */
@@ -51,6 +55,15 @@ class SensiboAccessory {
 			// register the accessory
 			this.api.registerPlatformAccessories(platform.PLUGIN_NAME, platform.PLATFORM_NAME, [this.accessory])
 		}
+	}
+
+	/**
+	 * Whether the Sensibo pod behind this accessory was offline at the last refresh: its readings are frozen, so they
+	 * are neither shown nor logged (see podConnection.js)
+	 * @returns {boolean}
+	 */
+	podOffline() {
+		return isPodOffline(this.platform, this.id)
 	}
 
 	/**

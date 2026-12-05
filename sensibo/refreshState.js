@@ -1,5 +1,8 @@
 import eventKinds from './eventKinds.json' with { type: 'json' }
 import eventReasons from './eventReasons.json' with { type: 'json' }
+import {
+	isPodOffline, updatePodConnections
+} from './podConnection.js'
 
 let log
 const minDate = new Date('0001-01-01T00:00:00Z')
@@ -26,8 +29,9 @@ async function repeatClimateReactAction(platform, airConditioner, device) {
 
 	const since = airConditioner.lastStateRefresh.getTime()
 
-	// The first refresh only records the time, events from before it are not ours to repeat
-	if (since === minDate.getTime()) {
+	// The first refresh only records the time, events from before it are not ours to repeat. An offline pod cannot take
+	// a command, and the state it last had is not repeated once it is back either.
+	if (since === minDate.getTime() || airConditioner.podOffline()) {
 		return new Date()
 	}
 
@@ -153,6 +157,8 @@ function getAllDevicesAndUpdatePlatform(platform) {
 				log.devDebug('refreshState getAllDevices.then - updating platform.devices and platform.storage.devices')
 
 				platform.devices = allDevices
+				// Before syncHomeKitCache creates accessories, so a new one already knows its pod is offline
+				updatePodConnections(platform, allDevices, Date.now())
 
 				platform.storage.setItem('devices', allDevices)
 
@@ -188,6 +194,12 @@ function getAllDevicesAndUpdatePlatform(platform) {
  */
 function airConditionerStateFromRefresh(platform, airConditioner, device) {
 	const state = airConditioner.Utils.airConditionerStateFromDevice(device)
+
+	// An offline pod's readings are frozen, the cached ones are kept (update() skips null values)
+	if (airConditioner.podOffline()) {
+		state.currentTemperature = null
+		state.relativeHumidity = null
+	}
 
 	if (platform.brokenThermostat && (state.mode === 'COOL' || state.mode === 'HEAT') && airConditioner.state.targetTemperature != null) {
 		state.targetTemperature = null
@@ -241,6 +253,11 @@ async function refreshAllDevices(platform) {
 
 					break
 				case 'AirQualitySensor':
+					// An offline pod's readings are frozen, the cached ones are kept
+					if (isPodOffline(platform, device.id)) {
+						break
+					}
+
 					// Update Air Quality state, note: updateHomeKit gets called within StateHandler.js, e.g. GET when prop === 'update'
 					accessory.state.update(accessory.Utils.airQualityStateFromDeviceMeasurements(device.measurements))
 

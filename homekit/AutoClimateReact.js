@@ -234,6 +234,9 @@ export default class AutoClimateReact {
 		this.offSince = null
 		/** @type {{time: number, value: number}[]} */
 		this.samples = []
+		// When the pod was first seen offline: AUTO waits, and the re-send give-up clock stops (see onRefresh)
+		/** @type {null|number} */
+		this.offlineSince = null
 		this.resetClimateReactResend()
 	}
 
@@ -430,6 +433,13 @@ export default class AutoClimateReact {
 	 * With no direction yet, decide from Sensibo's history of the room with the AC off, or from where the room sits
 	 */
 	async decideFromHistory() {
+		// The room's reading is frozen: decide once the pod is back (onRefresh retries a pending history read)
+		if (this.device.podOffline()) {
+			this.historyPending = true
+
+			return
+		}
+
 		// HomeKit sends several characteristics at once (Active, mode, setpoints), so share one history lookup
 		this.historyLookup ??= this.historicalSlope().finally(() => {
 			this.historyLookup = null
@@ -486,7 +496,8 @@ export default class AutoClimateReact {
 	apply() {
 		const device = this.device
 
-		if (!this.state.active || !this.state.auto) {
+		// An offline pod takes no commands and its reading is frozen: onRefresh applies again once it is back
+		if (!this.state.active || !this.state.auto || device.podOffline()) {
 			return
 		}
 
@@ -655,11 +666,39 @@ export default class AutoClimateReact {
 	}
 
 	/**
+	 * The pod is back: the time it was offline does not count towards giving up on re-sends, and the drift is observed
+	 * afresh (onRefresh then points the AC from the fresh reading)
+	 * @param {number} now
+	 */
+	resumeAfterOffline(now) {
+		if (this.climateReactMismatchSince !== null) {
+			this.climateReactMismatchSince += now - this.offlineSince
+		}
+
+		this.offlineSince = null
+		this.offSince = null
+		this.samples = []
+	}
+
+	/**
 	 * Called after every state refresh from Sensibo
 	 */
 	onRefresh() {
 		const now = Date.now()
 		const acState = this.acState
+
+		// An offline pod's reading is frozen and commands to it fail: decide and send nothing until it is back
+		if (this.device.podOffline()) {
+			this.offlineSince ??= now
+
+			return
+		}
+
+		const resumed = this.offlineSince !== null
+
+		if (resumed) {
+			this.resumeAfterOffline(now)
+		}
 
 		if (acState.active) {
 			this.offSince = null
@@ -696,9 +735,10 @@ export default class AutoClimateReact {
 		}
 
 		// The AC drifted from what AUTO points it at (e.g. a target migrated from an older version, or a change made
-		// outside HomeKit): point it back
-		if (this.state.direction !== null
-			&& (acState.mode !== this.state.direction || Math.abs(acState.targetTemperature - this.state.target) > 0.01)) {
+		// outside HomeKit): point it back. After the pod was offline, point it from the fresh reading. Applied after the
+		// re-send check above, so the re-send give-up clock carries on from where it stopped.
+		if (resumed || (this.state.direction !== null
+			&& (acState.mode !== this.state.direction || Math.abs(acState.targetTemperature - this.state.target) > 0.01))) {
 			this.apply()
 		}
 

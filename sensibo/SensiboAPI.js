@@ -401,7 +401,8 @@ export default async function (platform) {
 
 		getAllDevices: async () => {
 			const path = '/users/me/pods'
-			const queryString = 'fields=id,acState,measurements,location,occupancy,smartMode,motionSensors,filtersCleaning,serial,pureBoostConfig,homekitSupported,remoteCapabilities,room,temperatureUnit,productModel'
+			// measurements carries its own time; connectionStatus says whether Sensibo still reaches the pod (see podConnection.js)
+			const queryString = 'fields=id,acState,measurements,connectionStatus,location,occupancy,smartMode,motionSensors,filtersCleaning,serial,pureBoostConfig,homekitSupported,remoteCapabilities,room,temperatureUnit,productModel'
 			let allDevices
 
 			try {

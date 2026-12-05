@@ -154,9 +154,14 @@ export function acDevice(acState, overrides) {
 			...acState
 		},
 		measurements: {
+			time: {
+				time: new Date().toISOString(),
+				secondsAgo: 30
+			},
 			temperature: 26.5,
 			humidity: 50
 		},
+		connectionStatus: { isAlive: true },
 		smartMode: { enabled: false },
 		remoteCapabilities: {
 			modes: {

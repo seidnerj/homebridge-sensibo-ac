@@ -41,7 +41,10 @@ class AirQualitySensor extends SensiboAccessory {
 			this.cachedState.airQuality = {}
 		}
 
-		this.state = this.cachedState.airQuality[this.id] = this.Utils.airQualityStateFromDeviceMeasurements(device.measurements)
+		// An offline pod's readings are frozen: keep the stored ones rather than caching those (see podConnection.js)
+		const previousState = this.podOffline() ? this.cachedState.airQuality[this.id] : undefined
+
+		this.state = this.cachedState.airQuality[this.id] = previousState ?? this.Utils.airQualityStateFromDeviceMeasurements(device.measurements)
 		this.state = new Proxy(this.state, StateHandler(this, platform))
 		this.stateManager = StateManager(this, platform)
 
@@ -167,6 +170,11 @@ class AirQualitySensor extends SensiboAccessory {
 	}
 
 	updateHomeKit() {
+		// Everything here is a reading: an offline pod's are frozen, not logged or pushed, reads answer No Response (StateManager)
+		if (this.podOffline()) {
+			return
+		}
+
 		// log new state with FakeGato
 		// Note: Display of CO2 history doesn't appear to be possible due to Eve / FakeGato limitations - see Github issue #110
 		if (this.loggingService) {

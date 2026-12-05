@@ -116,6 +116,12 @@ export declare type RemoteCapabilities = {
 	modes: { [mode: string]: RemoteMode }
 }
 
+/** Whether Sensibo can reach the pod; it keeps returning an offline pod with its last readings */
+export declare type ConnectionStatus = {
+	isAlive: boolean,
+	lastSeen?: Timestamp
+}
+
 /** A device (pod) as getAllDevices returns it */
 export declare type Device = {
 	id: string,
@@ -126,6 +132,7 @@ export declare type Device = {
 	location: Location,
 	acState: AcState,
 	measurements: Measurements,
+	connectionStatus?: ConnectionStatus,
 	smartMode: ClimateReactState,
 	motionSensors?: MotionSensor[],
 	filtersCleaning?: FiltersCleaning,
