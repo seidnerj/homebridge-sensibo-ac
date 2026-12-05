@@ -92,10 +92,15 @@ function reportedClimateReactState(state) {
 }
 
 /**
+ * @typedef {ClimateReactSetup & {startTemperature: null|number}} ReportedClimateReactSetup  with the target temperature
+ *   its on state sets, as Sensibo reports it (in the state's unit; null without one)
+ */
+
+/**
  * The Climate React setup Sensibo holds (rev 15 item 54b, rev 16 item 63b): the direction is the mode of its on state,
  * and for a stop-only setup the mode of its off state
  * @param   {any}  smartMode  the device's smartMode from the Sensibo response
- * @returns {null|ClimateReactSetup}
+ * @returns {null|ReportedClimateReactSetup}
  */
 export function climateReactSetupFrom(smartMode) {
 	if (!smartMode) {
@@ -114,6 +119,7 @@ export function climateReactSetupFrom(smartMode) {
 		return !state.on
 	})
 	const direction = starting?.mode ?? stopping?.mode ?? null
+	const startRaw = !starting ? null : starting === lowState ? smartMode.lowTemperatureState : smartMode.highTemperatureState
 
 	return {
 		enabled: !!smartMode.enabled,
@@ -121,7 +127,8 @@ export function climateReactSetupFrom(smartMode) {
 		high: Number.isFinite(smartMode.highTemperatureThreshold) ? smartMode.highTemperatureThreshold : null,
 		lowState,
 		highState,
-		direction: isDirection(direction) ? direction : null
+		direction: isDirection(direction) ? direction : null,
+		startTemperature: Number.isFinite(startRaw?.targetTemperature) ? startRaw.targetTemperature : null
 	}
 }
 
@@ -234,6 +241,10 @@ export default class AutoClimateReact {
 		// Set by a fan, swing or light change in AUTO: the next refresh writes Climate React with them; cleared only by a
 		// write that landed
 		this.climateReactDirty = false
+		// The target temperature the on state of Sensibo's Climate React sets (see climateReactSetupFrom); after a write
+		// landed, what the plugin sent
+		/** @type {null|number} */
+		this.reportedStartTemperature = null
 		// A force-off that failed is sent again at the next refresh while the AC is still wanted off and reported off
 		this.forceOffPending = false
 
@@ -814,6 +825,7 @@ export default class AutoClimateReact {
 		this.raw = raw
 		this.climateReactAssumed = false
 		this.acAssumed = false
+		this.reportedStartTemperature = setup?.startTemperature ?? null
 		this.reported = {
 			on,
 			mode,
@@ -1141,6 +1153,13 @@ export default class AutoClimateReact {
 			this.climateReactSent = null
 		}
 
+		// The thresholds and states match, but the on state sets another temperature than the plugin sends (e.g. not the
+		// brokenThermostat extreme): written again, with exactly the value that is then compared
+		if (matches && climateReact.enabled && !climateReact.stopOnly && this.reportedStartTemperature !== null
+			&& Math.abs(this.reportedStartTemperature - this.climateReactStateTemperature(climateReact.direction)) > 0.01) {
+			this.climateReactDirty = true
+		}
+
 		if (matches && !(this.climateReactDirty && climateReact.enabled)) {
 			return null
 		}
@@ -1389,6 +1408,19 @@ export default class AutoClimateReact {
 	}
 
 	/**
+	 * The target temperature a Climate React state for `mode` carries, as sent: the AUTO target, or the brokenThermostat
+	 * extreme, in the AC's unit
+	 * @param   {string}  mode  'COOL' or 'HEAT'
+	 * @returns {number}
+	 */
+	climateReactStateTemperature(mode) {
+		const device = this.device
+		const temperature = this.platform.brokenThermostat ? device.Utils.brokenThermostatTemperature(mode) : this.state.target
+
+		return device.usesFahrenheit ? device.Utils.toFahrenheit(temperature) : temperature
+	}
+
+	/**
 	 * The smartMode payload for a wanted Climate React: thresholds and states from the policy, each state carrying the
 	 * mode's fan and swing capabilities, the light, the AUTO target (the brokenThermostat extreme), in the AC's unit
 	 * @param   {WantedClimateReact}  climateReact
@@ -1422,11 +1454,10 @@ export default class AutoClimateReact {
 
 			const mode = state.mode
 			const capabilities = device.capabilities[mode] ?? {}
-			const temperature = this.platform.brokenThermostat ? device.Utils.brokenThermostatTemperature(mode) : this.state.target
 			const built = {
 				on: state.on,
 				mode: mode.toLowerCase(),
-				targetTemperature: device.usesFahrenheit ? device.Utils.toFahrenheit(temperature) : temperature,
+				targetTemperature: this.climateReactStateTemperature(mode),
 				temperatureUnit: device.temperatureUnit
 			}
 
@@ -1514,6 +1545,10 @@ export default class AutoClimateReact {
 			}
 
 			const states = climateReact.enabled ? climateReactStates(climateReact) : null
+
+			if (climateReact.enabled) {
+				this.reportedStartTemperature = this.climateReactStateTemperature(climateReact.direction)
+			}
 
 			this.climateReactAssumed = true
 			this.reported = {

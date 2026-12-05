@@ -1001,6 +1001,49 @@ describe('AUTO wiring: what Sensibo answers', () => {
 	})
 })
 
+describe('AUTO wiring: the temperature Climate React starts the AC at', () => {
+	for (const [name, brokenThermostat, sent] of [['the brokenThermostat extreme', true, 30], ['the AUTO target', false, 25]]) {
+		test(`a setup with the right thresholds but another start temperature is rewritten to ${name}, once`, async () => {
+			const ac = autoAc({ brokenThermostat }, {
+				on: false,
+				mode: 'cool',
+				room: 20,
+				smartMode: {
+					enabled: true,
+					type: 'temperature',
+					lowTemperatureThreshold: 24,
+					highTemperatureThreshold: 26,
+					lowTemperatureState: {
+						on: true,
+						mode: 'heat',
+						targetTemperature: 23,
+						temperatureUnit: 'C'
+					},
+					highTemperatureState: {
+						on: false,
+						mode: 'heat',
+						targetTemperature: 23,
+						temperatureUnit: 'C'
+					}
+				}
+			})
+
+			ac.auto.setTarget(25)
+			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+			await ac.refresh()
+			await run(ac, 9, 0)
+
+			const writes = ac.climateReactSends()
+
+			assert.equal(writes.length, 1, JSON.stringify(writes))
+			assert.equal(writes[0].lowTemperatureThreshold, 24)
+			assert.equal(writes[0].highTemperatureThreshold, 26)
+			assert.equal(writes[0].lowTemperatureState.targetTemperature, sent)
+			assert.equal(ac.auto.climateReactDirty, false)
+		})
+	}
+})
+
 describe('AUTO wiring: guards around the user\'s commands', () => {
 	/**
 	 * An AC heating in AUTO: Climate React for HEAT set up and the AC on in HEAT
@@ -1219,8 +1262,24 @@ describe('AUTO wiring: settings and reading Sensibo', () => {
 				on: false,
 				mode: 'HEAT'
 			},
-			direction: 'HEAT'
+			direction: 'HEAT',
+			startTemperature: null
 		})
+		assert.equal(climateReactSetupFrom({
+			enabled: true,
+			lowTemperatureThreshold: 24,
+			highTemperatureThreshold: 26,
+			lowTemperatureState: {
+				on: false,
+				mode: 'cool',
+				targetTemperature: 16
+			},
+			highTemperatureState: {
+				on: true,
+				mode: 'cool',
+				targetTemperature: 25
+			}
+		}).startTemperature, 25)
 		assert.equal(climateReactSetupFrom({
 			enabled: true,
 			lowTemperatureThreshold: 24,
