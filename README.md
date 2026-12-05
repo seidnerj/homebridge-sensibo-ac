@@ -161,6 +161,8 @@ See below the table for additional details on these settings.
 | `climateReactAsAuto` |  When set to `true`, HomeKit AUTO is implemented with Climate React instead of the AC's own auto mode, and COOL/HEAT also run through Climate React. Climate React is fully managed by the plugin (no switch). See below  |          |  `false` |  Boolean  |
 | `climateReactAutoWindow` |  With `climateReactAsAuto`, show the AUTO target as a 2-degree window (24-26 for 25) instead of on both handles (25-25). Moving either handle slides the window  |          |  `false` |  Boolean  |
 | `armForces` |  With `climateReactAsAuto`, which commands AUTO sends again when the AC seems to have missed one: `off` after a lost stop (the room keeps moving the way the AC pushed it after Sensibo reports it off), `start` after a lost start. Unsent ones are only logged. Must be an object with both keys, e.g. `{"off": true, "start": false}`  |          |  `{"off": true, "start": false}` |  Object  |
+| `autoFanSpeed` |  With `climateReactAsAuto`, the fan in AUTO: `manual` keeps your level, `quiet` always sends low, `fast` sends high when a run starts more than 2 °C from the target, else low. An entry in `devices` overrides it for one AC. See below  |          |  `"manual"` |  String  |
+| `autoSwing` |  With `climateReactAsAuto`, `true` points the louver down when heating (`fixedBottom`) and up when cooling (`fixedTop`) in AUTO. An entry in `devices` overrides it for one AC. See below  |          |  `false` |  Boolean  |
 | `sharedOutdoorUnit` |  With `climateReactAsAuto`, for ACs on one outdoor unit: AUTO does not arm one AC for cooling or heating from its room estimate while another AC is armed for the opposite mode (a mode picked by hand is not limited)  |          |  `false` |  Boolean  |
 | `brokenThermostat` |  When set to `true`, always sends the AC its coldest setting in COOL and hottest in HEAT, so the AC never stops on its own. Something else (e.g. Climate React) must turn it off  |          |  `false` |  Boolean  |
 | `enableRepeatClimateReactAction` |  When set to `true`, re-sends the last Climate React action when nothing changed the AC since, in case the AC missed it  |          |  `false` |  Boolean  |
@@ -176,7 +178,7 @@ See below the table for additional details on these settings.
 | `modesToExclude`           |  Add modes to *exclude* from the accessory in the Home app (leave empty to keep all available modes). Valid values: AUTO, COOL, DRY, FAN, HEAT  |          |     -    |  String[]  |
 | `recreateAccessories` |  Sensibo device IDs whose AC accessory HomeKit should see as new: it gets a new identity and the old one is removed, so its room, name and automations are lost. For when the Home app keeps showing stale data for an AC  |          |     -    |  String[]  |
 | `temperatureRanges` |  Temperatures (Celsius) each mode really supports, for all ACs: `{"cool": ["[16,30]"], "heat": ["[8]", "[16,30]"]}`. See below  |          |     -    |  Object  |
-| `devices` |  Per-AC overrides of `temperatureRanges`: `[{"room": "Study", "temperatureRanges": {"heat": ["[18,30]"]}}]`, matched by device ID, else Sensibo room name  |          |     -    |  Object[]  |
+| `devices` |  Per-AC overrides of `temperatureRanges`, `autoFanSpeed` and `autoSwing`, and the swing positions the AC really has (`verticalSwing`, `horizontalSwing`): `[{"room": "Study", "temperatureRanges": {"heat": ["[18,30]"]}, "verticalSwing": false}]`, matched by device ID, else Sensibo room name  |          |     -    |  Object[]  |
 | `debug`                    |  When set to `true`, the plugin will write extra logs for debugging purposes  |          |  `false` |  Boolean  |
 
 \* *only apiKey OR username / password are required, not both*
@@ -294,6 +296,26 @@ Many ACs have no real auto mode, or a poor one. With `"climateReactAsAuto": true
 - In AUTO the plugin never sends the AC's own auto mode or auto fan, to the AC or in Climate React: an auto fan is sent as `low` (or the lowest other level the AC has), and an AC found in its own auto mode is sent the direction AUTO is in. COOL, HEAT, FAN and DRY send the fan as set.
 
 Requires both COOL and HEAT. AUTO is always shown: if `modesToExclude` lists it, that entry is ignored with a warning. The Climate React switches are turned off, since the plugin owns Climate React.
+
+#### Fan and swing in AUTO
+
+With `climateReactAsAuto`, AUTO can also pick the fan speed and point the louver for each run:
+
+- `"autoFanSpeed"`: `"manual"` (default) keeps the fan level you set (an auto fan is still sent as low), `"quiet"` always sends low, and `"fast"` sends high when a run starts more than 2 °C from the target, else low.
+- `"autoSwing": true` points the vertical louver down when heating (`fixedBottom`) and up when cooling (`fixedTop`). If the AC does not have that position, the nearest one it has on the same side is used (down: `fixedMiddleBottom`, then `fixedMiddle`; up: `fixedMiddleTop`, then `fixedMiddle`), else the louver is left as it is. The horizontal louver is not changed.
+- Both are chosen once, when a run starts (AUTO picked or switched on, or a new heating or cooling direction), and go into Climate React and the AC command together, so they cost no extra commands (and no extra beeps). They do not change during the run.
+- A fan speed or swing you change in HomeKit while in AUTO wins until you switch AUTO off and on, or pick AUTO again. It is kept across restarts.
+
+Each AC can override `autoFanSpeed` and `autoSwing` in `devices`, and can say which louvers and positions it really has, since Sensibo's list is not always right. `verticalSwing` and `horizontalSwing` are each `false` (the AC has no such louver) or a list of the positions it takes, by Sensibo's names (vertical: `stopped`, `fixedTop`, `fixedMiddleTop`, `fixedMiddle`, `fixedMiddleBottom`, `fixedBottom`, `rangeTop`, `rangeMiddle`, `rangeBottom`, `rangeFull`, `horizontal`, `both`; horizontal: `stopped`, `fixedLeft`, `fixedCenterLeft`, `fixedCenter`, `fixedCenterRight`, `fixedRight`, `fixedLeftRight`, `rangeCenter`, `rangeFull`). Left out, everything Sensibo lists for the mode counts. The plugin never sends a swing position the AC does not take: with `false`, no command sends anything for that louver (AUTO, COOL, HEAT, Climate React and HomeKit's swing), and HomeKit shows no swing control for it; a list without `rangeFull` also hides HomeKit's swing control, which can only turn the full swing on and off. An unknown position name stops Homebridge at startup with an error naming the AC.
+
+```json
+"autoFanSpeed": "quiet",
+"autoSwing": true,
+"devices": [
+    {"room": "Living Room", "verticalSwing": false, "horizontalSwing": false},
+    {"room": "Study", "autoFanSpeed": "fast", "verticalSwing": ["stopped", "fixedTop", "fixedBottom", "rangeFull"]}
+]
+```
 
 In AUTO, control the AC only from HomeKit (the Home app or Siri). Use the Sensibo app only to view: its Auto mode is the AC's own auto mode, its Climate React edits are overwritten by the plugin, and mode, target or on/off changes there bypass AUTO. The AC's own remote is invisible to Sensibo, and within 45 minutes of a stop the plugin's lost-stop recovery switches such a start off after 10-20 minutes.
 

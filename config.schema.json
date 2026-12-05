@@ -214,6 +214,25 @@
 					}
 				}
 			},
+			"autoFanSpeed": {
+				"title": "Climate React As Auto: Fan Speed",
+				"description": "The fan in AUTO: Manual keeps your level, Quiet always sends low, Fast sends high when a run starts more than 2 °C from the target, else low",
+				"type": "string",
+				"default": "manual",
+				"oneOf": [
+					{ "title": "Manual", "enum": ["manual"] },
+					{ "title": "Quiet", "enum": ["quiet"] },
+					{ "title": "Fast", "enum": ["fast"] }
+				],
+				"required": false
+			},
+			"autoSwing": {
+				"title": "Climate React As Auto: Point The Louver",
+				"description": "In AUTO, point the vertical louver down when heating and up when cooling (or the nearest position the AC has on that side). The horizontal louver is not changed",
+				"type": "boolean",
+				"default": false,
+				"required": false
+			},
 			"sharedOutdoorUnit": {
 				"title": "Climate React As Auto: ACs Share One Outdoor Unit",
 				"description": "AUTO does not arm one AC for cooling or heating from its room estimate while another AC is armed for the opposite mode. Modes picked by hand are not limited",
@@ -337,13 +356,42 @@
 					}
 			},
 			"devices": {
-				"title": "Per-AC Temperature Ranges",
-				"description": "Override the supported temperature ranges for one AC, matched by its Sensibo room name or device ID",
+				"title": "Per-AC Settings",
+				"description": "Override the supported temperature ranges, AUTO's fan speed and louver, and the swing positions for one AC, matched by its Sensibo room name or device ID",
 				"type": "array",
 				"items": {
 					"type": "object",
 					"properties": {
 						"room": { "title": "Room name or device ID", "type": "string", "required": true },
+						"autoFanSpeed": {
+							"title": "Fan Speed In AUTO (overrides the global setting)",
+							"type": "string",
+							"oneOf": [
+								{ "title": "Manual", "enum": ["manual"] },
+								{ "title": "Quiet", "enum": ["quiet"] },
+								{ "title": "Fast", "enum": ["fast"] }
+							]
+						},
+						"autoSwing": {
+							"title": "Point The Louver In AUTO (overrides the global setting)",
+							"type": "boolean"
+						},
+						"verticalSwing": {
+							"title": "Vertical Swing Positions",
+							"description": "false if the AC has no vertical louver, else the positions it takes. Leave unset for everything Sensibo lists",
+							"oneOf": [
+								{ "type": "boolean", "enum": [false] },
+								{ "type": "array", "minItems": 1, "items": { "type": "string", "enum": ["stopped", "fixedTop", "fixedMiddleTop", "fixedMiddle", "fixedMiddleBottom", "fixedBottom", "rangeTop", "rangeMiddle", "rangeBottom", "rangeFull", "horizontal", "both"] } }
+							]
+						},
+						"horizontalSwing": {
+							"title": "Horizontal Swing Positions",
+							"description": "false if the AC has no horizontal louver, else the positions it takes. Leave unset for everything Sensibo lists",
+							"oneOf": [
+								{ "type": "boolean", "enum": [false] },
+								{ "type": "array", "minItems": 1, "items": { "type": "string", "enum": ["stopped", "fixedLeft", "fixedCenterLeft", "fixedCenter", "fixedCenterRight", "fixedRight", "fixedLeftRight", "rangeCenter", "rangeFull"] } }
+							]
+						},
 						"temperatureRanges": {
 							"type": "object",
 							"properties": {
