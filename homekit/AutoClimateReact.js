@@ -221,6 +221,9 @@ export default class AutoClimateReact {
 		this.acSent = null
 		/** @type {null|{key: string, at: number, since: number, gaveUp: boolean}} */
 		this.climateReactSent = null
+		// reported.climateReact is what the plugin last wrote, not yet what Sensibo reported (cleared by observe): a
+		// match then proves nothing, so the re-send clocks keep running
+		this.climateReactAssumed = false
 		// Set by a fan, swing or light change in AUTO: the next refresh writes Climate React with them
 		this.climateReactDirty = false
 		// A force-off that failed is sent again at the next refresh while the AC is still wanted off and reported off
@@ -590,6 +593,7 @@ export default class AutoClimateReact {
 		const setup = climateReactSetupFrom(raw.smartMode)
 
 		this.raw = raw
+		this.climateReactAssumed = false
 		this.reported = {
 			on,
 			mode,
@@ -799,7 +803,8 @@ export default class AutoClimateReact {
 
 	/**
 	 * Second pass of a refresh: step the policy and send what differs. After a write lands, Sensibo's report is updated
-	 * from it and the policy steps once more (rev 15 item 54d). An offline pod gets no step and no sends.
+	 * from it (assumed until the next refresh, and not for a stop-only Climate React) and the policy steps once more
+	 * (rev 15 item 54d). An offline pod gets no step and no sends.
 	 * @param   {Object}       raw   the device from the Sensibo response
 	 * @param   {null|number}  pass  this refresh, so pods stepped earlier in it count as armed for the group rule
 	 * @returns {Promise<void>}
@@ -905,9 +910,12 @@ export default class AutoClimateReact {
 
 		const matches = climateReactMatches(reported.climateReact, climateReact, this.device.usesFahrenheit)
 
-		if (matches && !(this.climateReactDirty && climateReact.enabled)) {
+		// Only Sensibo's own report ends the mismatch: a write it accepts but does not store keeps its pacing
+		if (matches && !this.climateReactAssumed) {
 			this.climateReactSent = null
+		}
 
+		if (matches && !(this.climateReactDirty && climateReact.enabled)) {
 			return null
 		}
 
@@ -1236,8 +1244,15 @@ export default class AutoClimateReact {
 				return false
 			}
 
+			// A stop-only setup is not assumed taken: the policy's 6 minute fallback (rev 16 item 57) waits for Sensibo
+			// to report it
+			if (climateReact.stopOnly) {
+				return true
+			}
+
 			const states = climateReact.enabled ? climateReactStates(climateReact) : null
 
+			this.climateReactAssumed = true
 			this.reported = {
 				...this.reported,
 				climateReact: climateReact.enabled

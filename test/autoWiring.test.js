@@ -645,6 +645,43 @@ describe('AUTO wiring: what Sensibo answers', () => {
 		})
 	}
 
+	test('a Climate React write Sensibo accepts but does not store is sent again every 3 minutes, not every refresh', async () => {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'cool',
+			room: 20
+		})
+
+		ac.platform.sensiboApi.setDeviceClimateReactState = async (id, smartMode) => {
+			ac.calls.push(['setDeviceClimateReactState', id, smartMode])
+		}
+		ac.auto.setTarget(25)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await ac.refresh()
+		await run(ac, 12, 0)
+
+		// at 0, 3, 6, 9 and 12 minutes (refreshes every 90 s)
+		assert.equal(ac.climateReactSends().length, 5, JSON.stringify(ac.climateReactSends().map(smartMode => {
+			return smartMode.enabled
+		})))
+	})
+
+	test('a stop-only Climate React Sensibo accepts but does not store is replaced by a disable after 6 minutes', async () => {
+		const ac = await stopOnlyAc(smartMode => {
+			return !isStopOnly(smartMode)
+		})
+
+		await run(ac, 4.5, 0)
+		assert.equal(ac.auto.memory.stopOnly.matched, false)
+		assert.ok(ac.climateReactSends().every(smartMode => {
+			return smartMode.enabled
+		}))
+
+		await run(ac, 3, 0)
+		assert.equal(ac.climateReactSends().at(-1).enabled, false)
+		assert.equal(ac.sensibo.smartMode.enabled, false)
+	})
+
 	test('a stop-only Climate React that hit a 429 is not taken as Sensibo refusing it', async () => {
 		const ac = await stopOnlyAc(smartMode => {
 			if (!smartMode.lowTemperatureState) {
