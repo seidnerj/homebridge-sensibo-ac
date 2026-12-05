@@ -34,6 +34,9 @@ const AC_POWER = 24
 // An open door pulls the air toward this, hours
 const DOOR_OUTSIDE = 8
 const DOOR_HOURS = 0.05
+// A reading-only disturbance reaches its size with this time constant, and fades after it ends with this one
+const OFFSET_IN = 3 * MINUTE
+const OFFSET_BACK = 5 * MINUTE
 // repeatClimateReactAction looks at a Climate React change only once it is this old
 const REPEAT_MIN_GAP = 45 * 1000
 
@@ -79,7 +82,11 @@ export function prng(seed) {
  * @property {Object[]}  [silences]  {pod, from, to}: the pod takes no readings (offline); Sensibo's Climate React, which
  *   acts on them, does nothing meanwhile
  * @property {boolean}   [rejectStopOnly]  Sensibo rejects a Climate React write whose start side is null (rev 16 item
- *   57): the write fails and Sensibo keeps what it held
+ *   57): the write fails and Sensibo keeps what it held, and the sender tells the next step (rev 17 item 69)
+ * @property {Object[]}  [readingOffsets]  {pod, from, to, size}: the pod's readings (not the room) move by size, °C
+ *   (a dip or a bump near the sensor), and come back after it ends (rev 17 item 70); Climate React acts on them
+ * @property {null|{direction: null|string, lastMode: null|string}}  [legacy]  every pod starts with no memory from this
+ *   stored state.direction and state.lastMode (rev 17 item 70)
  * @property {Object[]}  actions   {time, pod, action: 'target'|'activeOff'|'activeOn'|'restart'|'remote'|'manual'|'auto',
  *   value?}, or with `when(pod, now)` instead of time: fires at the first refresh it returns true. A restart resumes all
  *   pods from their last save; with value {lost: true} every saved memory is lost and the plugin starts from
@@ -130,7 +137,12 @@ export function simulate(options) {
 			auto: true,
 			manualMode: null,
 			pendingUserTransition: true,
-			memory: migrateMemory(null, null, START),
+			// Rev 17 item 70: optionally from a stored state.direction and state.lastMode with no memory
+			memory: migrateMemory(null, options.legacy?.direction ?? null, options.legacy?.lastMode ?? null, START),
+			// state.lastMode, written on every 'lastMode' event (rev 17 item 66b)
+			lastMode: options.legacy?.lastMode ?? null,
+			// Sensibo rejected a stop-only write since the last step (rev 17 item 69)
+			stopOnlyRejected: false,
 			saved: null,
 			sensibo: {
 				on: false,
@@ -185,6 +197,23 @@ export function simulate(options) {
 		}
 	})
 	let outdoorMode = null
+	/**
+	 * Rev 17 item 70: what the reading-only disturbances add to a pod's reading now. Each one moves the reading toward
+	 * its size within minutes while it lasts, then the reading comes back over about 15 minutes (the rebound real rooms
+	 * show: the walls never moved)
+	 * @param {Object} pod
+	 * @param {number} now
+	 * @returns {number} °C
+	 */
+	const readingOffset = (pod, now) => {
+		return (options.readingOffsets ?? []).filter(entry => {
+			return entry.pod === pod.index && now >= entry.from
+		}).reduce((sum, entry) => {
+			const reached = entry.size * (1 - Math.exp(-(Math.min(now, entry.to) - entry.from) / OFFSET_IN))
+
+			return sum + (now < entry.to ? reached : reached * Math.exp(-(now - entry.to) / OFFSET_BACK))
+		}, 0)
+	}
 	/**
 	 * The IR command for Sensibo's current state reaches the AC, unless the injector loses it
 	 * @param {Object} pod
@@ -355,6 +384,11 @@ export function simulate(options) {
 				// Rev 16 item 57: Sensibo may reject a start side of null
 				const rejected = options.rejectStopOnly && climateReactWanted.enabled && climateReactWanted.stopOnly
 				const ok = !rejected && !fails(pod, 'climateReact', now)
+
+				// Rev 17 item 69: the sender tells the next step
+				if (rejected) {
+					pod.stopOnlyRejected = true
+				}
 
 				pod.sends.push({
 					time: now,
@@ -535,7 +569,8 @@ export function simulate(options) {
 					// state.direction is written on every step: a lost memory still has it
 					const direction = memory ? legacyDirection(memory) : lost ? legacyDirection(each.memory) : null
 
-					each.memory = migrateMemory(memory, direction, now + 2 * MINUTE)
+					// state.lastMode survives too (rev 17 item 66b)
+					each.memory = migrateMemory(memory, direction, each.lastMode, now + 2 * MINUTE)
 					each.skipUntil = now + 2 * MINUTE
 					each.attempts = {
 						ac: null,
@@ -644,8 +679,11 @@ export function simulate(options) {
 					climateReact: other.sensibo.climateReact,
 					armed: other.active && other.auto && other.memory.phase === 'ARMED' ? other.memory.direction : null
 				}
-			})
+			}),
+			stopOnlyRejected: pod.stopOnlyRejected
 		}
+
+		pod.stopOnlyRejected = false
 		const before = legacyDirection(pod.memory)
 		const runningBefore = pod.memory.acRun?.mode ?? null
 		const result = step(pod.memory, observation, settings, now)
@@ -663,6 +701,10 @@ export function simulate(options) {
 
 		for (const event of result.events) {
 			pod.eventCounts[event.type] = (pod.eventCounts[event.type] ?? 0) + 1
+
+			if (event.type === 'lastMode') {
+				pod.lastMode = event.to
+			}
 
 			if (event.type === 'phase') {
 				pod.phases.push({
@@ -793,7 +835,7 @@ export function simulate(options) {
 			}
 
 			const jitter = (random() * 2 - 1) * 0.1
-			const value = Math.round((pod.air + jitter) * 10) / 10
+			const value = Math.round((pod.air + jitter + readingOffset(pod, now)) * 10) / 10
 			const previous = pod.readings[pod.readings.length - 1]?.value
 
 			pod.readings.push({

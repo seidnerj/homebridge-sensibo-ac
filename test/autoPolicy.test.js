@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-	climateReactMatches, climateReactStates, currentEstimate, initialMemory, legacyDirection, migrateMemory, startAllowed, step
+	climateReactMatches, climateReactStates, currentEstimate, initialMemory, lastMode, legacyDirection, migrateMemory, startAllowed, step
 } from '../homekit/autoPolicy.js'
 import { climateReactThresholds } from '../homekit/climateReactThresholds.js'
 
@@ -48,6 +48,7 @@ function observation(time, overrides) {
 		readingTime: time,
 		userTransition: false,
 		otherPods: [],
+		stopOnlyRejected: false,
 		...overrides,
 		reported: {
 			on: false,
@@ -172,15 +173,15 @@ function ramp(start, slope, from) {
 }
 
 test('migration: HEAT/COOL becomes ARMED, null UNDECIDED, and invalid timers count as expired', () => {
-	assert.equal(migrateMemory(undefined, 'HEAT', NOW).phase, 'ARMED')
-	assert.equal(migrateMemory(undefined, 'HEAT', NOW).direction, 'HEAT')
-	assert.equal(migrateMemory(undefined, 'COOL', NOW).direction, 'COOL')
-	assert.equal(migrateMemory(undefined, null, NOW).phase, 'UNDECIDED')
-	assert.equal(migrateMemory({ version: 7 }, null, NOW).phase, 'UNDECIDED')
+	assert.equal(migrateMemory(undefined, 'HEAT', null, NOW).phase, 'ARMED')
+	assert.equal(migrateMemory(undefined, 'HEAT', null, NOW).direction, 'HEAT')
+	assert.equal(migrateMemory(undefined, 'COOL', null, NOW).direction, 'COOL')
+	assert.equal(migrateMemory(undefined, null, null, NOW).phase, 'UNDECIDED')
+	assert.equal(migrateMemory({ version: 7 }, null, null, NOW).phase, 'UNDECIDED')
 	assert.equal(migrateMemory({
 		version: 1,
 		phase: 'BOGUS'
-	}, 'COOL').phase, 'ARMED')
+	}, 'COOL', null, NOW).phase, 'ARMED')
 
 	const migrated = migrateMemory({
 		version: 1,
@@ -190,7 +191,7 @@ test('migration: HEAT/COOL becomes ARMED, null UNDECIDED, and invalid timers cou
 		cooldownUntil: { COOL: Number.NaN },
 		lastRunEnd: null,
 		estimates: 'none'
-	}, null)
+	}, null, null, NOW)
 
 	assert.equal(migrated.phase, 'HELD')
 	assert.equal(migrated.heldUntil, null)
@@ -207,13 +208,13 @@ test('migration: HEAT/COOL becomes ARMED, null UNDECIDED, and invalid timers cou
 		version: 1,
 		phase: 'ARMED',
 		direction: null
-	}, null).phase, 'UNDECIDED')
+	}, null, null, NOW).phase, 'UNDECIDED')
 	assert.equal(migrateMemory({
 		version: 1,
 		phase: 'RUN',
 		direction: 'HEAT',
 		run: null
-	}, null).phase, 'ARMED')
+	}, null, null, NOW).phase, 'ARMED')
 	// Plain JSON survives a round trip
 	assert.deepEqual(JSON.parse(JSON.stringify(migrated)), migrated)
 
@@ -1824,15 +1825,15 @@ test('rev 16 item 56: a refresh gap under 15 minutes pauses the sustain clock, 1
 
 	const saved = JSON.parse(JSON.stringify(memory(40 * MINUTE, 6 * MINUTE)))
 
-	assert.ok(migrateMemory(saved, null, NOW).pending)
+	assert.ok(migrateMemory(saved, null, null, NOW).pending)
 	assert.equal(migrateMemory({
 		...saved,
 		lastStep: NOW - 15 * MINUTE
-	}, null, NOW).pending, null)
+	}, null, null, NOW).pending, null)
 	assert.equal(migrateMemory({
 		...saved,
 		lastStep: null
-	}, null, NOW).pending, null)
+	}, null, null, NOW).pending, null)
 })
 
 test('a gap in the refreshes restarts the AC run\'s timing', () => {
@@ -2071,6 +2072,23 @@ function offReadings(count, value) {
 }
 
 /**
+ * 15 minute means of an AC-off stretch along `value(k)`, k = 1 the latest (its bucket started 15 minutes before NOW)
+ * @param {number} count
+ * @param {(k: number) => number} value
+ * @returns {{time: number, value: number}[]}
+ */
+function offMeans(count, value) {
+	return Array.from({ length: count }, (_, index) => {
+		const k = count - index
+
+		return {
+			time: NOW - k * 15 * MINUTE,
+			value: value(k)
+		}
+	})
+}
+
+/**
  * ARMED(HEAT) three hours after a HEAT run, target lowered to 22: the AC off since, the stretch's closest and farthest
  * 15 minute means given, the room at `current` for the last 9 minutes, a COOL estimate (tau 3 h over-reads a slow room)
  * and COOL sustained for 40 minutes
@@ -2135,18 +2153,78 @@ test('rev 15 item 46: within 12 h of a HEAT run, rule 5 arms COOL only once the 
 		return event.type === 'memory'
 	}))
 
-	// Rising 0.3 °C past the stretch's lowest point: the room wants COOL
-	const rising = at(afterHeat(24.7, {
+	// Rev 17 item 64: 25.4 -> 24.4 -> 24.7 is a dip and its rebound, not a rise: the room is 0.3 °C past the stretch's
+	// lowest point but well under its highest, so no COOL (rev 15 armed COOL here)
+	const rebound = at(afterHeat(24.7, {
+		low: 24.4,
+		high: 25.4,
+		means: offMeans(6, k => {
+			return [24.6, 24.5, 24.4, 24.6, 25.0, 25.4][k - 1]
+		})
+	}, {}), 24.7)
+
+	assert.equal(rebound.memory.direction, 'HEAT', JSON.stringify(rebound.events))
+	// With no means and no stop to read the stretch's extreme from, "moved" does not count either
+	assert.equal(at(afterHeat(24.7, {
 		low: 24.4,
 		high: 25.4
+	}, {}), 24.7).memory.direction, 'HEAT')
+
+	// Rising 0.3 °C past the stretch's lowest point and at its highest: the room wants COOL
+	const rising = at(afterHeat(24.7, {
+		low: 24.4,
+		high: 24.65,
+		means: offMeans(6, k => {
+			return 24.65 - 0.05 * (k - 1)
+		})
 	}, {}), 24.7)
 
 	assert.equal(rising.memory.direction, 'COOL', JSON.stringify(rising.events))
 	// 0.1 °C is not enough
 	assert.equal(at(afterHeat(24.5, {
 		low: 24.4,
-		high: 25.4
+		high: 25.4,
+		means: offMeans(3, k => {
+			return 24.45 - 0.025 * (k - 1)
+		})
 	}, {}), 24.5).memory.direction, 'HEAT')
+
+	// Two means are too few to know the extreme; the room at the stop that began the stretch is the third value
+	const stopped = {
+		mode: 'HEAT',
+		time: NOW - 3 * HOUR,
+		temperature: 24.3
+	}
+	const twoMeans = {
+		low: 24.4,
+		high: 24.6,
+		means: offMeans(2, k => {
+			return [24.6, 24.4][k - 1]
+		})
+	}
+
+	assert.equal(at(afterHeat(24.7, twoMeans, {}), 24.7).memory.direction, 'HEAT')
+	assert.equal(at(afterHeat(24.7, twoMeans, { lastStop: stopped }), 24.7).memory.direction, 'COOL')
+	// A stop that ended at a higher room keeps the extreme above it; one from another mode, or one that did not begin
+	// the stretch, does not count
+	assert.equal(at(afterHeat(24.7, twoMeans, {
+		lastStop: {
+			...stopped,
+			temperature: 25.4
+		}
+	}), 24.7).memory.direction, 'HEAT')
+	assert.equal(at(afterHeat(24.7, twoMeans, {
+		lastStop: {
+			...stopped,
+			mode: 'COOL'
+		}
+	}), 24.7).memory.direction, 'HEAT')
+	assert.equal(at(afterHeat(24.7, twoMeans, {
+		lastStop: {
+			...stopped,
+			time: NOW - 3 * HOUR - 6 * MINUTE
+		}
+	}), 24.7).memory.direction, 'HEAT')
 
 	// Flat within 0.2 °C over the whole 3 h stretch
 	assert.equal(at(afterHeat(24.45, {
@@ -2194,23 +2272,6 @@ test('rev 15 item 46: within 12 h of a HEAT run, rule 5 arms COOL only once the 
 
 	assert.equal(summer.memory.direction, 'COOL', JSON.stringify(summer.events))
 })
-
-/**
- * 15 minute means of an AC-off stretch along `value(k)`, k = 1 the latest (its bucket started 15 minutes before NOW)
- * @param {number} count
- * @param {(k: number) => number} value
- * @returns {{time: number, value: number}[]}
- */
-function offMeans(count, value) {
-	return Array.from({ length: count }, (_, index) => {
-		const k = count - index
-
-		return {
-			time: NOW - k * 15 * MINUTE,
-			value: value(k)
-		}
-	})
-}
 
 test('rev 16 item 55: more than 12 h after a HEAT run, rule 5 still needs evidence for COOL: a 0.2 °C rise, or 2 h of level means with the room at the last one', () => {
 	/**
@@ -2376,7 +2437,10 @@ test('rev 16 item 55: more than 12 h after a HEAT run, a user transition and the
 				bucket: null,
 				low,
 				high: 27.5,
-				means: []
+				// Rising from the lowest mean to 27.3 (rev 17 item 64: the room at its extreme of the stretch)
+				means: offMeans(3, k => {
+					return [27.3, (low + 27.3) / 2, low][k - 1]
+				})
 			},
 			lastRan: old,
 			readings: offReadings(19, i => {
@@ -2404,6 +2468,27 @@ test('rev 16 item 55: more than 12 h after a HEAT run, a user transition and the
 		assert.ok(reversed.events.some(event => {
 			return event.type === 'info'
 		}))
+
+		// Rev 17 item 64: the same rise coming back from a dip (the stretch was at 28 before it) is not evidence
+		const rebound = step(memoryWith({
+			offSince: NOW - 2 * HOUR,
+			offStretch: {
+				since: NOW - 2 * HOUR,
+				bucket: null,
+				low: 26.5,
+				high: 28,
+				means: offMeans(3, k => {
+					return [27, 26.5, 28][k - 1]
+				})
+			},
+			lastRan: old,
+			readings: offReadings(19, i => {
+				return 27.5 - 2 * i * READING / HOUR
+			}),
+			...phase
+		}), observation(NOW, { room: 27.5 }), settings, NOW)
+
+		assert.deepEqual([rebound.memory.phase, rebound.memory.direction], [phase.phase, phase.direction ?? null], JSON.stringify(rebound.events))
 		// With no run remembered, the guard needs no evidence
 		assert.equal(guard({
 			...phase,
@@ -2468,7 +2553,7 @@ test('rev 16 item 55b: offStretch keeps its last 12 means, through migration', (
 
 	const saved = JSON.parse(JSON.stringify(memory))
 
-	assert.deepEqual(migrateMemory(saved, 'HEAT', NOW + 4 * HOUR).offStretch.means, means)
+	assert.deepEqual(migrateMemory(saved, 'HEAT', null, NOW + 4 * HOUR).offStretch.means, means)
 	assert.deepEqual(migrateMemory({
 		...saved,
 		offStretch: {
@@ -2478,26 +2563,26 @@ test('rev 16 item 55b: offStretch keeps its last 12 means, through migration', (
 				value: 1
 			}, null]
 		}
-	}, 'HEAT', NOW + 4 * HOUR).offStretch.means, means)
+	}, 'HEAT', null, NOW + 4 * HOUR).offStretch.means, means)
 	assert.deepEqual(migrateMemory({
 		...saved,
 		offStretch: {
 			...saved.offStretch,
 			means: undefined
 		}
-	}, 'HEAT', NOW + 4 * HOUR).offStretch.means, [])
+	}, 'HEAT', null, NOW + 4 * HOUR).offStretch.means, [])
 })
 
-test('rev 16 item 55e: migration with no stored memory counts the stored direction as the mode the AC last ran in, now', () => {
-	assert.deepEqual(migrateMemory(null, 'HEAT', NOW).lastRan, {
+test('rev 16 item 55e, rev 17 item 66a: migration with no stored memory counts the stored direction as the mode the AC last ran in, 12 h 1 min ago', () => {
+	assert.deepEqual(migrateMemory(null, 'HEAT', null, NOW).lastRan, {
 		COOL: null,
-		HEAT: NOW
+		HEAT: NOW - 12 * HOUR - MINUTE
 	})
-	assert.deepEqual(migrateMemory({ version: 7 }, 'COOL', NOW).lastRan, {
-		COOL: NOW,
+	assert.deepEqual(migrateMemory({ version: 7 }, 'COOL', null, NOW).lastRan, {
+		COOL: NOW - 12 * HOUR - MINUTE,
 		HEAT: null
 	})
-	assert.deepEqual(migrateMemory(null, null, NOW).lastRan, {
+	assert.deepEqual(migrateMemory(null, null, null, NOW).lastRan, {
 		COOL: null,
 		HEAT: null
 	})
@@ -2509,13 +2594,13 @@ test('rev 16 item 55e: migration with no stored memory counts the stored directi
 			COOL: NOW - HOUR,
 			HEAT: null
 		}
-	}, 'HEAT', NOW).lastRan, {
+	}, 'HEAT', null, NOW).lastRan, {
 		COOL: NOW - HOUR,
 		HEAT: null
 	})
 
 	// So a lost memory does not let the COOL over-read of a slow room arm COOL at the first estimate
-	const lost = migrateMemory(null, 'HEAT', NOW)
+	const lost = migrateMemory(null, 'HEAT', null, NOW)
 	const result = step({
 		...lost,
 		estimates: [estimate(28, 0.3, NOW)]
@@ -2950,7 +3035,7 @@ test('rev 16 item 59: the warning that a start went ahead without Climate React 
 	}).map(entry => {
 		return (entry.time - NOW) / MINUTE
 	}), [6, 66])
-	assert.equal(migrateMemory(JSON.parse(JSON.stringify(waited.memory)), null, NOW + 70 * MINUTE).waitWarnedAt, NOW + 66 * MINUTE)
+	assert.equal(migrateMemory(JSON.parse(JSON.stringify(waited.memory)), null, null, NOW + 70 * MINUTE).waitWarnedAt, NOW + 66 * MINUTE)
 })
 
 test('rev 16 item 60: a run Sensibo stopped during a refresh gap that no refresh saw starts a new AC-off stretch at its stop', () => {
@@ -3017,7 +3102,7 @@ test('rev 15 item 51: migration drops an Active off latch saved more than 5 minu
 			...initialMemory(null),
 			offLatch: true,
 			lastStep
-		}, null, NOW).offLatch
+		}, null, null, NOW).offLatch
 	}
 
 	assert.equal(saved(NOW - MINUTE), true)
@@ -3106,4 +3191,304 @@ test('rev 15 item 54b: climateReactMatches compares thresholds within 0.05 °C (
 		enabled: false
 	}, disabled, false), true)
 	assert.equal(climateReactMatches(setup, disabled, false), false)
+})
+
+test('rev 17 item 64: the room at a stop is the run-ward extreme of the last 5 minutes of readings, not one jittered reading', () => {
+	/**
+	 * A run in `mode` that Sensibo reports stopped at NOW, the last readings given (the newest arriving with the stop)
+	 * @param {'HEAT'|'COOL'} mode
+	 * @param {number[]} values  readings 4.5, 3 and 1.5 minutes before NOW, then the one at NOW
+	 * @returns {number}
+	 */
+	const stopAt = (mode, values) => {
+		return step(memoryWith({
+			phase: 'ARMED',
+			direction: mode,
+			acRun: {
+				mode,
+				started: NOW - HOUR,
+				since: NOW - HOUR,
+				startTemperature: 23,
+				low: 23,
+				high: 25.1,
+				nextCheck: NOW + HOUR,
+				starvedSeen: false
+			},
+			readings: values.slice(0, 3).map((value, index) => {
+				return {
+					time: NOW - (3 - index) * READING,
+					value,
+					on: true
+				}
+			}),
+			lastStep: NOW - READING
+		}), observation(NOW, {
+			room: values[3],
+			reported: {
+				on: false,
+				mode
+			}
+		}), settings, NOW).memory.lastStop.temperature
+	}
+
+	// The 4.5 minute old reading is inside the window, the newest at the stop reads 0.2 °C low
+	assert.equal(stopAt('HEAT', [25.1, 25.0, 25.1, 24.9]), 25.1)
+	assert.equal(stopAt('COOL', [22.9, 23.0, 22.9, 23.1]), 22.9)
+})
+
+test('rev 17 item 65: more than 12 h after a HEAT run, flat also needs the 8 means within 0.25 °C of each other', () => {
+	/**
+	 * Rule 5 at target 22, the HEAT run 13 hours ago, the room at 24.45 near the last mean
+	 * @param {number[]} values  the 8 means, oldest first
+	 * @returns {Object}
+	 */
+	const at = values => {
+		return step(afterHeat(24.45, {
+			low: Math.min(...values),
+			high: 25.4,
+			means: offMeans(8, k => {
+				return values[8 - k]
+			})
+		}, {
+			lastRan: {
+				COOL: null,
+				HEAT: NOW - 13 * HOUR
+			}
+		}), observation(NOW, {
+			target: 22,
+			room: 24.45
+		}), settings, NOW)
+	}
+
+	// A level window arms COOL
+	assert.equal(at([24.42, 24.4, 24.42, 24.4, 24.4, 24.42, 24.4, 24.42]).memory.direction, 'COOL')
+	// The same window with a 0.3 °C bump in it: its slope is still level (it cancels), but the means span 0.3 °C
+	const bumped = at([24.42, 24.4, 24.42, 24.7, 24.4, 24.42, 24.4, 24.42])
+
+	assert.equal(bumped.memory.direction, 'HEAT', JSON.stringify(bumped.events))
+})
+
+test('rev 17 item 66b: state.lastMode seeds a lost memory\'s last-ran mode, ahead of the stored direction', () => {
+	const seeded = NOW - 12 * HOUR - MINUTE
+
+	assert.deepEqual(migrateMemory(null, null, 'COOL', NOW).lastRan, {
+		COOL: seeded,
+		HEAT: null
+	})
+	assert.deepEqual(migrateMemory(null, 'HEAT', 'COOL', NOW).lastRan, {
+		COOL: seeded,
+		HEAT: null
+	})
+	assert.equal(migrateMemory(null, 'HEAT', 'COOL', NOW).direction, 'HEAT')
+	assert.deepEqual(migrateMemory(null, null, 'bogus', NOW).lastRan, {
+		COOL: null,
+		HEAT: null
+	})
+	// A stored memory with no last-ran mode takes it too; one with its own keeps it
+	assert.deepEqual(migrateMemory(initialMemory(null), null, 'HEAT', NOW).lastRan, {
+		COOL: null,
+		HEAT: seeded
+	})
+	assert.deepEqual(migrateMemory({
+		...initialMemory(null),
+		lastRan: {
+			COOL: NOW - HOUR,
+			HEAT: null
+		}
+	}, null, 'HEAT', NOW).lastRan, {
+		COOL: NOW - HOUR,
+		HEAT: null
+	})
+
+	// lastMode is the later of the two, and step reports a change with a 'lastMode' event (the wiring writes
+	// state.lastMode on it), once
+	assert.equal(lastMode(memoryWith({
+		lastRan: {
+			COOL: NOW - HOUR,
+			HEAT: NOW - 2 * HOUR
+		}
+	})), 'COOL')
+	assert.equal(lastMode(initialMemory(null)), null)
+
+	const heating = {
+		reported: {
+			on: true,
+			mode: 'HEAT'
+		},
+		room: 23
+	}
+	const first = step(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		lastRan: {
+			COOL: NOW - HOUR,
+			HEAT: null
+		}
+	}), observation(NOW, heating), settings, NOW)
+
+	assert.deepEqual(first.events.filter(event => {
+		return event.type === 'lastMode'
+	}), [{
+		type: 'lastMode',
+		to: 'HEAT'
+	}])
+
+	const second = step(first.memory, observation(NOW + READING, heating), settings, NOW + READING)
+
+	assert.equal(second.events.filter(event => {
+		return event.type === 'lastMode'
+	}).length, 0)
+})
+
+test('rev 17 item 66c: rule 9 honors the opposite-mode memory, for the estimate and the alpha.14 room rule alike', () => {
+	const old = {
+		COOL: null,
+		HEAT: NOW - 13 * HOUR
+	}
+	const undecided = {
+		phase: 'UNDECIDED',
+		direction: null,
+		pending: null
+	}
+	// A COOL estimate (the slow room's over-read) while the room still falls: UNDECIDED stays, the memory says why
+	const estimated = step(afterHeat(24.4, {
+		low: 24.45,
+		high: 25.4,
+		means: offMeans(8, k => {
+			return 24.45 + 0.025 * (k - 1)
+		})
+	}, {
+		...undecided,
+		lastRan: old
+	}), observation(NOW, {
+		target: 22,
+		room: 24.4
+	}), settings, NOW)
+
+	assert.equal(estimated.memory.phase, 'UNDECIDED', JSON.stringify(estimated.events))
+	assert.ok(estimated.events.some(event => {
+		return event.type === 'memory'
+	}))
+
+	// No estimate: the room rule would arm COOL (the room 2.4 °C over the target), but the last run was HEAT
+	/**
+	 * @param {Object} lastRan
+	 * @returns {Object}
+	 */
+	const roomRule = lastRan => {
+		return step(memoryWith({
+			...undecided,
+			lastRan,
+			offSince: NOW - 2 * HOUR,
+			readings: offReadings(19, () => {
+				return 24.4
+			})
+		}), observation(NOW, {
+			target: 22,
+			room: 24.4
+		}), settings, NOW).memory
+	}
+
+	assert.equal(roomRule(old).phase, 'UNDECIDED')
+	assert.deepEqual([roomRule({
+		COOL: null,
+		HEAT: null
+	}).phase, roomRule({
+		COOL: null,
+		HEAT: null
+	}).direction], ['ARMED', 'COOL'])
+	// The last run's own mode needs no evidence
+	assert.equal(roomRule({
+		COOL: NOW - 13 * HOUR,
+		HEAT: null
+	}).direction, 'COOL')
+})
+
+test('rev 17 item 67: migration drops the wait, stop-only and disable clocks of a save older than 5 minutes', () => {
+	/**
+	 * @param {null|number} lastStep
+	 * @returns {Object}
+	 */
+	const saved = lastStep => {
+		return migrateMemory({
+			...initialMemory('HEAT'),
+			waitSince: NOW - 2 * MINUTE,
+			stopOnly: {
+				since: NOW - 2 * MINUTE,
+				matched: true
+			},
+			disableSince: NOW - 2 * MINUTE,
+			lastStep
+		}, 'HEAT', null, NOW)
+	}
+	const pick = memory => {
+		return [memory.waitSince, memory.stopOnly, memory.disableSince]
+	}
+
+	assert.deepEqual(pick(saved(NOW - MINUTE)), [NOW - 2 * MINUTE, {
+		since: NOW - 2 * MINUTE,
+		matched: true
+	}, NOW - 2 * MINUTE])
+	assert.deepEqual(pick(saved(NOW - 6 * MINUTE)), [null, null, null])
+	assert.deepEqual(pick(saved(null)), [null, null, null])
+})
+
+test('rev 17 item 69: once Sensibo rejects a stop-only write, the pod remembers it and every later gap disables Climate React at once', () => {
+	// ARMED(HEAT) 10 minutes after a COOL run: the gap blocks HEAT, so Climate React is wanted stop-only
+	const inGap = memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		lastRunEnd: {
+			COOL: NOW - 10 * MINUTE,
+			HEAT: null
+		},
+		runGap: {
+			COOL: HOUR,
+			HEAT: null
+		}
+	})
+	const full = { climateReact: armedSetup('HEAT', 25, false) }
+	const first = step(inGap, observation(NOW, {
+		room: 25.5,
+		reported: full
+	}), settings, NOW)
+
+	assert.deepEqual([first.wanted.climateReact.enabled, first.wanted.climateReact.stopOnly], [true, true])
+	assert.equal(first.memory.stopOnlyRejected, false)
+
+	// The sender reports the rejection: Climate React is disabled at once, not 6 minutes later
+	const rejected = step(first.memory, observation(NOW + READING, {
+		room: 25.5,
+		reported: full,
+		stopOnlyRejected: true
+	}), settings, NOW + READING)
+
+	assert.equal(rejected.memory.stopOnlyRejected, true)
+	assert.equal(rejected.wanted.climateReact.enabled, false)
+
+	// Persisted, whatever the save's age; a later gap disables at its first refresh
+	const restored = migrateMemory(JSON.parse(JSON.stringify({
+		...rejected.memory,
+		lastRunEnd: {
+			COOL: NOW + 5 * HOUR - 10 * MINUTE,
+			HEAT: null
+		},
+		stopOnly: null
+	})), 'HEAT', null, NOW + 5 * HOUR)
+
+	assert.equal(restored.stopOnlyRejected, true)
+
+	const later = step(restored, observation(NOW + 5 * HOUR, {
+		room: 25.5,
+		reported: full
+	}), settings, NOW + 5 * HOUR)
+
+	assert.equal(later.wanted.climateReact.enabled, false, JSON.stringify(later.events))
+	// Outside a gap the full setup is wanted as before
+	const outside = step(restored, observation(NOW + 7 * HOUR, {
+		room: 25.5,
+		reported: full
+	}), settings, NOW + 7 * HOUR)
+
+	assert.deepEqual([outside.wanted.climateReact.enabled, outside.wanted.climateReact.stopOnly], [true, false])
 })

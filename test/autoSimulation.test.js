@@ -1410,6 +1410,107 @@ test(`item 55: after a target change, watched ${CHANGE_WATCH_HOURS} h, no cell h
 	assert.deepEqual(failures, [])
 })
 
+// Rev 17 item 70: the target change families with a reading-only disturbance near the sensor: a dip in winter, a bump
+// in summer, of 0.3, 0.5 or 1.0 °C, lasting 10, 20 or 45 minutes, starting at the change, 15 minutes, 1 hour, 3 hours
+// or 12.5-15 hours after it, and coming back over about 15 minutes after it ends (the rebound real rooms show; the
+// simulator's door cools the walls, so a door never rebounds). Each pod of a run takes its own disturbance: 45
+// combinations, so 50 pods a cell cover them all (5 twice). A cell is a wall time and a season (its three target
+// changes rotate over the 10 runs). Bound: at most 1% of pods per cell start the other mode, so none of 50, through
+// walls 20 h; watched 20 hours after the change (the latest disturbance ends 15.75 h after it).
+const DISTURBANCE_SIZES = [0.3, 0.5, 1]
+const DISTURBANCE_MINUTES = [10, 20, 45]
+const DISTURBANCE_AT = [0, 0.25, 1, 3, 'late']
+const DISTURBANCE_WATCH_HOURS = 20
+const DISTURBANCE_RUNS = 10
+
+/**
+ * The disturbances of run `run` in a cell, one per pod
+ * @param {'HEAT'|'COOL'} mode  the season (HEAT: dips; COOL: bumps)
+ * @param {number} run
+ * @param {() => number} random  for the late start, 12.5 to 15 hours after the change
+ * @returns {{pod: number, from: number, to: number, size: number, label: string}[]}
+ */
+function disturbances(mode, run, random) {
+	return [0, 1, 2, 3, 4].map(pod => {
+		const combination = (run * 5 + pod) % (DISTURBANCE_SIZES.length * DISTURBANCE_MINUTES.length * DISTURBANCE_AT.length)
+		const size = DISTURBANCE_SIZES[combination % 3]
+		const length = DISTURBANCE_MINUTES[Math.floor(combination / 3) % 3]
+		const at = DISTURBANCE_AT[Math.floor(combination / 9)]
+		const hours = at === 'late' ? 12.5 + 2.5 * random() : at
+		const from = CHANGE_AT + Math.round(hours * HOUR / 1000) * 1000
+
+		return {
+			pod,
+			from,
+			to: from + length * MINUTE,
+			size: mode === 'HEAT' ? -size : size,
+			label: `${mode === 'HEAT' ? '-' : '+'}${size} ${length}m at ${hours.toFixed(2)}h`
+		}
+	})
+}
+
+test(`item 70: target changes with a reading-only dip (winter) or bump (summer), ${DISTURBANCE_RUNS * 5} pods a cell, walls ${CHANGE_WALLS.join('/')} h: no cell has more than 1% of pods start the other mode`, t => {
+	const failures = []
+
+	for (const wallHours of CHANGE_WALLS) {
+		for (const season of ['HEAT', 'COOL']) {
+			const changes = TARGET_CHANGES.filter(change => {
+				return change[0] === season
+			})
+			const random = prng(wallHours * 101 + (season === 'HEAT' ? 1 : 2))
+			const wrong = []
+			let pods = 0
+
+			for (let run = 0; run < DISTURBANCE_RUNS; run++) {
+				const [mode, from, to] = changes[run % changes.length]
+				const seed = SEEDS[run % SEEDS.length]
+				const offsets = disturbances(mode, run, random)
+				const sim = runSimulation(options(mode === 'HEAT' ? 17 : 30, {
+					target: from,
+					wallHours,
+					seed,
+					hours: 8 + DISTURBANCE_WATCH_HOURS,
+					readingOffsets: offsets,
+					actions: [0, 1, 2, 3, 4].map(pod => {
+						return {
+							pod,
+							action: 'target',
+							time: CHANGE_AT,
+							value: to
+						}
+					})
+				}))
+
+				try {
+					assertPlugin(sim)
+				} catch (error) {
+					failures.push(`walls ${wallHours} ${from}->${to} seed ${seed}: ${error.message.split('\n')[0]}`)
+				}
+
+				pods += sim.pods.length
+
+				for (const pod of sim.pods) {
+					if (wrongModePods({ pods: [pod] }, mode, CHANGE_AT).length) {
+						wrong.push(`${from}->${to} seed ${seed} pod ${pod.index} (${offsets[pod.index].label}) ${minutes(pod.starts.filter(start => {
+							return start.time >= CHANGE_AT && start.mode !== mode
+						}))}`)
+					}
+				}
+			}
+
+			const line = `walls ${wallHours} h, ${season === 'HEAT' ? 'winter dips' : 'summer bumps'}: ${wrong.length} of ${pods} pods${wrong.length ? ` (${wrong.join('; ')})` : ''}`
+
+			t.diagnostic(line)
+
+			if (wrong.length > pods / 100) {
+				failures.push(line)
+			}
+		}
+	}
+
+	assert.deepEqual(failures, [])
+})
+
 // Rev 16 item 55's cost, reported: where the other mode is right (the new target crosses every base), item 55 holds it
 // back until the room shows evidence. Heated rooms (base 23 family, 21-25) at 26 lowered to 20 need COOL; cooled rooms
 // (base 26 family, 24-28) at 22 raised to 29 need HEAT. Walls 12 h, 9 seeds each (90 pods): how many have not started
@@ -2088,8 +2189,9 @@ test('item 62: repeated target changes every 1-3 h with 20% 429s, walls 20 h, 10
 // saved memory lost (state.direction kept), walls 12 and 20 h, 10 seeds each, watched for 25 h after the restart. The
 // stored direction counts as the mode last run, so the COOL over-read of a slow room does not arm COOL. Bound (the
 // design states none for this family; item 55's): at most 1% of the pods item 55e covers, those with a stored
-// direction, start COOL. A pod in REST at the restart stores no direction, comes back UNDECIDED and takes the alpha.14
-// room rule, which arms COOL with the room more than 1 °C above the new target: reported, a hole for the next review.
+// direction, start COOL. A pod in REST at the restart stores no direction and comes back UNDECIDED; rev 16's alpha.14
+// room rule armed COOL in 12 of 12 such pods. Rev 17 items 66b, 66c and 70: state.lastMode (HEAT) survives, rule 9 and
+// the room rule honor it, and none of them may start COOL.
 test('item 62: memory lost at a restart right after a target change (item 55e), walls 12/20 h, 10 seeds each: at most 1% of the pods with a stored direction start the other mode', t => {
 	let pods = 0
 	let legacyPods = 0
@@ -2157,6 +2259,138 @@ test('item 62: memory lost at a restart right after a target change (item 55e), 
 	assert.deepEqual(failures, [])
 	assert.ok(legacyPods >= pods / 2, `only ${legacyPods} of ${pods} pods had a stored direction`)
 	assert.ok(withDirection.length <= legacyPods / 100, `${withDirection.length} of ${legacyPods} pods with a stored direction started COOL: ${withDirection.join('; ')}`)
+	assert.ok(withoutDirection.length > 0, 'no pod was in REST at the restart')
+	assert.deepEqual(withoutDirection.filter(entry => {
+		return entry.endsWith('COOL')
+	}), [])
+})
+
+// Rev 17 item 70 (B2): a pod with a stored COOL direction and no memory (the Pi's Study pod), in a winter room 2.5 to 4
+// °C under its target of 25 that is still rising toward its base and then levels. Item 66a seeds the last COOL run just
+// over 12 hours ago, so HEAT needs the room's evidence (flat after 12 h); item 66b's state.lastMode, when it says COOL
+// too, changes nothing. Bound: HEAT within 7 hours. Walls 2 and 5 h, the room starting 1 °C under its base, 5 seeds
+// each, with and without state.lastMode (100 pods). The 7 h bound is not met (todo below): flat after 12 h needs the
+// room's 2 h of means level to 0.05 °C/h, about ln(1 / 0.25) wall times plus the 2 h window for a room 1 °C under its
+// base. Asserted: no COOL start, and HEAT within the 10 h run.
+const B2_TODO = 'item 70 (B2): HEAT within 7 h after migration with a stored COOL: measured 40 of 100 pods later, walls 2 h 8 of 50 (7.0-7.4 h), walls 5 h 32 of 50 (7.0-8.5 h), median 6.7 h, the same with and without state.lastMode; items 66a and 66b only move the seed, the after-12 h flat test sets the time'
+
+test.todo(B2_TODO)
+
+test('item 70: a stored COOL direction with no memory, the room 2.5-4 °C under the target, rising then level: no COOL, HEAT within 10 h (7 h is a todo)', t => {
+	const delays = []
+	const failures = []
+	const late = {
+		2: 0,
+		5: 0
+	}
+
+	for (const wallHours of [2, 5]) {
+		for (const lastMode of [null, 'COOL']) {
+			for (const seed of SEEDS.slice(0, 5)) {
+				const bases = [21, 21.5, 22, 22.5, 21.25]
+				const sim = runSimulation(options(21, {
+					bases,
+					startTemperatures: bases.map(base => {
+						return base - 1
+					}),
+					wallHours,
+					seed,
+					hours: 10,
+					legacy: {
+						direction: 'COOL',
+						lastMode
+					}
+				}))
+
+				try {
+					assertPlugin(sim)
+				} catch (error) {
+					failures.push(`walls ${wallHours} seed ${seed}: ${error.message.split('\n')[0]}`)
+				}
+
+				for (const pod of sim.pods) {
+					const heat = pod.starts.find(start => {
+						return start.mode === 'HEAT'
+					})
+					const hours = heat ? (heat.time - START) / HOUR : Infinity
+
+					delays.push(hours)
+
+					if (pod.starts.some(start => {
+						return start.mode === 'COOL'
+					})) {
+						failures.push(`walls ${wallHours} lastMode ${lastMode} seed ${seed}: a COOL start ${describe(pod)}`)
+					}
+
+					late[wallHours] += hours > 7 ? 1 : 0
+
+					if (!Number.isFinite(hours)) {
+						failures.push(`walls ${wallHours} lastMode ${lastMode} seed ${seed} pod ${pod.index} base ${pod.base}: no HEAT in 10 h ${describe(pod)}`)
+					}
+				}
+			}
+		}
+	}
+
+	const sorted = [...delays].sort((a, b) => {
+		return a - b
+	})
+
+	t.diagnostic(`hours to the first HEAT start over ${delays.length} pods: median ${sorted[Math.floor(sorted.length / 2)].toFixed(1)}, max ${sorted[sorted.length - 1].toFixed(1)}; later than 7 h: walls 2 h ${late[2]} of 50, walls 5 h ${late[5]} of 50 (${B2_TODO})`)
+	assert.deepEqual(failures, [])
+})
+
+// Rev 17 item 69: Sensibo rejects a stop-only Climate React. The Sensibo app runs COOL for 15 minutes at hour 6 and
+// again at hour 10 in a base 18 room (HEAT). The first gap waits up to 6 minutes, then disables Climate React (item 57);
+// the rejection is remembered, so the second gap disables it at its first refresh and never writes stop-only again.
+test('item 69: after one rejected stop-only write, the next gap disables Climate React at once', t => {
+	const remote = hours => {
+		return [{
+			pod: 0,
+			action: 'remote',
+			time: START + hours * HOUR,
+			value: {
+				on: true,
+				mode: 'COOL',
+				via: 'app'
+			}
+		}]
+	}
+	const sim = simulate(options(18, {
+		rejectStopOnly: true,
+		actions: [...remote(6), ...remote(10)]
+	}))
+	const pod = sim.pods[0]
+	const stopOnly = pod.sends.filter(send => {
+		return send.what.includes('stop-only')
+	})
+	// The second COOL run's end opens the second gap
+	const secondEnd = pod.ends.find(end => {
+		return end.mode === 'COOL' && end.time >= START + 10 * HOUR
+	})
+	const inSecondGap = pod.wantedLog.filter(logged => {
+		return secondEnd && logged.time > secondEnd.time && logged.time <= secondEnd.time + 15 * MINUTE
+	})
+
+	t.diagnostic(`stop-only writes at ${JSON.stringify(stopOnly.map(send => {
+		return (send.time - START) / MINUTE
+	}))} min; second COOL run ended at ${secondEnd ? (secondEnd.time - START) / MINUTE : '-'} min; Climate React wanted after it: ${inSecondGap.slice(0, 4).map(logged => {
+		return logged.wanted.climateReact.enabled ? logged.wanted.climateReact.stopOnly ? 'stop-only' : 'full' : 'off'
+	}).join(', ')}`)
+	assertPlugin(sim)
+	assertLoop(sim)
+	assert.ok(stopOnly.length > 0 && stopOnly.every(send => {
+		return !send.ok && send.time < START + 10 * HOUR
+	}), JSON.stringify(stopOnly))
+	assert.ok(secondEnd, describe(pod))
+	assert.ok(inSecondGap.length > 0 && !inSecondGap[0].wanted.climateReact.enabled, JSON.stringify(inSecondGap.slice(0, 3)))
+	assert.ok(inSecondGap.every(logged => {
+		return !logged.wanted.climateReact.stopOnly
+	}), JSON.stringify(inSecondGap.map(logged => {
+		return logged.wanted.climateReact
+	})))
+	assert.equal(pod.memory.stopOnlyRejected, true)
+	assert.equal(pod.memory.direction, 'HEAT', describe(pod))
 })
 
 // Rev 16 item 62 for item 50: Active on at hour 4 after an hour off (base 15 family), every Climate React write to pod 0
