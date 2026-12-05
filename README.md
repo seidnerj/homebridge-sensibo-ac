@@ -291,6 +291,17 @@ Many ACs have no real auto mode, or a poor one. With `"climateReactAsAuto": true
 
 Requires both COOL and HEAT. AUTO is always shown: if `modesToExclude` lists it, that entry is ignored with a warning. The Climate React switches are turned off, since the plugin owns Climate React.
 
+#### Sensor placement
+
+AUTO and Climate React decide everything from the Sensibo pod's temperature reading, so the pod should read the room, not a spot in it. A reading that is off for a while can make AUTO start the wrong mode (see Known limitations).
+
+- Keep it out of direct sunlight at every time of day, including sun through a window that only reaches it in the morning or afternoon.
+- Keep it out of the AC's own airflow and away from other vents, fans and drafts from doors or windows.
+- Keep it away from heat sources: radiators, lamps, TVs, computers, chargers, the kitchen stove or oven.
+- Do not put it on an outside wall or a cold window sill, or inside a cabinet, shelf or behind curtains.
+- Place it at about chest height (1-1.5 m), in a spot where people spend time, with free air around it.
+- After moving it, give AUTO a day to learn the room again before judging how it behaves.
+
 #### Temperature ranges
 
 Sensibo reports which temperatures each mode supports, but that list does not always match what the AC really does. `temperatureRanges` sets the supported temperatures per mode, in Celsius, for all ACs, and an entry in `devices` overrides it for one AC. For each AC and mode the plugin uses the AC's own entry, then the global one, then Sensibo's list.
@@ -314,6 +325,8 @@ Some ACs miss an IR command sent by Climate React while Sensibo still believes i
 **An offline pod shows No Response for its readings.** When a pod loses Wi-Fi or power, Sensibo keeps returning it with its last readings frozen. The plugin treats a pod as offline when its latest reading is more than 15 minutes old, or when Sensibo reports it as not connected (or gives no reading while not reporting it as connected) at two fetches in a row; not connected counts at once when Sensibo has not heard from the pod for more than 3 minutes. While it is offline, its temperature, humidity and air quality readings show No Response in the Home app and nothing is added to the history (Eve), `climateReactAsAuto` makes no decisions and sends nothing for it, and the repeat Climate React action skips it. The log shows one warning when a pod goes offline and one line when it is back; readings and AUTO then resume from the fresh reading.
 
 **ACs sharing one outdoor unit (multi-split or VRF).** In many such systems the indoor units can only all heat or all cool at the same time. What happens when they disagree depends on the system: often the first unit to start sets the mode, and units asking for the other mode stand by or only blow air. Any setup can cause this: two rooms set to COOL and HEAT by hand, Climate React heating one room while it cools another, or `climateReactAsAuto` picking cooling or heating from each room's own drift. The plugin does not know which ACs share an outdoor unit and does not prevent this.
+
+**AUTO trusts a single sensor.** `climateReactAsAuto` assumes the pod's reading is the room's temperature. A change that reaches only the pod, such as sun falling on it for an hour, a draft, or a lamp next to it, looks to the plugin exactly like the room warming or cooling. It can make AUTO switch to the opposite mode, for example a short COOL run on a winter afternoon, until the reading settles and AUTO switches back. Following the sensor placement advice above avoids most of this. Comparing the pod with a second sensor in the room would let the plugin tell the two apart, but that is not supported.
 
 **`brokenThermostat` relies on the AC's own sensor not stopping it.** It sends the AC its hottest setting when heating and its coldest when cooling, so the AC keeps running until the plugin stops it. If the AC's sensor reads higher than the room, the AC can still stop heating early: with a sensor 2°C high, sending 30°C stops heating once the room reaches about 28°C, so heating targets above about 28°C may not be reached. A sensor that reads low limits cooling in the same way. Targets well inside the AC's range are not affected. The plugin cannot see whether the AC is really heating or cooling, only that it is on.
 
