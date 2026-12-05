@@ -7,8 +7,9 @@ documented in README.md and config.schema.json; this file covers how to work on 
 
 ## Commands
 
-- `npm test` runs `node --test 'test/**/*.test.js'`. The full suite takes about 2 to 3.5 minutes, almost all of it
-  in `test/autoSimulation.test.js`. While iterating, run one file: `node --test test/<name>.test.js`.
+- `npm test` runs `node --test 'test/**/*.test.js'`. The full suite takes about 2 to 3.5 minutes on an idle machine,
+  almost all of it in `test/autoSimulation.test.js` and the four `test/autoSettingsMatrix*.test.js` files, which the
+  runner runs in parallel (with `--test-concurrency=2` it takes about twice as long). While iterating, run one file: `node --test test/<name>.test.js`.
 - `npm run lint` (ESLint flat config: tabs, single quotes, no semicolons, no trailing commas).
 - `npx tsc -p . --noEmit` type-checks the JavaScript through JSDoc (`checkJs`, not strict). Keep JSDoc types accurate;
   shared types live in `types.d.ts`.
@@ -47,6 +48,10 @@ documented in README.md and config.schema.json; this file covers how to work on 
   plugin at startup; HomeKit gets the longest continuous range, the rest is logged.
 - `test/autoSimulator.js`: closed-loop simulation of five rooms on one shared outdoor unit (2-node thermal model,
   quantized and jittered pod readings, late refreshes, failed sends, restarts) with `autoPolicy.step` in the loop.
+  The AC's power scales with its fan level (low 0.6, medium 0.8, high 1.0 of full power, an assumption), and AUTO's
+  fan comes from `fanSwing.js`'s `autoFanLevel`, the function the plugin ships. `test/simulationChecks.js` holds the
+  checks the simulation tests share; `test/settingsMatrix.js` runs the settings matrix (split over
+  `test/autoSettingsMatrix1-4.test.js` so they run in parallel; each cell's numbers and the table are diagnostics).
   `test/helpers.js` has the fake API and platform; `test/autoWiring.test.js` has a scripted adapter for controller
   tests.
 
