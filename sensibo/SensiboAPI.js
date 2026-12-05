@@ -24,6 +24,19 @@ let credentials
 let log
 let storage
 
+/**
+ * Whether a rejection from apiRequest is Sensibo refusing the request without acting on it, so sending it again as is
+ * would be refused again: an HTTP 4xx other than 429 (a rate limit, which passes), or an answer whose status is not
+ * success. A network failure, a timeout or a 5xx is not a refusal.
+ * @param   {any}  error  what apiRequest rejected with
+ * @returns {boolean}
+ */
+export function isRefusal(error) {
+	const status = error?.status
+
+	return error?.refused === true || (Number.isInteger(status) && status >= 400 && status < 500 && status !== 429)
+}
+
 function isTransientError(error) {
 	if (error.response) {
 		return rejectedStatusCodes.includes(error.response.status) || ambiguousStatusCodes.includes(error.response.status)
@@ -336,8 +349,10 @@ async function apiRequest(method, path, data) {
 
 					resolve(results)
 				} else {
-					const error = json
+					// Sensibo answered but did not do it: a refusal (see isRefusal)
+					const error = json !== null && typeof json === 'object' ? json : { message: String(json) }
 
+					error.refused = true
 					log.error(`SensiboAPI.js apiRequest - Non-success message: ${error.reason} - "${error.message}"`)
 					log.warn(json)
 
@@ -348,6 +363,8 @@ async function apiRequest(method, path, data) {
 
 				errorContent.errorURL = baseURL + path
 				errorContent.message = error.message
+				// The HTTP status, undefined when no response came back (see isRefusal)
+				errorContent.status = error.response?.status
 
 				if (isTransientError(error)) {
 					// Sensibo's API is having a bad moment - we retried where it was safe, the next poll will try again.

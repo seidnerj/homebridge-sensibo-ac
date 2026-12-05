@@ -7,6 +7,7 @@ import {
 import {
 	sensiboFormattedACState, sensiboFormattedClimateReactState
 } from './StateHandler.js'
+import { isRefusal } from '../sensibo/SensiboAPI.js'
 
 const MINUTE = 60 * 1000
 // What Sensibo does not have (a send failed, e.g. during a 429 outage) is sent again this often; after
@@ -1207,8 +1208,8 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Queues a Climate React write. An explicit rejection (a 4xx other than 429) of a stop-only setup tells the policy
-	 * Sensibo does not take a null start state (rev 17 item 69).
+	 * Queues a Climate React write. Sensibo refusing a stop-only setup (a 4xx other than 429, or an answer that is not a
+	 * success, see isRefusal) tells the policy Sensibo does not take a null start state (rev 17 item 69).
 	 * @param   {WantedClimateReact}  climateReact
 	 * @returns {Promise<boolean>}  whether it landed
 	 */
@@ -1226,11 +1227,9 @@ export default class AutoClimateReact {
 			try {
 				await this.platform.sensiboApi.setDeviceClimateReactState(device.id, payload)
 			} catch (error) {
-				const status = error?.response?.status ?? error?.status
-
 				log.warn(`${device.name} - Auto: sending Climate React failed: ${error?.message ?? error}`)
 
-				if (climateReact.stopOnly && Number.isInteger(status) && status >= 400 && status < 500 && status !== 429) {
+				if (climateReact.stopOnly && isRefusal(error)) {
 					this.stopOnlyRejected = true
 				}
 

@@ -1,18 +1,113 @@
 import {
-	afterEach, beforeEach, describe, mock, test
+	afterEach, before, beforeEach, describe, mock, test
 } from 'node:test'
 import assert from 'node:assert/strict'
 import * as hap from 'hap-nodejs'
+import axios, { AxiosError } from 'axios'
 import AutoClimateReact, {
 	climateReactSetupFrom, parseArmForces
 } from '../homekit/AutoClimateReact.js'
+import SensiboApi from '../sensibo/SensiboAPI.js'
 import {
-	acDevice, callsTo, homeKitSet, makeAirConditioner, pressMode, settle
+	acDevice, callsTo, fakePlatform, homeKitSet, makeAirConditioner, pressMode, settle
 } from './helpers.js'
 
 const { TargetHeaterCoolerState } = hap.Characteristic
 const MINUTE = 60 * 1000
 const NOW = Date.parse('2026-12-05T08:00:00Z')
+/**
+ * What SensiboAPI.js rejects a Climate React write with, per Sensibo answer, made by the real SensiboAPI.js behind a
+ * scripted axios adapter: a 400, a 429 (after its retries) and a 200 whose status is not success
+ * @type {Record<string, any>}
+ */
+const rejections = {}
+
+/**
+ * @param {any} adapter  what axios answers requests with
+ */
+function useAdapter(adapter) {
+	axios.defaults.adapter = adapter
+}
+
+before(async () => {
+	const adapter = axios.defaults.adapter
+	const api = await SensiboApi(fakePlatform({
+		apiKey: 'key',
+		PLUGIN_VERSION: '3.0.2',
+		locationsToInclude: [],
+		devicesToExclude: []
+	}))
+	const answers = {
+		badRequest: {
+			status: 400,
+			data: {
+				status: 'failure',
+				reason: 'badRequest',
+				message: 'invalid smart mode'
+			}
+		},
+		tooMany: {
+			status: 429,
+			data: { message: 'Too many requests' }
+		},
+		failure: {
+			status: 200,
+			data: {
+				status: 'failure',
+				reason: 'invalid',
+				message: 'invalid smart mode'
+			}
+		}
+	}
+
+	mock.timers.enable({ apis: ['setTimeout'] })
+
+	try {
+		for (const [name, answer] of Object.entries(answers)) {
+			useAdapter(async config => {
+				const response = {
+					data: answer.data,
+					status: answer.status,
+					statusText: String(answer.status),
+					headers: {},
+					config,
+					request: {}
+				}
+
+				if (answer.status === 200) {
+					return response
+				}
+
+				throw new AxiosError(`Request failed with status code ${answer.status}`, AxiosError.ERR_BAD_REQUEST, config, {}, response)
+			})
+
+			let settled = false
+			const pending = api.setDeviceClimateReactState('pod1', { enabled: true }).then(() => {
+				settled = true
+
+				return null
+			}, error => {
+				settled = true
+
+				return error
+			})
+
+			// 429 retries wait on (mocked) timers
+			while (!settled) {
+				await new Promise(resolve => {
+					setImmediate(resolve)
+				})
+				mock.timers.tick(10000)
+			}
+
+			rejections[name] = await pending
+			assert.ok(rejections[name], name)
+		}
+	} finally {
+		useAdapter(adapter)
+		mock.timers.reset()
+	}
+})
 
 beforeEach(() => {
 	mock.timers.enable({
@@ -159,6 +254,47 @@ async function run(ac, minutes, perHour) {
 		ac.sensibo.room = Math.round((ac.sensibo.room + perHour * 1.5 / 60) * 1000) / 1000
 		await ac.refresh()
 	}
+}
+
+/**
+ * @param   {Object}   smartMode  a Climate React write
+ * @returns {boolean}             it is stop-only for HEAT (no start state)
+ */
+function isStopOnly(smartMode) {
+	return smartMode.enabled && !smartMode.lowTemperatureState
+}
+
+/**
+ * An AC heating in AUTO, then just inside the gap after a COOL run (and no user license): the policy wants a stop-only
+ * Climate React for HEAT, not sent yet. Sensibo's Climate React writes go through `answer`, which may throw; a write it
+ * does not throw for is stored unless it returns false.
+ * @param   {(smartMode: Object) => (void|boolean)}  answer
+ * @returns {Promise<Object>}                        from autoAc
+ */
+async function stopOnlyAc(answer) {
+	const ac = autoAc({}, {
+		on: false,
+		mode: 'cool',
+		room: 20
+	})
+
+	ac.auto.setTarget(25)
+	await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+	await ac.refresh()
+
+	const memory = ac.auto.memory
+
+	memory.license = null
+	memory.lastRunEnd.COOL = Date.now() - MINUTE
+	ac.platform.sensiboApi.setDeviceClimateReactState = async (id, smartMode) => {
+		ac.calls.push(['setDeviceClimateReactState', id, smartMode])
+
+		if (answer(smartMode) !== false) {
+			ac.sensibo.smartMode = smartMode
+		}
+	}
+
+	return ac
 }
 
 describe('AUTO wiring: the policy drives the AC through the queue', () => {
@@ -312,10 +448,9 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 		assert.equal(ac.sensibo.on, false)
 
 		const stopSends = ac.acSends().length
-		const tooMany = Object.assign(new Error('Request failed with status code 429'), { response: { status: 429 } })
 
 		// the AC missed the IR off: the room keeps rising at 3 °C/h while Sensibo reports it off. The first force fails.
-		ac.failures.push(tooMany)
+		ac.failures.push(rejections.tooMany)
 
 		let failedAt = null
 
@@ -484,6 +619,46 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 		assert.equal(ac.climateReactSends().length, writes + 1)
 		assert.equal(last.lowTemperatureState.mode, 'heat')
 		assert.equal(last.lowTemperatureThreshold, 24)
+	})
+})
+
+describe('AUTO wiring: what Sensibo answers', () => {
+	for (const [name, refused] of [['a 400', 'badRequest'], ['a 200 whose status is not success', 'failure']]) {
+		test(`a stop-only Climate React Sensibo answers with ${name} is disabled at the next step, not after 6 minutes`, async () => {
+			const ac = await stopOnlyAc(smartMode => {
+				if (!smartMode.lowTemperatureState) {
+					throw rejections[refused]
+				}
+			})
+
+			await run(ac, 3, 0)
+
+			const writes = ac.climateReactSends()
+			const stopOnly = writes.findIndex(isStopOnly)
+
+			assert.ok(stopOnly >= 0, JSON.stringify(writes))
+			assert.equal(writes.slice(stopOnly + 1).filter(smartMode => {
+				return !smartMode.enabled
+			}).length, 1, JSON.stringify(writes))
+			assert.equal(ac.sensibo.smartMode.enabled, false)
+			assert.equal(ac.auto.memory.stopOnlyRejected, true)
+		})
+	}
+
+	test('a stop-only Climate React that hit a 429 is not taken as Sensibo refusing it', async () => {
+		const ac = await stopOnlyAc(smartMode => {
+			if (!smartMode.lowTemperatureState) {
+				throw rejections.tooMany
+			}
+		})
+
+		await run(ac, 3, 0)
+
+		assert.ok(ac.climateReactSends().some(isStopOnly))
+		assert.ok(ac.climateReactSends().every(smartMode => {
+			return smartMode.enabled
+		}))
+		assert.equal(ac.auto.memory.stopOnlyRejected, false)
 	})
 })
 

@@ -3,7 +3,7 @@ import {
 } from 'node:test'
 import assert from 'node:assert/strict'
 import axios from 'axios'
-import SensiboApi from '../sensibo/SensiboAPI.js'
+import SensiboApi, { isRefusal } from '../sensibo/SensiboAPI.js'
 import { fakePlatform } from './helpers.js'
 
 let requests
@@ -172,9 +172,67 @@ test('a non-transient HTTP error is not retried and rejects with the URL and mes
 	await assert.rejects(api.setDeviceACState('pod1', {}), {
 		errorURL: 'https://home.sensibo.com/api/v2/pods/pod1/acStates',
 		message: 'Request failed with status code 400',
-		response: { reason: 'bad request' }
+		response: { reason: 'bad request' },
+		status: 400
 	})
 	assert.equal(requests.length, 1)
+})
+
+test('isRefusal: a 4xx other than 429 and an answer that is not a success are refusals, the rest are not', async () => {
+	const api = await SensiboApi(apiPlatform({}))
+	/**
+	 * @param   {null|number}  status  the HTTP status to fail with, null for a connection failure
+	 * @returns {Promise<any>}         what setDeviceClimateReactState rejects with
+	 */
+	const rejection = async status => {
+		axios.defaults.adapter = async config => {
+			const error = new Error(status === null ? 'socket hang up' : `Request failed with status code ${status}`)
+
+			error.config = config
+
+			if (status !== null) {
+				error.response = {
+					data: { reason: 'x' },
+					status
+				}
+			}
+
+			throw error
+		}
+
+		return api.setDeviceClimateReactState('pod1', {}).then(() => {
+			return null
+		}, error => {
+			return error
+		})
+	}
+
+	for (const status of [400, 403, 404, 422]) {
+		assert.equal(isRefusal(await rejection(status)), true, `status ${status}`)
+	}
+
+	for (const status of [429, 500, null]) {
+		assert.equal(isRefusal(await rejection(status)), false, `status ${status}`)
+	}
+
+	axios.defaults.adapter = async config => {
+		return {
+			data: {
+				status: 'failure',
+				reason: 'bad',
+				message: 'nope'
+			},
+			status: 200,
+			statusText: 'OK',
+			headers: {},
+			config
+		}
+	}
+
+	assert.equal(isRefusal(await api.setDeviceClimateReactState('pod1', {}).catch(error => {
+		return error
+	})), true)
+	assert.equal(isRefusal(undefined), false)
 })
 
 test('getDeviceHistoricalMeasurements GETs the given number of days and returns the result', async () => {
