@@ -939,6 +939,35 @@ describe('AUTO wiring: what Sensibo answers', () => {
 		})))
 	})
 
+	for (const [name, failure] of [['accepts but does not take', null], ['fails with a 429', 'tooMany']]) {
+		test(`an AC command Sensibo ${name} is sent again every 3 minutes, then every 15 after 30`, async () => {
+			const ac = autoAc({}, {
+				on: false,
+				mode: 'cool',
+				room: 20
+			})
+			const sentAt = []
+
+			ac.platform.sensiboApi.setDeviceACState = async (id, acState) => {
+				ac.calls.push(['setDeviceACState', id, acState])
+				sentAt.push((Date.now() - NOW) / MINUTE)
+
+				if (failure) {
+					throw rejections[failure]
+				}
+			}
+			ac.auto.setTarget(25)
+			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+			await ac.refresh()
+			await run(ac, 60, 0)
+
+			assert.ok(ac.acSends().every(acState => {
+				return acState.on && acState.mode === 'heat'
+			}), JSON.stringify(ac.acSends()))
+			assert.deepEqual(sentAt, [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 42, 57])
+		})
+	}
+
 	test('a stop-only Climate React Sensibo accepts but does not store is replaced by a disable after 6 minutes', async () => {
 		const ac = await stopOnlyAc(smartMode => {
 			return !isStopOnly(smartMode)
@@ -1010,6 +1039,22 @@ describe('AUTO wiring: guards around the user\'s commands', () => {
 			active: false,
 			mode: 'HEAT'
 		}), true)
+	})
+
+	test('Active off from HomeKit sends one Climate React disable, not one from the queue and one from StateManager', async () => {
+		const ac = await heating()
+		const before = ac.climateReactSends().length
+
+		await homeKitSet(ac.ac, 'ACActive', 0)
+		await flushCommands()
+		await ac.auto.queue
+		await settle()
+
+		const disables = ac.climateReactSends().slice(before)
+
+		assert.equal(disables.length, 1, JSON.stringify(disables))
+		assert.equal(disables[0].enabled, false)
+		assert.equal(ac.sensibo.smartMode.enabled, false)
 	})
 
 	test('an offline pod is no neighbor: its frozen report does not count for the other pods', async () => {

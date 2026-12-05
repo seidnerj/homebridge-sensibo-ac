@@ -221,13 +221,16 @@ export default class AutoClimateReact {
 		this.stateHandlerSends = 0
 		this.stateHandlerInFlight = 0
 		this.stateHandlerPending = false
-		/** @type {null|{key: string, at: number}} */
+		// The last AC command sent for this pod: when, and since when that one has been sent without Sensibo reporting it
+		/** @type {null|{key: string, at: number, since: number}} */
 		this.acSent = null
 		/** @type {null|{key: string, at: number, since: number, gaveUp: boolean}} */
 		this.climateReactSent = null
 		// reported.climateReact is what the plugin last wrote, not yet what Sensibo reported (cleared by observe): a
 		// match then proves nothing, so the re-send clocks keep running
 		this.climateReactAssumed = false
+		// The same for reported on and mode after an AC write landed
+		this.acAssumed = false
 		// Set by a fan, swing or light change in AUTO: the next refresh writes Climate React with them; cleared only by a
 		// write that landed
 		this.climateReactDirty = false
@@ -693,12 +696,17 @@ export default class AutoClimateReact {
 		this.stateHandlerPending = false
 		this.stateHandlerSends++
 		this.stateHandlerInFlight++
+
+		const now = Date.now()
+
+		// The user's command starts a fresh 30 minutes of re-sends
 		this.acSent = {
 			key: acKey({
 				on: !!acState.on,
 				mode: typeof acState.mode === 'string' ? acState.mode.toUpperCase() : null
 			}),
-			at: Date.now()
+			at: now,
+			since: now
 		}
 	}
 
@@ -805,6 +813,7 @@ export default class AutoClimateReact {
 
 		this.raw = raw
 		this.climateReactAssumed = false
+		this.acAssumed = false
 		this.reported = {
 			on,
 			mode,
@@ -1071,6 +1080,10 @@ export default class AutoClimateReact {
 			this.climateReactSent.since += offline
 		}
 
+		if (this.acSent) {
+			this.acSent.since += offline
+		}
+
 		this.offlineSince = null
 	}
 
@@ -1241,14 +1254,20 @@ export default class AutoClimateReact {
 		const differs = wanted.ac.on !== reported.on || (wanted.ac.on && reported.mode !== wanted.ac.mode)
 
 		if (!differs) {
-			this.acSent = null
+			// Only Sensibo's own report ends the mismatch: a command it accepts but does not take keeps its pacing
+			if (!this.acAssumed) {
+				this.acSent = null
+			}
 
 			return null
 		}
 
 		const key = acKey(wanted.ac)
+		const sent = this.acSent?.key === key ? this.acSent : null
+		// Every 3 minutes, backing off to every 15 after 30 minutes of mismatch, like Climate React
+		const interval = sent && now - sent.since >= RESEND_BACKOFF_AFTER_MILLISECONDS ? RESEND_BACKOFF_MILLISECONDS : RESEND_MILLISECONDS
 
-		if (this.stateHandlerPending || this.stateHandlerInFlight > 0 || (this.acSent?.key === key && now - this.acSent.at < RESEND_MILLISECONDS)) {
+		if (this.stateHandlerPending || this.stateHandlerInFlight > 0 || (sent && now - sent.at < interval)) {
 			return null
 		}
 
@@ -1295,7 +1314,8 @@ export default class AutoClimateReact {
 
 		this.acSent = {
 			key: ac.key,
-			at: now
+			at: now,
+			since: this.acSent?.key === ac.key ? this.acSent.since : now
 		}
 
 		return this.enqueue(async () => {
@@ -1337,6 +1357,7 @@ export default class AutoClimateReact {
 			const landedAt = Date.now()
 			const changed = this.reported.on !== ac.on || (ac.on && this.reported.mode !== state.mode)
 
+			this.acAssumed = true
 			this.reported = {
 				...this.reported,
 				on: ac.on,

@@ -589,6 +589,11 @@ export default (device, platform) => {
 				} else if (device.state.mode === 'COOL' || device.state.mode === 'HEAT' || device.state.mode === 'AUTO') {
 					device.autoClimateReact?.setActive(false)
 					device.state.active = false
+
+					// Climate React as auto: the policy's queue disables Climate React, so it is not sent twice
+					if (device.autoClimateReact) {
+						return callback()
+					}
 				}
 
 				updateClimateReact(device, enableClimateReactAutoSetup)
