@@ -1635,13 +1635,15 @@ test('item 48: a target change whose Climate React write fails for 3 hours: no p
 	assert.ok(shareWithin(pod, staleTo + 2 * HOUR, 22, 24.5) >= 0.9, `${shareWithin(pod, staleTo + 2 * HOUR, 22, 24.5)} within 22-24.5 after it landed`)
 })
 
-// Rev 15 item 53b in REST: pod 0 of the base 23 / walls 5 h / seed 3 run goes from ARMED(HEAT) to REST at 329.3 min;
-// its Climate React disable fails from 300 to 420 min while AC writes land, so the HEAT setup stays armed in REST
+// Rev 15 item 53b in REST: pod 0 of the base 24.7 / walls 5 h / seed 4 run goes from ARMED(HEAT) to REST at 396.8 min,
+// the room above the target after a run; its Climate React disable fails from 300 to 420 min while AC writes land, so the
+// HEAT setup stays armed in REST. (The base 23 / seed 3 run this used rests no more: its room settles under the target,
+// a floor in a HEAT season.)
 const restFrom = START + 300 * MINUTE
 const restTo = START + 420 * MINUTE
-const staleRest = once(options(23, {
+const staleRest = once(options(24.7, {
 	wallHours: 5,
-	seed: 3,
+	seed: 4,
 	failures: [{
 		pod: 0,
 		from: restFrom,
@@ -3219,3 +3221,40 @@ test(`MG: gentle morning sun after a heat run, walls ${MG_WALLS.join('/')} h, re
 })
 
 test.todo('MG: a COOL start within 3 h after a HEAT run on at most 5% of pod-days, whatever the room does: measured over seeds 11-30 (200 pod-days a drift) at sun 08:00, drift 1 100 (59 started by Climate React), drift 0 170; sun 11:00, drift 1 1, drift 0 38. Not met by design: without COOL the room goes past the COOL start line, the HEAT-only twins peak median 2.13 °C past the target and 162 of 200 past 1.5 °C (the morning HEAT run stores about 1 °C in the walls; with the AC never on, median 1.15 °C). Meeting it would leave those rooms 1.5-3.5 °C over the target, against F2.')
+
+// The target is a floor in winter: winter rooms whose base sits 0.1-1.2 °C under the target used to REST inside the
+// 0.5 °C band with Climate React disabled, 12 h or more in a quarter to two thirds of runs at restartDrift 0. Now a room
+// settling under the target by more than the restart drift heats; at restartDrift 1 it may sit up to 1 °C under.
+test('near-target winter rooms: never more than 0.2 °C under target - restart drift after hour 4, no COOL start', t => {
+	for (const restartDrift of [0, 1]) {
+		let starts = 0
+		let pods = 0
+
+		for (const wallHours of [5, 12]) {
+			for (const seed of [1, 2, 3]) {
+				const sim = runSimulation(options(21.8, {
+					bases: [21.8, 22.2, 22.5, 22.7, 22.9],
+					target: 23,
+					restartDrift,
+					wallHours,
+					seed
+				}))
+
+				for (const pod of sim.pods) {
+					const under = pod.readings.filter(reading => {
+						return reading.time >= START + 4 * HOUR && reading.target - restartDrift - reading.air > 0.2
+					})
+
+					assert.equal(under.length, 0, `drift ${restartDrift} walls ${wallHours} seed ${seed} base ${pod.base}: ${under.length} readings under`)
+					assert.equal(pod.starts.filter(start => {
+						return start.mode === 'COOL'
+					}).length, 0, `drift ${restartDrift} walls ${wallHours} seed ${seed} base ${pod.base}`)
+					starts += pod.starts.length
+					pods++
+				}
+			}
+		}
+
+		t.diagnostic(`drift ${restartDrift}: ${(starts / pods).toFixed(2)} starts a pod-day`)
+	}
+})

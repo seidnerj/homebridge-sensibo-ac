@@ -766,7 +766,15 @@ test('rule 5: the opposite decision switches ARMED only once sustained for 30 mi
 
 	assert.equal(flipped.memory.direction, 'HEAT')
 
-	// Rev 10 item 24: REST also needs its decision held across 2 separate AC-off stretches
+	// Rev 10 item 24: REST also needs its decision held across 2 separate AC-off stretches. At restartDrift 1: after the
+	// COOL blip the target is a ceiling, and at restartDrift 0 a room at 25.5 would need COOL
+	const drift1 = {
+		...settings,
+		thresholds: {
+			...settings.thresholds,
+			restartDrift: 1
+		}
+	}
 	const restMemory = memoryWith({
 		phase: 'ARMED',
 		direction: 'HEAT',
@@ -774,7 +782,7 @@ test('rule 5: the opposite decision switches ARMED only once sustained for 30 mi
 	})
 	const oneStretch = run(restMemory, NOW, NOW + 31 * MINUTE, () => {
 		return { room: 25.5 }
-	}, settings)
+	}, drift1)
 
 	assert.equal(oneStretch.memory.phase, 'ARMED')
 
@@ -790,7 +798,7 @@ test('rule 5: the opposite decision switches ARMED only once sustained for 30 mi
 				mode: 'COOL'
 			}
 		}
-	}, settings)
+	}, drift1)
 
 	assert.equal(rest.memory.phase, 'REST')
 })
@@ -1096,6 +1104,72 @@ test('rule 9: UNDECIDED takes a fresh estimate at once, UNSURE its lean, and wit
 	}, settings)
 
 	assert.equal(drifting.memory.direction, 'COOL')
+})
+
+test('the target is a floor in a HEAT season and a ceiling in a COOL one: no REST on the uncomfortable side past the restart drift', () => {
+	const ran = mode => {
+		return {
+			COOL: mode === 'COOL' ? NOW - 2 * HOUR : null,
+			HEAT: mode === 'HEAT' ? NOW - 2 * HOUR : null
+		}
+	}
+	const drift1 = {
+		...settings,
+		thresholds: {
+			...settings.thresholds,
+			restartDrift: 1
+		}
+	}
+	const pod = armedIn => {
+		return {
+			on: false,
+			mode: 'COOL',
+			climateReact: null,
+			armed: armedIn
+		}
+	}
+	// [estimate base, the mode last run, the other pods' armed directions, settings, phase, direction]
+	const cases = [
+		// Drift 0: a room settling 0.3 under the target in winter heats; 0.3 over it rests
+		[24.7, 'HEAT', [], settings, 'ARMED', 'HEAT'],
+		[25.3, 'HEAT', [], settings, 'REST', null],
+		// In summer the other way round
+		[25.3, 'COOL', [], settings, 'ARMED', 'COOL'],
+		[24.7, 'COOL', [], settings, 'REST', null],
+		// No run of its own: the other pods' majority sets the season; a tie keeps REST
+		[24.7, null, ['HEAT', 'HEAT', 'COOL'], settings, 'ARMED', 'HEAT'],
+		[24.7, null, ['HEAT', 'COOL'], settings, 'REST', null],
+		[24.7, null, [], settings, 'REST', null],
+		// Drift 1: the room may sit up to 1 °C under the target in winter
+		[24.2, 'HEAT', [], drift1, 'REST', null]
+	]
+
+	for (const [base, mode, others, chosen, phase, direction] of cases) {
+		const result = step(memoryWith({
+			estimates: [estimate(base, 0.2, NOW)],
+			lastRan: ran(mode)
+		}), observation(NOW, {
+			room: base,
+			otherPods: others.map(pod)
+		}), chosen, NOW)
+
+		assert.equal(result.memory.phase, phase, JSON.stringify([base, mode, others, chosen.thresholds.restartDrift]))
+		assert.equal(result.memory.direction, direction)
+	}
+
+	// A resting pod arms once the decision holds: 0.3 under at drift 0, 1.1 under at drift 1 (UNSURE before, so it stayed)
+	for (const [base, chosen] of [[24.7, settings], [23.9, drift1]]) {
+		const rested = run(memoryWith({
+			phase: 'REST',
+			estimates: [estimate(base, 0.2, NOW)],
+			lastRan: ran('HEAT')
+		}), NOW, NOW + 31 * MINUTE, () => {
+			return { room: base }
+		}, chosen)
+
+		assert.equal(rested.memory.phase, 'ARMED', `${base} at drift ${chosen.thresholds.restartDrift}`)
+		assert.equal(rested.memory.direction, 'HEAT')
+	}
 })
 
 /**

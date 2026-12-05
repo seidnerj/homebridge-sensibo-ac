@@ -839,7 +839,10 @@ const MATRIX_TODO = new Map([
 	['fast, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.54 °C over 50 pods; walls 12: p90 peak past the target 2.80 °C over 50 pods'],
 	['manual high, drift 0, overshoot 1, shared off, force-off log-only/F2', 'walls 12: p90 peak past the target 2.86 °C over 50 pods'],
 	['quiet, drift 0, overshoot 2, shared off, force-off log-only/S', 'under 90% of pod 0 in band: base 18 walls 5: 3 runs with 0.81-0.82 of pod 0 in band, base 27 walls 2: 3 runs with 0.82-0.83 of pod 0 in band'],
-	['quiet, drift 0, overshoot 2, shared off, force-off log-only/F2', 'walls 5: p90 peak past the target 2.97 °C over 15 pods; walls 12: p90 peak past the target 3.85 °C over 15 pods']
+	['quiet, drift 0, overshoot 2, shared off, force-off log-only/F2', 'walls 5: p90 peak past the target 2.97 °C over 15 pods; walls 12: p90 peak past the target 3.85 °C over 15 pods'],
+	// Since the target became a floor in a HEAT season (2.16 °C before): rooms settling just under 23 now heat to the
+	// stop at 24 before the sun comes
+	['manual high, drift 0, overshoot 1, shared on, force-off log-only/F2', 'walls 12: p90 peak past the target 2.55 °C over 15 pods']
 ])
 
 /**

@@ -862,15 +862,30 @@ export function currentEstimate(memory, ctx, now) {
 }
 
 /**
- * @param   {BaseEstimate}  estimate
- * @param   {Context}       ctx
+ * The target is a floor in a HEAT season and a ceiling in a COOL one: an estimate and the room both on the uncomfortable
+ * side by more than the restart drift need the season's mode, even inside the band (the room too: a room still coming
+ * back from a run, or an estimate read off a cooling curve after a target change, would otherwise arm the wrong mode)
+ * @param   {BaseEstimate}    estimate
+ * @param   {Context}         ctx
+ * @param   {null|Direction}  season
+ * @param   {Observation}     observation
+ * @param   {Settings}        settings
  * @returns {Decision}
  */
-function decisionOf(estimate, ctx) {
+function decisionOf(estimate, ctx, season, observation, settings) {
 	const decision = decide(estimate, ctx.center, ctx.band)
 
 	if (decision === 'HEAT' || decision === 'COOL') {
 		return decision
+	}
+
+	if (season && sideOf(estimate, ctx) === season) {
+		const drift = Math.abs(climateReactThresholds(season, observation.target, settings.thresholds).start - ctx.center)
+		const room = season === 'HEAT' ? ctx.center - observation.room : observation.room - ctx.center
+
+		if (Math.abs(estimate.base - ctx.center) > drift && room > drift) {
+			return season
+		}
 	}
 
 	// REST: the point estimate inside the band and not too uncertain; sigma inside the band as well is not required
@@ -1461,6 +1476,34 @@ function recentMode(memory, now) {
 	}
 
 	return latest
+}
+
+/**
+ * The season a pod is in, for the comfort side of the target: the mode its AC last ran in, else the one mode the other
+ * pods are armed in or running, else null
+ * @param   {Memory}       memory
+ * @param   {Observation}  observation
+ * @param   {number}       now
+ * @returns {null|Direction}
+ */
+function seasonOf(memory, observation, now) {
+	const own = recentMode(memory, now)
+
+	if (own) {
+		return own
+	}
+
+	let heat = 0
+	let cool = 0
+
+	for (const pod of observation.otherPods) {
+		const mode = pod.on && isDirection(pod.mode) ? pod.mode : pod.armed
+
+		heat += mode === 'HEAT' ? 1 : 0
+		cool += mode === 'COOL' ? 1 : 0
+	}
+
+	return heat > cool ? 'HEAT' : cool > heat ? 'COOL' : null
 }
 
 /**
@@ -2567,7 +2610,7 @@ export function step(memory, observation, settings, now) {
 	}
 
 	const estimate = currentEstimate(next, ctx, now)
-	const decision = estimate ? decisionOf(estimate, ctx) : null
+	const decision = estimate ? decisionOf(estimate, ctx, seasonOf(next, observation, now), observation, settings) : null
 
 	// Rev 16 item 56: a gap in the refreshes under 15 minutes pauses the clock (the gap does not count toward the 30
 	// minutes); 15 minutes or more restarts it. Rev 17 item 68: the gap is measured from the last refresh that carried an
