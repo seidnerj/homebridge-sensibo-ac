@@ -92,10 +92,15 @@ function reportedClimateReactState(state) {
 }
 
 /**
+ * @typedef {ClimateReactSetup & {startTemperature: null|number}} ReportedClimateReactSetup  with the target temperature
+ *   its on state sets, as Sensibo reports it (in the state's unit; null without one)
+ */
+
+/**
  * The Climate React setup Sensibo holds (rev 15 item 54b, rev 16 item 63b): the direction is the mode of its on state,
  * and for a stop-only setup the mode of its off state
  * @param   {any}  smartMode  the device's smartMode from the Sensibo response
- * @returns {null|ClimateReactSetup}
+ * @returns {null|ReportedClimateReactSetup}
  */
 export function climateReactSetupFrom(smartMode) {
 	if (!smartMode) {
@@ -114,6 +119,7 @@ export function climateReactSetupFrom(smartMode) {
 		return !state.on
 	})
 	const direction = starting?.mode ?? stopping?.mode ?? null
+	const startRaw = !starting ? null : starting === lowState ? smartMode.lowTemperatureState : smartMode.highTemperatureState
 
 	return {
 		enabled: !!smartMode.enabled,
@@ -121,7 +127,8 @@ export function climateReactSetupFrom(smartMode) {
 		high: Number.isFinite(smartMode.highTemperatureThreshold) ? smartMode.highTemperatureThreshold : null,
 		lowState,
 		highState,
-		direction: isDirection(direction) ? direction : null
+		direction: isDirection(direction) ? direction : null,
+		startTemperature: Number.isFinite(startRaw?.targetTemperature) ? startRaw.targetTemperature : null
 	}
 }
 
@@ -221,16 +228,23 @@ export default class AutoClimateReact {
 		this.stateHandlerSends = 0
 		this.stateHandlerInFlight = 0
 		this.stateHandlerPending = false
-		/** @type {null|{key: string, at: number}} */
+		// The last AC command sent for this pod: when, and since when that one has been sent without Sensibo reporting it
+		/** @type {null|{key: string, at: number, since: number}} */
 		this.acSent = null
 		/** @type {null|{key: string, at: number, since: number, gaveUp: boolean}} */
 		this.climateReactSent = null
 		// reported.climateReact is what the plugin last wrote, not yet what Sensibo reported (cleared by observe): a
 		// match then proves nothing, so the re-send clocks keep running
 		this.climateReactAssumed = false
+		// The same for reported on and mode after an AC write landed
+		this.acAssumed = false
 		// Set by a fan, swing or light change in AUTO: the next refresh writes Climate React with them; cleared only by a
 		// write that landed
 		this.climateReactDirty = false
+		// The target temperature the on state of Sensibo's Climate React sets (see climateReactSetupFrom); after a write
+		// landed, what the plugin sent
+		/** @type {null|number} */
+		this.reportedStartTemperature = null
 		// A force-off that failed is sent again at the next refresh while the AC is still wanted off and reported off
 		this.forceOffPending = false
 
@@ -372,6 +386,8 @@ export default class AutoClimateReact {
 	leave() {
 		this.state.active = false
 		this.memory.lastActive = false
+		// An AC send already queued finds nothing wanted and is dropped (see sendAc)
+		this.wanted = null
 		this.save()
 	}
 
@@ -687,14 +703,21 @@ export default class AutoClimateReact {
 	 * @param {{on: boolean, mode: string}} acState  as sent to Sensibo
 	 */
 	noteStateHandlerSend(acState) {
+		// The debounce fired; a change made while this send is in flight schedules a new one (noteStateHandlerScheduled)
+		this.stateHandlerPending = false
 		this.stateHandlerSends++
 		this.stateHandlerInFlight++
+
+		const now = Date.now()
+
+		// The user's command starts a fresh 30 minutes of re-sends
 		this.acSent = {
 			key: acKey({
 				on: !!acState.on,
 				mode: typeof acState.mode === 'string' ? acState.mode.toUpperCase() : null
 			}),
-			at: Date.now()
+			at: now,
+			since: now
 		}
 	}
 
@@ -707,17 +730,17 @@ export default class AutoClimateReact {
 
 	stateHandlerSendDone() {
 		this.stateHandlerInFlight = Math.max(0, this.stateHandlerInFlight - 1)
-		this.stateHandlerPending = false
 	}
 
 	/**
-	 * Whether a repeat of a Climate React action (repeatClimateReactAction) may still go out: in AUTO, not when it
-	 * turns the AC to something other than what the policy wants (the fire-time guard)
+	 * Whether a repeat of a Climate React action (repeatClimateReactAction) may still go out: not when it turns the AC
+	 * to something other than what the policy wants (the fire-time guard). That includes the off the user's Active off
+	 * holds, so a remaining repeat of an "on" cannot restart the AC.
 	 * @param   {{active: boolean, mode: string}}  state  the state the repeat sends
 	 * @returns {boolean}
 	 */
 	repeatAllowed(state) {
-		const ac = this.state.active && this.state.auto ? this.wanted?.ac : null
+		const ac = this.wanted?.ac
 
 		if (!ac) {
 			return true
@@ -801,6 +824,8 @@ export default class AutoClimateReact {
 
 		this.raw = raw
 		this.climateReactAssumed = false
+		this.acAssumed = false
+		this.reportedStartTemperature = setup?.startTemperature ?? null
 		this.reported = {
 			on,
 			mode,
@@ -832,7 +857,8 @@ export default class AutoClimateReact {
 	 * @returns {null|import('./autoPolicy.js').OtherPod}
 	 */
 	asOtherPod(pass) {
-		if (!this.reported) {
+		// An offline pod's last report is frozen: it says nothing about what its AC does now
+		if (!this.reported || this.device.podOffline()) {
 			return null
 		}
 
@@ -1066,6 +1092,10 @@ export default class AutoClimateReact {
 			this.climateReactSent.since += offline
 		}
 
+		if (this.acSent) {
+			this.acSent.since += offline
+		}
+
 		this.offlineSince = null
 	}
 
@@ -1121,6 +1151,13 @@ export default class AutoClimateReact {
 		// Only Sensibo's own report ends the mismatch: a write it accepts but does not store keeps its pacing
 		if (matches && !this.climateReactAssumed) {
 			this.climateReactSent = null
+		}
+
+		// The thresholds and states match, but the on state sets another temperature than the plugin sends (e.g. not the
+		// brokenThermostat extreme): written again, with exactly the value that is then compared
+		if (matches && climateReact.enabled && !climateReact.stopOnly && this.reportedStartTemperature !== null
+			&& Math.abs(this.reportedStartTemperature - this.climateReactStateTemperature(climateReact.direction)) > 0.01) {
+			this.climateReactDirty = true
 		}
 
 		if (matches && !(this.climateReactDirty && climateReact.enabled)) {
@@ -1236,14 +1273,20 @@ export default class AutoClimateReact {
 		const differs = wanted.ac.on !== reported.on || (wanted.ac.on && reported.mode !== wanted.ac.mode)
 
 		if (!differs) {
-			this.acSent = null
+			// Only Sensibo's own report ends the mismatch: a command it accepts but does not take keeps its pacing
+			if (!this.acAssumed) {
+				this.acSent = null
+			}
 
 			return null
 		}
 
 		const key = acKey(wanted.ac)
+		const sent = this.acSent?.key === key ? this.acSent : null
+		// Every 3 minutes, backing off to every 15 after 30 minutes of mismatch, like Climate React
+		const interval = sent && now - sent.since >= RESEND_BACKOFF_AFTER_MILLISECONDS ? RESEND_BACKOFF_MILLISECONDS : RESEND_MILLISECONDS
 
-		if (this.stateHandlerPending || this.stateHandlerInFlight > 0 || (this.acSent?.key === key && now - this.acSent.at < RESEND_MILLISECONDS)) {
+		if (this.stateHandlerPending || this.stateHandlerInFlight > 0 || (sent && now - sent.at < interval)) {
 			return null
 		}
 
@@ -1277,8 +1320,9 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Queues an AC write. At fire time it is dropped if StateHandler sent a command for this pod since it was queued, or
-	 * if the policy now wants something else (forces excepted). The send time is recorded when queued.
+	 * Queues an AC write. At fire time it is dropped while a StateHandler command for this pod waits for its debounce or
+	 * is in flight, and (forces excepted) if StateHandler sent a command since it was queued or the policy now wants
+	 * something else. The send time is recorded when queued.
 	 * @param   {{on: boolean, mode: null|string, force: boolean, key: string}}  ac
 	 * @param   {number}  now
 	 * @returns {Promise<boolean>}  whether it landed
@@ -1289,10 +1333,16 @@ export default class AutoClimateReact {
 
 		this.acSent = {
 			key: ac.key,
-			at: now
+			at: now,
+			since: this.acSent?.key === ac.key ? this.acSent.since : now
 		}
 
 		return this.enqueue(async () => {
+			// The user's command wins
+			if (this.stateHandlerPending || this.stateHandlerInFlight > 0) {
+				return false
+			}
+
 			if (!ac.force && (this.stateHandlerSends !== stamp || !this.wanted?.ac || acKey(this.wanted.ac) !== ac.key)) {
 				return false
 			}
@@ -1326,6 +1376,7 @@ export default class AutoClimateReact {
 			const landedAt = Date.now()
 			const changed = this.reported.on !== ac.on || (ac.on && this.reported.mode !== state.mode)
 
+			this.acAssumed = true
 			this.reported = {
 				...this.reported,
 				on: ac.on,
@@ -1354,6 +1405,19 @@ export default class AutoClimateReact {
 
 			return true
 		})
+	}
+
+	/**
+	 * The target temperature a Climate React state for `mode` carries, as sent: the AUTO target, or the brokenThermostat
+	 * extreme, in the AC's unit
+	 * @param   {string}  mode  'COOL' or 'HEAT'
+	 * @returns {number}
+	 */
+	climateReactStateTemperature(mode) {
+		const device = this.device
+		const temperature = this.platform.brokenThermostat ? device.Utils.brokenThermostatTemperature(mode) : this.state.target
+
+		return device.usesFahrenheit ? device.Utils.toFahrenheit(temperature) : temperature
 	}
 
 	/**
@@ -1390,11 +1454,10 @@ export default class AutoClimateReact {
 
 			const mode = state.mode
 			const capabilities = device.capabilities[mode] ?? {}
-			const temperature = this.platform.brokenThermostat ? device.Utils.brokenThermostatTemperature(mode) : this.state.target
 			const built = {
 				on: state.on,
 				mode: mode.toLowerCase(),
-				targetTemperature: device.usesFahrenheit ? device.Utils.toFahrenheit(temperature) : temperature,
+				targetTemperature: this.climateReactStateTemperature(mode),
 				temperatureUnit: device.temperatureUnit
 			}
 
@@ -1482,6 +1545,10 @@ export default class AutoClimateReact {
 			}
 
 			const states = climateReact.enabled ? climateReactStates(climateReact) : null
+
+			if (climateReact.enabled) {
+				this.reportedStartTemperature = this.climateReactStateTemperature(climateReact.direction)
+			}
 
 			this.climateReactAssumed = true
 			this.reported = {

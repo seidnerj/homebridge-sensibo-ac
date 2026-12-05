@@ -209,8 +209,15 @@ export default (device, platform) => {
 			// AC (Auto, Cool, Heat only)
 			// TODO: refactor this similar to PureActive below?
 			ACActive: callback => {
-				// Climate React as auto holding the AC off still counts as on
-				const active = device.state.active || !!device.autoClimateReact?.state.active
+				// Climate React as auto holding the AC off still counts as on, whatever mode Sensibo last reported (FAN or
+				// DRY set from the Sensibo app)
+				if (device.autoClimateReact?.state.active) {
+					log.easyDebug(device.name, '(GET) - AC Active State: true (Climate React as auto)')
+
+					return callback(null, 1)
+				}
+
+				const active = device.state.active
 				const mode = device.state.mode
 
 				if (!active || mode === 'FAN' || mode === 'DRY') {
@@ -582,6 +589,11 @@ export default (device, platform) => {
 				} else if (device.state.mode === 'COOL' || device.state.mode === 'HEAT' || device.state.mode === 'AUTO') {
 					device.autoClimateReact?.setActive(false)
 					device.state.active = false
+
+					// Climate React as auto: the policy's queue disables Climate React, so it is not sent twice
+					if (device.autoClimateReact) {
+						return callback()
+					}
 				}
 
 				updateClimateReact(device, enableClimateReactAutoSetup)
