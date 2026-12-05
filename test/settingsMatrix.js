@@ -754,8 +754,10 @@ const FAMILIES = [{
 		const tally = emptyTally()
 		const failures = []
 		const costs = []
+		const seeds = seedsFor(cell, SEEDS, 3)
+		let unlost = 0
 
-		for (const seed of seedsFor(cell, SEEDS, 3)) {
+		for (const seed of seeds) {
 			const sim = simulate(cellOptions(cell, 18, {
 				seed,
 				missed: [{
@@ -769,8 +771,10 @@ const FAMILIES = [{
 
 			count(tally, sim, 24, startsOtherThan(sim, 'HEAT', START))
 
+			// No stop to lose: the AC never reached its stop, and the bound cannot be checked
 			if (stop.lostAt === undefined) {
 				costs.push('no stop lost')
+				unlost++
 
 				continue
 			}
@@ -787,6 +791,10 @@ const FAMILIES = [{
 			})
 		}
 
+		if (unlost) {
+			failures.push(`LS: no stop was lost in ${unlost} of ${seeds.length} seeds (the AC never reached its stop), AC on ${(tally.onMinutes / tally.podDays).toFixed(0)} min a pod-day`)
+		}
+
 		return {
 			tally,
 			failures,
@@ -799,6 +807,11 @@ const FAMILIES = [{
 // heating, 23.5-26 cooling) and F2's 2.5 °C were set at overshoot 1; overshoot 2 stops HEAT at target + 2 by design.
 // Manual low and quiet give the same numbers (both always run low)
 const MATRIX_TODO = new Map([
+	['manual low, drift 1, overshoot 2, shared on, force-off log-only/LS', 'no stop was lost in 3 of 3 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1373 min a pod-day'],
+	['quiet, drift 1, overshoot 1, shared on, force-off armed/LS', 'no stop was lost in 3 of 3 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1303 min a pod-day'],
+	['manual low, drift 0, overshoot 1, shared off, force-off armed/LS', 'no stop was lost in 10 of 10 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1332 min a pod-day'],
+	['quiet, drift 0, overshoot 1, shared off, force-off armed/LS', 'no stop was lost in 10 of 10 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1332 min a pod-day'],
+	['quiet, drift 0, overshoot 2, shared off, force-off log-only/LS', 'no stop was lost in 3 of 3 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1389 min a pod-day'],
 	['manual high, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 12: p90 peak past the target 2.86 °C over 50 pods'],
 	['manual high, drift 1, overshoot 1, shared off, force-off armed/S', 'under 90% of pod 0 in band: base 27 walls 5: 1 runs with 0.89-0.89 of pod 0 in band'],
 	['manual low, drift 1, overshoot 2, shared on, force-off log-only/W', '4 COOL starts with sharedOutdoorUnit, over 10% of 4 without'],
@@ -952,6 +965,7 @@ export function registerParkedFeatures() {
 			const near = {
 				under: 0,
 				longest: [],
+				allDay: new Map(),
 				podDays: 0
 			}
 			const warm = {
@@ -980,7 +994,13 @@ export function registerParkedFeatures() {
 						near.under += pod.readings.filter(reading => {
 							return reading.time >= START + 4 * HOUR && under(reading)
 						}).length * READING_MINUTES
-						near.longest.push(longest(pod, START + 4 * HOUR, under))
+						const hours = longest(pod, START + 4 * HOUR, under)
+
+						near.longest.push(hours)
+
+						if (hours >= 12) {
+							near.allDay.set(pod.base, (near.allDay.get(pod.base) ?? 0) + 1)
+						}
 					}
 
 					const warmSim = simulate(cellOptions(cell, warmBases[0], {
@@ -1023,7 +1043,9 @@ export function registerParkedFeatures() {
 				}
 			}
 
-			t.diagnostic(`${fan}, drift ${restartDrift}: slightly under target ${(near.under / near.podDays).toFixed(0)} min/d with the AC off, longest median ${quantile(near.longest, 0.5).toFixed(1)} h max ${Math.max(...near.longest).toFixed(1)} h; warming day peak past the target median ${quantile(warm.peaks, 0.5).toFixed(2)} °C max ${Math.max(...warm.peaks).toFixed(2)} °C, ${(warm.over / warm.podDays).toFixed(0)} min/d over target + 1 °C, HEAT ${(warm.heat / warm.podDays).toFixed(0)} min/d while warming, ${warm.cool} COOL starts over ${warm.podDays} pod-days`)
+			t.diagnostic(`${fan}, drift ${restartDrift}: slightly under target ${(near.under / near.podDays).toFixed(0)} min/d with the AC off, longest median ${quantile(near.longest, 0.5).toFixed(1)} h max ${Math.max(...near.longest).toFixed(1)} h, 12 h or more by base ${[...near.allDay].map(([base, runs]) => {
+				return `${base}: ${runs} of 6`
+			}).join(', ') || 'none'}; warming day peak past the target median ${quantile(warm.peaks, 0.5).toFixed(2)} °C max ${Math.max(...warm.peaks).toFixed(2)} °C, ${(warm.over / warm.podDays).toFixed(0)} min/d over target + 1 °C, HEAT ${(warm.heat / warm.podDays).toFixed(0)} min/d while warming, ${warm.cool} COOL starts over ${warm.podDays} pod-days`)
 		}
 	})
 }
