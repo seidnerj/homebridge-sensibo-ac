@@ -1145,19 +1145,17 @@ test('the estimator forms an estimate 25 minutes into an AC-off stretch and AUTO
 	assert.ok(JSON.stringify(result.memory).length < 20000)
 })
 
-test('missed stop: within 45 minutes of a stop, the room 0.3 past its value at the stop and beating the estimate\'s own slope by 1 °C/h forces off', () => {
+test('missed stop: 10 to 45 minutes after a stop, the room 0.5 past its value at the stop and moving away over 1 °C/h logs it', () => {
 	/**
 	 * A COOL run that Sensibo reports stopped at NOW, the room then going as `room` says
 	 * @param {(time: number) => number} room
-	 * @param {Object[]} estimates
-	 * @param {number} minutes
+	 * @param {Object} options
 	 * @returns {Object[]}  the refreshes that forced off
 	 */
-	const forcedOff = (room, estimates, minutes) => {
+	const forcedOff = (room, options) => {
 		return run(memoryWith({
 			phase: 'ARMED',
 			direction: 'COOL',
-			estimates,
 			acRun: {
 				mode: 'COOL',
 				since: NOW - 20 * MINUTE,
@@ -1167,31 +1165,34 @@ test('missed stop: within 45 minutes of a stop, the room 0.3 past its value at t
 				nextCheck: NOW + HOUR,
 				starvedSeen: false
 			}
-		}), NOW, NOW + minutes * MINUTE, time => {
+		}), NOW, NOW + 60 * MINUTE, time => {
 			return { room: room(time) }
-		}, armed).history.filter(entry => {
+		}, options).history.filter(entry => {
 			return entry.wanted.force === 'off'
 		})
 	}
+	// Rev 12 item 31: no estimate involved; the stop is at 25.5 (the first refresh)
 	const stuck = ramp(25.5, -3, NOW)
-	// Rev 11 item 28: the deciding estimate's fitted slope is 0, so falling 3 °C/h beats it by more than 1 °C/h
-	const forced = forcedOff(stuck, [estimate(27, 0.3, NOW - 10 * MINUTE)], 60)
+	const forced = forcedOff(stuck, armed)
 
-	// Flagged once the 10 minute slope has readings after the stop; rechecked every 30 minutes up to 45. The first
-	// estimate goes stale (item 23) below 24.5 at minute 20, but the stuck AC's own stretch forms one 25 minutes in,
-	// clamped at 2 °C/h, which 3 °C/h still beats
+	// Not before minute 10 (25.0 by then, 0.5 past); rechecked every 30 minutes up to 45
 	assert.equal(forced.length, 2, `forced ${forced.map(entry => {
 		return (entry.time - NOW) / MINUTE
 	})}`)
-	assert.ok(stuck(forced[0].time) <= 25.2 + 1e-9, `room ${stuck(forced[0].time)}`)
-	assert.ok(forced[0].time - NOW <= 12 * MINUTE)
+	assert.ok(forced[0].time - NOW >= 10 * MINUTE && forced[0].time - NOW <= 12 * MINUTE)
+	assert.ok(stuck(forced[0].time) <= 25 + 1e-9, `room ${stuck(forced[0].time)}`)
 	assert.ok(forced[1].time - forced[0].time >= 30 * MINUTE && forced[1].time - NOW <= 45 * MINUTE)
 
-	// With no estimate, no flag
-	assert.deepEqual(forcedOff(stuck, [], 20), [])
+	// Unarmed, it is only logged
+	assert.deepEqual(forcedOff(stuck, settings), [])
 
-	// A room falling at its own pace (the estimate formed 25 minutes in fits the same slope) is not the AC
-	assert.deepEqual(forcedOff(ramp(25.5, -1.2, NOW), [], 45), [])
+	// Falling only 0.9 °C/h, or not 0.5 past the stop within the window, is not flagged
+	assert.deepEqual(forcedOff(ramp(25.5, -0.9, NOW), armed), [])
+	assert.deepEqual(forcedOff(time => {
+		return time < NOW + 20 * MINUTE ? 25.5 : 25.5 - 3 * (time - NOW - 20 * MINUTE) / HOUR
+	}, armed).filter(entry => {
+		return entry.time - NOW > 45 * MINUTE
+	}), [])
 
 	// A sun or cooking drift hours after a stop is not a missed stop
 	const later = run(memoryWith({
@@ -1698,40 +1699,4 @@ test('no plugin start or stop when Sensibo changed the AC after the reading (Cli
 		on: true,
 		mode: 'HEAT'
 	})
-})
-
-test('missed stop: with no deciding estimate, the one that decided at the stop is compared', () => {
-	// A HEAT run stops while an estimate with a fitted slope of +0.5 °C/h decides; afterwards none decides
-	const decided = step(memoryWith({
-		phase: 'ARMED',
-		direction: 'HEAT',
-		estimates: [{
-			...estimate(22, 0.3, NOW - 10 * MINUTE),
-			slope: 0.5
-		}]
-	}), observation(NOW - READING, {
-		room: 25.4,
-		reported: {
-			on: true,
-			mode: 'HEAT'
-		}
-	}), armed, NOW - READING)
-
-	assert.equal(decided.memory.decidingSlope, 0.5)
-
-	const flags = rate => {
-		return run({
-			...decided.memory,
-			estimates: []
-		}, NOW, NOW + 30 * MINUTE, time => {
-			return { room: ramp(25.5, rate, NOW)(time) }
-		}, armed).history.filter(entry => {
-			return entry.wanted.force === 'off'
-		}).length
-	}
-
-	assert.equal(decided.memory.estimates.length, 1)
-	// Rising 2 °C/h beats +0.5 by 1.5; rising 1.2 °C/h does not
-	assert.ok(flags(2) >= 1)
-	assert.equal(flags(1.2), 0)
 })

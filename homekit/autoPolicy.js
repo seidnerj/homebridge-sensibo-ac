@@ -46,9 +46,11 @@ const MAX_PAUSE_MILLISECONDS = 12 * HOUR
 // Missed stop: only this soon after a stop, the room this far past the stop threshold, its slope over this window, and
 // how often off is forced
 const MISSED_STOP_WINDOW_MILLISECONDS = 45 * MINUTE
-const MISSED_STOP_PAST = 0.3
-// °C/h the room must move away faster than the deciding estimate's fitted slope
-const MISSED_STOP_BEYOND_DRIFT = 1
+const MISSED_STOP_PAST = 0.5
+// The first minutes after a stop are not looked at: the room still coasts on the run
+const MISSED_STOP_FROM_MILLISECONDS = 10 * MINUTE
+// °C/h the room must still move away at
+const MISSED_STOP_AWAY = 1
 const MISSED_STOP_SLOPE_MILLISECONDS = 10 * MINUTE
 // A missed stop or start is checked again this often while the room keeps moving away
 const FORCE_RECHECK_MILLISECONDS = 30 * MINUTE
@@ -138,7 +140,6 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {Direction}  mode
  * @property {number}     time
  * @property {number}     temperature
- * @property {null|number}  estimateSlope  the fitted slope (°C/h) of the estimate that decided at the stop, if any
  *
  * @typedef {Object} Pending  the decision being sustained
  * @property {Decision}     decision
@@ -172,7 +173,6 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|AcRun}                       acRun
  * @property {null|Stop}                        lastStop
  * @property {null|number}                      lastForcedOff   the last (would-be) force-off
- * @property {null|number}                      decidingSlope   the fitted slope of the estimate that decided last step
  *
  * @typedef {Object} WantedClimateReact
  * @property {boolean}         enabled
@@ -254,8 +254,7 @@ export function initialMemory(direction) {
 		estimates: [],
 		acRun: null,
 		lastStop: null,
-		lastForcedOff: null,
-		decidingSlope: null
+		lastForcedOff: null
 	}
 }
 
@@ -362,12 +361,10 @@ export function migrateMemory(stored, legacyDirection, now) {
 			? {
 					mode: saved.lastStop.mode,
 					time: saved.lastStop.time,
-					temperature: saved.lastStop.temperature,
-					estimateSlope: Number.isFinite(saved.lastStop.estimateSlope) ? saved.lastStop.estimateSlope : null
+					temperature: saved.lastStop.temperature
 				}
 			: null,
-		lastForcedOff: timer(saved.lastForcedOff),
-		decidingSlope: Number.isFinite(saved.decidingSlope) ? saved.decidingSlope : null
+		lastForcedOff: timer(saved.lastForcedOff)
 	}
 }
 
@@ -666,8 +663,7 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 		memory.lastStop = {
 			mode: acRun.mode,
 			time: now,
-			temperature: room ?? acRun.startTemperature,
-			estimateSlope: memory.decidingSlope
+			temperature: room ?? acRun.startTemperature
 		}
 		memory.acRun = null
 	}
@@ -740,8 +736,7 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 		return estimate.segmentStart === memory.segmentStart
 	}).pop()
 
-	// While the room still moves the way the last run pushed it, no estimate is stored
-	if ((!madeHere || sample.time - madeHere.time >= ESTIMATE_INTERVAL_MILLISECONDS) && !pushedByRun(memory, now)) {
+	if (!madeHere || sample.time - madeHere.time >= ESTIMATE_INTERVAL_MILLISECONDS) {
 		const estimate = estimateBase(memory.segment, TAU_HOURS)
 
 		if (estimate) {
@@ -1239,23 +1234,26 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 }
 
 /**
- * Missed stop: Sensibo reports the AC off, it stopped in the last 45 minutes, yet the room is at least 0.3 °C past
- * where it was at the stop (above for heat, below for cool) and, on AC-off readings, still moving that way faster than
- * the deciding estimate's own fitted slope by 1 °C/h; with no estimate, the one that decided at the stop is used, and
- * with neither, no flag.
- * Checked again every 30 minutes. Checked before the rules (the room guard stays quiet meanwhile). Does not record
+ * Missed stop, log-only data collection: Sensibo reports the AC off, the stop was 10 to 45 minutes ago, the room has
+ * moved at least 0.5 °C past where it was at the stop in the run's direction, and its 10 minute slope on readings
+ * after the stop still points that way by more than 1 °C/h. No estimate is involved, so cooking or sun can trip it;
+ * checked again every 30 minutes. Checked before the rules (the room guard stays quiet meanwhile). Does not record
  * anything: wantedState does when it (would) force.
- * @param   {Memory}             memory
- * @param   {Observation}        observation
- * @param   {null|BaseEstimate}  estimate
- * @param   {number}             now
+ * @param   {Memory}       memory
+ * @param   {Observation}  observation
+ * @param   {number}       now
  * @returns {boolean}
  */
-function missedStopDue(memory, observation, estimate, now) {
+function missedStopDue(memory, observation, now) {
 	const stop = memory.lastStop
-	const fitted = estimate ? estimate.slope : stop?.estimateSlope ?? null
 
-	if (!stop || fitted === null || observation.reported.on || now - stop.time > MISSED_STOP_WINDOW_MILLISECONDS || now < stop.time) {
+	if (!stop || observation.reported.on) {
+		return false
+	}
+
+	const since = now - stop.time
+
+	if (since < MISSED_STOP_FROM_MILLISECONDS || since > MISSED_STOP_WINDOW_MILLISECONDS) {
 		return false
 	}
 
@@ -1266,10 +1264,9 @@ function missedStopDue(memory, observation, estimate, now) {
 		return reading.time >= now - MISSED_STOP_SLOPE_MILLISECONDS && reading.time >= stop.time
 	}))
 	const away = slope === null ? 0 : cooling ? -slope : slope
-	const freeAway = cooling ? -fitted : fitted
 	const last = memory.lastForcedOff
 
-	if (past < MISSED_STOP_PAST - 1e-9 || away <= MOVING_AWAY || away - freeAway < MISSED_STOP_BEYOND_DRIFT) {
+	if (past < MISSED_STOP_PAST - 1e-9 || away <= MISSED_STOP_AWAY) {
 		return false
 	}
 
@@ -1561,13 +1558,12 @@ export function step(memory, observation, settings, now) {
 	const held = decision !== null && now - next.pending.since >= SUSTAIN_MILLISECONDS
 		&& (next.pending.decision !== 'REST' || next.pending.stretches >= REST_STRETCHES)
 	const sustained = held ? next.pending.decision : null
-	const missedStop = valid && missedStopDue(next, observation, estimate, now)
+	const missedStop = valid && missedStopDue(next, observation, now)
 	const ruleForce = transition(next, observation, settings, ctx, estimate, decision, sustained, valid, now, events)
 	const wanted = wantedState(next, observation, settings, ctx, ruleForce, missedStop, valid, now, events)
 
 	next.lastStep = now
 	next.lastActive = observation.active
-	next.decidingSlope = estimate ? estimate.slope : null
 
 	return {
 		memory: next,
