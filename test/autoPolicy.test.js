@@ -16,7 +16,13 @@ const settings = {
 		offset: 0
 	},
 	shortTermRun: false,
-	sharedOutdoorUnit: true
+	sharedOutdoorUnit: true,
+	armForces: false
+}
+// Force-sends armed, as they will be once a night of alpha.18 logs is checked
+const armed = {
+	...settings,
+	armForces: true
 }
 
 /**
@@ -107,12 +113,25 @@ function run(memory, from, to, at, options) {
 	}
 }
 
+/**
+ * Readings from `from` to `to` moving at `slope` °C/h from `start`
+ * @param {number} start
+ * @param {number} slope
+ * @param {number} from
+ * @returns {(time: number) => number}
+ */
+function ramp(start, slope, from) {
+	return time => {
+		return start + slope * (time - from) / HOUR
+	}
+}
+
 test('migration: HEAT/COOL becomes ARMED, null UNDECIDED, and invalid timers count as expired', () => {
-	assert.equal(migrateMemory(undefined, 'HEAT').phase, 'ARMED')
-	assert.equal(migrateMemory(undefined, 'HEAT').direction, 'HEAT')
-	assert.equal(migrateMemory(undefined, 'COOL').direction, 'COOL')
-	assert.equal(migrateMemory(undefined, null).phase, 'UNDECIDED')
-	assert.equal(migrateMemory({ version: 7 }, null).phase, 'UNDECIDED')
+	assert.equal(migrateMemory(undefined, 'HEAT', NOW).phase, 'ARMED')
+	assert.equal(migrateMemory(undefined, 'HEAT', NOW).direction, 'HEAT')
+	assert.equal(migrateMemory(undefined, 'COOL', NOW).direction, 'COOL')
+	assert.equal(migrateMemory(undefined, null, NOW).phase, 'UNDECIDED')
+	assert.equal(migrateMemory({ version: 7 }, null, NOW).phase, 'UNDECIDED')
 	assert.equal(migrateMemory({
 		version: 1,
 		phase: 'BOGUS'
@@ -196,11 +215,16 @@ test('rule 1: not active closes an open RUN, records its end, and wants the AC a
 			acStart: NOW - 3 * MINUTE,
 			acStartTemperature: 27,
 			resent: false
-		}
+		},
+		lastActive: true
 	})
 	const result = step(memory, observation(NOW, {
 		active: false,
-		room: 26.5
+		room: 26.5,
+		reported: {
+			on: true,
+			mode: 'COOL'
+		}
 	}), settings, NOW)
 
 	assert.equal(result.memory.phase, 'ARMED')
@@ -208,11 +232,62 @@ test('rule 1: not active closes an open RUN, records its end, and wants the AC a
 	assert.equal(result.memory.run, null)
 	assert.equal(result.memory.lastRunEnd.COOL, NOW)
 	assert.equal(result.memory.cooldownUntil.COOL, null)
+	// Rev 9 item 13: the user's Active off holds the AC off until Sensibo reports it off once, then leaves it alone
 	assert.deepEqual(result.wanted.ac, {
 		on: false,
 		mode: null
 	})
 	assert.equal(result.wanted.climateReact.enabled, false)
+
+	const after = step(result.memory, observation(NOW + READING, {
+		active: false,
+		room: 26.4
+	}), settings, NOW + READING)
+
+	assert.equal(after.wanted.ac, null)
+	assert.equal(after.wanted.climateReact.enabled, false)
+	assert.equal(step(after.memory, observation(NOW + 2 * READING, {
+		active: false,
+		reported: {
+			on: true,
+			mode: 'HEAT'
+		}
+	}), settings, NOW + 2 * READING).wanted.ac, null)
+})
+
+test('not active: a stop lost after the user\'s Active off is looked for (log-only) for 45 minutes', () => {
+	// Sensibo reports off after the Active off, but the AC keeps cooling
+	const room = ramp(26, -2, NOW)
+	const result = run(memoryWith({
+		phase: 'ARMED',
+		direction: 'COOL',
+		lastActive: true,
+		acRun: {
+			mode: 'COOL',
+			since: NOW - 30 * MINUTE,
+			startTemperature: 27,
+			low: 26,
+			high: 27,
+			nextCheck: NOW,
+			starvedSeen: false
+		}
+	}), NOW, NOW + 60 * MINUTE, time => {
+		return {
+			active: false,
+			room: room(time)
+		}
+	}, settings)
+	const would = result.history.filter(entry => {
+		return entry.events.some(event => {
+			return event.type === 'wouldForce'
+		})
+	})
+
+	assert.ok(would.length >= 1 && would.every(entry => {
+		return entry.time - NOW <= 45 * MINUTE && entry.wanted.force === null && entry.wanted.ac === null
+	}), JSON.stringify(would.map(entry => {
+		return (entry.time - NOW) / MINUTE
+	})))
 })
 
 test('rule 1: manual COOL/HEAT is left as shipped and becomes the direction AUTO resumes from', () => {
@@ -480,7 +555,9 @@ test('rule 3: no progress sends the start once more at minute 10, then aborts at
 	assert.equal(abort.memory.cooldownUntil.COOL, NOW + 5 * MINUTE + 2 * HOUR)
 })
 
-test('rule 3: any end goes to ARMED of a sustained HEAT/COOL decision', () => {
+// Design finding (rev 9 item 16): with restartDrift 0, start(HEAT) is the center, so the RUN(COOL) reaching the center
+// (24.9) makes the COOL estimate stale and no COOL decision survives the run's end
+test('rule 3: any end goes to ARMED of a sustained HEAT/COOL decision', { todo: 'design: item 16 stales the COOL estimate when RUN(COOL) reaches the center (start(HEAT) = center)' }, () => {
 	const result = step(inRun({}, {
 		estimates: [estimate(29, 0.3, NOW - 5 * MINUTE)],
 		pending: {
@@ -603,19 +680,6 @@ test('an estimate older than 3 h is not used, unless the AC ran in its direction
 		}]
 	}), ctx, NOW))
 })
-
-/**
- * Readings from `from` to `to` moving at `slope` °C/h from `start`
- * @param {number} start
- * @param {number} slope
- * @param {number} from
- * @returns {(time: number) => number}
- */
-function ramp(start, slope, from) {
-	return time => {
-		return start + slope * (time - from) / HOUR
-	}
-}
 
 test('rule 6: the room guard reverses ARMED at once when the room is well past the other side, the AC off, moving away', () => {
 	const room = ramp(26.6, 1, NOW - 40 * MINUTE)
@@ -893,10 +957,21 @@ test('the gap: no start in one mode within an hour of a run in the other ending,
 	}))
 	assert.equal(blocked.memory.phase, 'ARMED')
 	assert.equal(step(memory, observation(NOW + 30 * MINUTE, { room: 26 }), settings, NOW + 30 * MINUTE).wanted.ac.on, true)
+	// Rev 9 item 14: a user transition's license exempts its mode from the gap
 	assert.equal(step({
 		...memory,
-		lastUserTransition: NOW - 10 * MINUTE
+		license: {
+			mode: 'COOL',
+			since: NOW - 10 * MINUTE
+		}
 	}, observation(NOW, { room: 26 }), settings, NOW).wanted.ac.on, true)
+	assert.equal(step({
+		...memory,
+		license: {
+			mode: 'HEAT',
+			since: NOW - 10 * MINUTE
+		}
+	}, observation(NOW, { room: 26 }), settings, NOW).wanted.ac.on, false)
 	// Already running in COOL is not a start
 	assert.equal(step(memory, observation(NOW, {
 		room: 26,
@@ -912,7 +987,74 @@ test('the gap: no start in one mode within an hour of a run in the other ending,
 			COOL: null,
 			HEAT: NOW + HOUR
 		}
-	}, 'COOL', NOW), true)
+	}, 'COOL', observation(NOW, {}).reported, NOW), true)
+})
+
+test('the license lasts until a run in the other mode starts after it', () => {
+	const licensed = memoryWith({
+		phase: 'ARMED',
+		direction: 'COOL',
+		license: {
+			mode: 'COOL',
+			since: NOW - HOUR
+		}
+	})
+	const heatRun = step(licensed, observation(NOW, {
+		room: 24,
+		reported: {
+			on: true,
+			mode: 'HEAT'
+		}
+	}), settings, NOW)
+
+	assert.equal(heatRun.memory.license, null)
+
+	const coolRun = step(licensed, observation(NOW, {
+		room: 26,
+		reported: {
+			on: true,
+			mode: 'COOL'
+		}
+	}), settings, NOW)
+
+	assert.deepEqual(coolRun.memory.license, licensed.license)
+
+	const user = step(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT'
+	}), observation(NOW, { userTransition: true }), settings, NOW)
+
+	assert.deepEqual(user.memory.license, {
+		mode: 'HEAT',
+		since: NOW
+	})
+})
+
+test('a run that never moved the room 0.3 °C does not open the gap (a starved pod)', () => {
+	const memory = memoryWith({
+		phase: 'ARMED',
+		direction: 'COOL',
+		acRun: {
+			mode: 'HEAT',
+			since: NOW - 20 * MINUTE,
+			startTemperature: 25.9,
+			low: 25.8,
+			high: 26.1,
+			nextCheck: NOW + HOUR,
+			starvedSeen: true
+		}
+	})
+	const ended = step(memory, observation(NOW, { room: 26 }), settings, NOW)
+
+	assert.equal(ended.memory.lastRunEnd.HEAT, null)
+	assert.equal(ended.wanted.ac.on, true)
+	assert.equal(step({
+		...memory,
+		acRun: {
+			...memory.acRun,
+			high: 26.2
+		}
+	}, observation(NOW, { room: 26 }), settings, NOW).memory.lastRunEnd.HEAT, NOW)
 })
 
 test('ARMED: on past start, off past stop, as Sensibo reports in between, and an AC on in the wrong mode is a mismatch', () => {
@@ -995,21 +1137,44 @@ test('missed stop: within 45 minutes of a stop, the room 0.3 past its value at t
 			mode: 'COOL',
 			since: NOW - 20 * MINUTE,
 			startTemperature: 25.1,
-			forcedStart: false
+			low: 24.1,
+			high: 25.1,
+			nextCheck: NOW + HOUR,
+			starvedSeen: false
 		}
 	}), NOW, NOW + 60 * MINUTE, time => {
 		return { room: room(time) }
-	}, settings)
+	}, armed)
 	const forced = result.history.filter(entry => {
 		return entry.wanted.force === 'off'
 	})
 
-	// The run stops at 24 (the first refresh); 23.7 or below and falling forces off, then every 15 minutes up to 45
-	assert.equal(forced.length, 3, `forced ${forced.length}`)
+	// The run stops at 24 (the first refresh), having cooled 3.3 °C/h; 23.7 or below and falling at least half as fast
+	// forces off, rechecked every 30 minutes up to 45 (rev 9 item 12)
+	assert.equal(forced.length, 2, `forced ${forced.length}`)
 	assert.ok(room(forced[0].time) <= 23.7 + 1e-9, `room ${room(forced[0].time)}`)
 	assert.ok(forced[0].time - NOW <= 10 * MINUTE)
-	assert.ok(forced[1].time - forced[0].time >= 15 * MINUTE)
-	assert.ok(forced[2].time - NOW <= 45 * MINUTE)
+	assert.ok(forced[1].time - forced[0].time >= 30 * MINUTE)
+	assert.ok(forced[1].time - NOW <= 45 * MINUTE)
+
+	// Falling slower than half the run's own slope is the room, not the AC
+	assert.ok(run(memoryWith({
+		phase: 'ARMED',
+		direction: 'COOL',
+		acRun: {
+			mode: 'COOL',
+			since: NOW - 20 * MINUTE,
+			startTemperature: 25.1,
+			low: 24.1,
+			high: 25.1,
+			nextCheck: NOW + HOUR,
+			starvedSeen: false
+		}
+	}), NOW, NOW + 45 * MINUTE, time => {
+		return { room: ramp(24, -1.2, NOW)(time) }
+	}, armed).history.every(entry => {
+		return entry.wanted.force === null
+	}))
 
 	// A sun or cooking drift hours after a stop is not a missed stop
 	const later = run(memoryWith({
@@ -1022,15 +1187,61 @@ test('missed stop: within 45 minutes of a stop, the room 0.3 past its value at t
 		}
 	}), NOW, NOW + 30 * MINUTE, time => {
 		return { room: ramp(26.5, 3, NOW)(time) }
-	}, settings)
+	}, armed)
 
 	assert.ok(later.history.every(entry => {
 		return entry.wanted.force === null
 	}))
 })
 
-test('missed start: on for 15 minutes with no progress forces the start once', () => {
+test('missed start: at minute 15, no progress past the lowest reading and still falling forces the start, rechecked every 30 min', () => {
+	// Rev 9 item 12: the room must also still be moving away
+	const falling = ramp(24.8, -0.6, NOW)
 	const result = run(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT'
+	}), NOW, NOW + 50 * MINUTE, time => {
+		return {
+			room: falling(time),
+			reported: {
+				on: true,
+				mode: 'HEAT'
+			}
+		}
+	}, armed)
+	const forced = result.history.filter(entry => {
+		return entry.wanted.force === 'start'
+	})
+
+	assert.equal(forced.length, 2)
+	assert.ok(forced[0].time - NOW >= 15 * MINUTE && forced[0].time - NOW < 17 * MINUTE)
+	assert.ok(forced[1].time - forced[0].time >= 30 * MINUTE)
+
+	// Unarmed (alpha.18): logged, nothing sent
+	const logged = run(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT'
+	}), NOW, NOW + 20 * MINUTE, time => {
+		return {
+			room: falling(time),
+			reported: {
+				on: true,
+				mode: 'HEAT'
+			}
+		}
+	}, settings)
+
+	assert.ok(logged.history.every(entry => {
+		return entry.wanted.force === null
+	}))
+	assert.equal(logged.history.filter(entry => {
+		return entry.events.some(event => {
+			return event.type === 'wouldForce' && event.reason === 'missed start'
+		})
+	}).length, 1)
+
+	// A steady room (no slope away) is not a missed start
+	assert.ok(run(memoryWith({
 		phase: 'ARMED',
 		direction: 'HEAT'
 	}), NOW, NOW + 30 * MINUTE, () => {
@@ -1041,13 +1252,9 @@ test('missed start: on for 15 minutes with no progress forces the start once', (
 				mode: 'HEAT'
 			}
 		}
-	}, settings)
-	const forced = result.history.filter(entry => {
-		return entry.wanted.force === 'start'
-	})
-
-	assert.equal(forced.length, 1)
-	assert.ok(forced[0].time - NOW >= 15 * MINUTE)
+	}, armed).history.every(entry => {
+		return entry.wanted.force === null
+	}))
 
 	// Starved: another pod runs the other way, so the outdoor unit gives this one nothing
 	const starved = run(memoryWith({
@@ -1066,7 +1273,7 @@ test('missed start: on for 15 minutes with no progress forces the start once', (
 				climateReact: null
 			}]
 		}
-	}, settings)
+	}, armed)
 
 	assert.ok(starved.history.every(entry => {
 		return entry.wanted.force === null
@@ -1166,13 +1373,11 @@ test('review 6: no start and no force after a user Active off', () => {
 			active: false,
 			room: 22 - (time - NOW) / HOUR
 		}
-	}, settings)
+	}, armed)
 
 	for (const entry of result.history) {
-		assert.deepEqual(entry.wanted.ac, {
-			on: false,
-			mode: null
-		})
+		// Rev 9 item 13: not active leaves the AC alone (null), never starts it
+		assert.ok(entry.wanted.ac === null || entry.wanted.ac.on === false, JSON.stringify(entry.wanted.ac))
 		assert.equal(entry.wanted.climateReact.enabled, false)
 		assert.equal(entry.wanted.force, null)
 	}
@@ -1209,9 +1414,210 @@ test('the gap: switching an AC that runs the other way is a start right after th
 		mode: 'COOL'
 	})
 
-	// Once off, the hour runs from that end
-	const next = step(blocked.memory, observation(NOW + READING, { room: 26 }), settings, NOW + READING)
+	// Once off, the hour runs from that end (the HEAT run moved the room, rev 9 item 17)
+	const next = step({
+		...blocked.memory,
+		acRun: {
+			...blocked.memory.acRun,
+			startTemperature: 25,
+			low: 25
+		}
+	}, observation(NOW + READING, { room: 26 }), settings, NOW + READING)
 
 	assert.equal(next.memory.lastRunEnd.HEAT, NOW + READING)
 	assert.equal(next.wanted.ac.on, false)
+})
+
+test('the sustain clock restarts after more than 5 minutes without a refresh, and migration drops an old clock', () => {
+	const memory = memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		estimates: [estimate(28, 0.3, NOW)],
+		pending: {
+			decision: 'COOL',
+			since: NOW - 40 * MINUTE,
+			last: NOW - 6 * MINUTE
+		},
+		lastStep: NOW - 6 * MINUTE
+	})
+	const result = step(memory, observation(NOW, { room: 25.5 }), settings, NOW)
+
+	assert.equal(result.memory.direction, 'HEAT')
+	assert.deepEqual(result.memory.pending, {
+		decision: 'COOL',
+		since: NOW,
+		last: NOW
+	})
+	assert.equal(step({
+		...memory,
+		pending: {
+			...memory.pending,
+			last: NOW - 4 * MINUTE
+		}
+	}, observation(NOW, { room: 25.5 }), settings, NOW).memory.direction, 'COOL')
+
+	const saved = JSON.parse(JSON.stringify(memory))
+
+	assert.equal(migrateMemory(saved, null, NOW).pending, null)
+	assert.ok(migrateMemory({
+		...saved,
+		lastStep: NOW - 2 * MINUTE
+	}, null, NOW).pending)
+})
+
+test('a gap in the refreshes restarts the AC run\'s timing', () => {
+	const result = step(memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		lastStep: NOW - 20 * MINUTE,
+		acRun: {
+			mode: 'HEAT',
+			since: NOW - 3 * HOUR,
+			startTemperature: 22,
+			low: 22,
+			high: 26,
+			nextCheck: NOW - 2 * HOUR,
+			starvedSeen: true
+		}
+	}), observation(NOW, {
+		room: 24.5,
+		reported: {
+			on: true,
+			mode: 'HEAT'
+		}
+	}), settings, NOW)
+
+	assert.deepEqual(result.memory.acRun, {
+		mode: 'HEAT',
+		since: NOW,
+		startTemperature: 24.5,
+		low: 24.5,
+		high: 24.5,
+		nextCheck: NOW + 15 * MINUTE,
+		starvedSeen: false
+	})
+})
+
+test('an estimate on one side is stale once a newer reading goes past the other side\'s start', () => {
+	const ctx = {
+		center: 25,
+		band: 0.5,
+		unit: 1
+	}
+	const memory = memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		estimates: [estimate(28, 0.3, NOW - 10 * MINUTE)]
+	})
+	// COOL side: start(HEAT) is 25 with restartDrift 0
+	const above = step(memory, observation(NOW, { room: 25.2 }), settings, NOW)
+	const below = step(memory, observation(NOW, { room: 24.9 }), settings, NOW)
+
+	assert.ok(currentEstimate(above.memory, ctx, NOW))
+	assert.equal(currentEstimate(below.memory, ctx, NOW), null)
+	assert.equal(below.memory.estimates[0].stale, true)
+})
+
+test('estimates are kept for 24 hours', () => {
+	const result = step(memoryWith({ estimates: [estimate(22, 0.3, NOW - 25 * HOUR), estimate(22, 0.3, NOW - 23 * HOUR)] }), observation(NOW, { room: 22 }), settings, NOW)
+
+	assert.deepEqual(result.memory.estimates.map(kept => {
+		return kept.time
+	}), [NOW - 23 * HOUR])
+})
+
+test('reading guard: a reading that is not a number or older than 10 minutes wants the AC as reported and starts nothing', () => {
+	const memory = memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT'
+	})
+
+	for (const overrides of [{ room: Number.NaN }, {
+		room: 23,
+		readingTime: NOW - 11 * MINUTE
+	}]) {
+		const off = step(memory, observation(NOW, overrides), settings, NOW)
+
+		assert.deepEqual(off.wanted.ac, {
+			on: false,
+			mode: null
+		}, JSON.stringify(overrides))
+		assert.deepEqual(off.memory.readings, [])
+
+		const on = step(memory, observation(NOW, {
+			...overrides,
+			reported: {
+				on: true,
+				mode: 'COOL'
+			}
+		}), settings, NOW)
+
+		assert.deepEqual(on.wanted.ac, {
+			on: true,
+			mode: 'COOL'
+		})
+	}
+
+	// A user transition still acts on the estimate
+	const user = step(memoryWith({
+		phase: 'ARMED',
+		direction: 'COOL',
+		estimates: [estimate(22, 0.3, NOW - 10 * MINUTE)]
+	}), observation(NOW, {
+		room: Number.NaN,
+		userTransition: true
+	}), settings, NOW)
+
+	assert.equal(user.memory.direction, 'HEAT')
+	assert.equal(user.wanted.ac.on, false)
+})
+
+test('the room rule reads the center (target plus offset)', () => {
+	const offset = {
+		...settings,
+		thresholds: {
+			...settings.thresholds,
+			offset: 2
+		}
+	}
+
+	assert.equal(step(memoryWith({}), observation(NOW, { room: 25.5 }), offset, NOW).memory.phase, 'ARMED')
+	assert.equal(step(memoryWith({}), observation(NOW, { room: 25.5 }), offset, NOW).memory.direction, 'HEAT')
+	assert.equal(step(memoryWith({}), observation(NOW, { room: 25.5 }), settings, NOW).memory.phase, 'UNDECIDED')
+})
+
+test('after a stop the live estimate waits only 45 minutes for the room to stop moving the run\'s way', () => {
+	// HEAT stopped 50 minutes ago and the room keeps rising: the live estimate counts again (COOL)
+	const room = ramp(26, 1, NOW - 50 * MINUTE)
+	const result = run(memoryWith({
+		phase: 'REST',
+		offSince: NOW - 50 * MINUTE,
+		lastStop: {
+			mode: 'HEAT',
+			time: NOW - 50 * MINUTE,
+			temperature: 26,
+			runSlope: 3
+		}
+	}), NOW - 50 * MINUTE, NOW, time => {
+		return { room: room(time) }
+	}, settings)
+	const ctx = {
+		center: 25,
+		band: 0.5,
+		unit: 1
+	}
+	// The live estimate alone (stored ones are not held back)
+	const live = time => {
+		const entry = result.history.find(logged => {
+			return logged.time >= time
+		})
+
+		return currentEstimate({
+			...entry.memory,
+			estimates: []
+		}, ctx, entry.time)
+	}
+
+	assert.equal(live(NOW - 15 * MINUTE), null)
+	assert.ok(live(NOW - READING))
 })

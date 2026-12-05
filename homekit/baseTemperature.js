@@ -38,6 +38,7 @@ const QUANTUM = 0.1
  * @property {number} paused          milliseconds the AC ran in this estimate's direction since (see isFresh)
  * @property {string} source          'level', 'slope', 'history' or 'combined'
  * @property {number} [segmentStart]  the first sample's time of the stretch it came from
+ * @property {boolean} [stale]        a newer reading went past the other side's start (see autoPolicy)
  */
 
 /**

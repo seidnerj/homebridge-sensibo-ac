@@ -39,8 +39,8 @@ const DRIFT_SETTLE_MILLISECONDS = 5 * MINUTE
 const DRIFT_SLOPE = 0.4
 // Inside one long AC-off stretch, one estimate per this long
 const ESTIMATE_INTERVAL_MILLISECONDS = 15 * MINUTE
-// 21 days of estimates
-const MAX_ESTIMATES = 2000
+// Estimates are kept this long
+const ESTIMATE_KEEP_MILLISECONDS = 24 * HOUR
 // Time the AC ran in an estimate's direction counts against its age at most this much
 const MAX_PAUSE_MILLISECONDS = 12 * HOUR
 // Missed stop: only this soon after a stop, the room this far past the stop threshold, its slope over this window, and
@@ -48,14 +48,19 @@ const MAX_PAUSE_MILLISECONDS = 12 * HOUR
 const MISSED_STOP_WINDOW_MILLISECONDS = 45 * MINUTE
 const MISSED_STOP_PAST = 0.3
 const MISSED_STOP_SLOPE_MILLISECONDS = 10 * MINUTE
-const FORCE_OFF_MILLISECONDS = 15 * MINUTE
+// A missed stop or start is checked again this often while the room keeps moving away
+const FORCE_RECHECK_MILLISECONDS = 30 * MINUTE
+// More than this between refreshes restarts the sustain clock and the AC run's timing
+const STEP_GAP_MILLISECONDS = 5 * MINUTE
+// A reading older than this (or not a number) is not acted on
+const READING_MAX_AGE_MILLISECONDS = 10 * MINUTE
 // The room guard reads only AC-off readings this long after the AC stopped, and stays quiet this long after a run
 // while the room keeps moving the way that run pushed it
 const GUARD_SETTLE_MILLISECONDS = 10 * MINUTE
 const GUARD_AFTER_RUN_MILLISECONDS = 60 * MINUTE
 // REST: the estimate may be at most this uncertain, °C
 const REST_MAX_SIGMA = 1
-// Missed start: reported on this long with no progress
+// Missed start: first checked this long after the AC was reported on
 const MISSED_START_MILLISECONDS = 15 * MINUTE
 // Short-term run: readings this recent, projected this far ahead
 const SHORT_TERM_READING_MILLISECONDS = 5 * MINUTE
@@ -105,6 +110,7 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  *   as for climateReactThresholds
  * @property {boolean}  shortTermRun       rule 7 (alpha.19)
  * @property {boolean}  sharedOutdoorUnit  a short-term run waits for pods working the other way
+ * @property {boolean}  armForces          send force-offs and force-starts; false (alpha.18) only logs "would force"
  *
  * @typedef {Object} Run  an open RUN
  * @property {Direction}    direction         r, against the ARMED direction d kept in Memory.direction
@@ -119,7 +125,16 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {Direction}  mode
  * @property {number}     since
  * @property {number}     startTemperature
- * @property {boolean}    forcedStart       the start was force-sent once for no progress
+ * @property {number}     low               the lowest reading since it started
+ * @property {number}     high              the highest
+ * @property {number}     nextCheck         when the missed start is checked next
+ * @property {boolean}    starvedSeen       another pod ran the opposite mode at some time since it started
+ *
+ * @typedef {Object} Stop  the room when the last run ended
+ * @property {Direction}  mode
+ * @property {number}     time
+ * @property {number}     temperature
+ * @property {number}     runSlope          the run's own average slope, °C/h
  *
  * @typedef {Object} Memory
  * @property {1}                                version
@@ -127,10 +142,17 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|Direction}                   direction       d in ARMED, HELD and RUN; null in REST and UNDECIDED
  * @property {null|number}                      heldUntil
  * @property {null|Run}                         run
- * @property {null|{decision: Decision, since: number}}  pending  the decision being sustained
+ * @property {null|{decision: Decision, since: number, last: number}}  pending  the decision being sustained, since
+ *   when, and the last refresh that fed it
  * @property {{COOL: null|number, HEAT: null|number}}    cooldownUntil  no RUN in that direction until then
  * @property {{COOL: null|number, HEAT: null|number}}    lastRunEnd     the last run in that mode ended (RUN or cycle)
  * @property {null|number}                      lastUserTransition
+ * @property {null|{mode: Direction, since: number}}  license  the mode a user transition chose: exempt from the gap until
+ *   a run in the other mode starts
+ * @property {null|boolean}                     lastActive      HomeKit Active at the last step
+ * @property {boolean}                          offLatch        the user's Active off holds the AC off until Sensibo
+ *   reports it off once
+ * @property {null|number}                      activeOffAt
  * @property {null|number}                      lastStep
  * @property {{time: number, value: number, on: boolean}[]}  readings  the last 30 minutes
  * @property {null|number}                      offSince        Sensibo first reported the AC off
@@ -138,8 +160,8 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|number}                      segmentStart
  * @property {BaseEstimate[]}                   estimates
  * @property {null|AcRun}                       acRun
- * @property {null|{mode: Direction, time: number, temperature: number}}  lastStop  the room when the last run ended
- * @property {null|number}                      lastForcedOff
+ * @property {null|Stop}                        lastStop
+ * @property {null|number}                      lastForcedOff   the last (would-be) force-off
  *
  * @typedef {Object} WantedClimateReact
  * @property {boolean}         enabled
@@ -152,7 +174,7 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|{on: boolean, mode: null|Direction}}  ac
  * @property {null|WantedClimateReact}                   climateReact
  * @property {null|'off'|'start'}                         force  send this even though Sensibo already reports it (a
- *   missed IR command)
+ *   missed IR command); only with settings.armForces
  *
  * @typedef {{type: string, reason?: string, from?: string, to?: string, base?: number, sigma?: number}} PolicyEvent
  *
@@ -209,6 +231,10 @@ export function initialMemory(direction) {
 			HEAT: null
 		},
 		lastUserTransition: null,
+		license: null,
+		lastActive: null,
+		offLatch: false,
+		activeOffAt: null,
 		lastStep: null,
 		readings: [],
 		offSince: null,
@@ -226,9 +252,10 @@ export function initialMemory(direction) {
  * before this version starts from the stored direction
  * @param   {unknown}      stored
  * @param   {null|string}  legacyDirection  state.direction of alpha.17
+ * @param   {number}       now
  * @returns {Memory}
  */
-export function migrateMemory(stored, legacyDirection) {
+export function migrateMemory(stored, legacyDirection, now) {
 	const fresh = initialMemory(legacyDirection)
 	/** @type {any} */
 	const saved = stored
@@ -275,6 +302,10 @@ export function migrateMemory(stored, legacyDirection) {
 	const list = value => {
 		return Array.isArray(value) ? value : []
 	}
+	const lastStep = timer(saved.lastStep)
+	// Saved too long ago: the sustain clock restarts (the AC run's timing restarts at the first step, see track)
+	const recent = lastStep !== null && lastStep <= now && now - lastStep <= STEP_GAP_MILLISECONDS
+	const pending = saved.pending
 
 	return {
 		...fresh,
@@ -282,23 +313,45 @@ export function migrateMemory(stored, legacyDirection) {
 		direction: phase === 'REST' || phase === 'UNDECIDED' ? null : direction,
 		heldUntil: timer(saved.heldUntil),
 		run: phase === 'RUN' ? run : null,
-		pending: saved.pending && ['HEAT', 'COOL', 'REST', 'UNSURE'].includes(saved.pending.decision) && timer(saved.pending.since) !== null
+		pending: recent && pending && ['HEAT', 'COOL', 'REST', 'UNSURE'].includes(pending.decision) && timer(pending.since) !== null
 			? {
-					decision: saved.pending.decision,
-					since: saved.pending.since
+					decision: pending.decision,
+					since: pending.since,
+					last: timer(pending.last) ?? pending.since
 				}
 			: null,
 		cooldownUntil: pair(saved.cooldownUntil),
 		lastRunEnd: pair(saved.lastRunEnd),
 		lastUserTransition: timer(saved.lastUserTransition),
-		lastStep: timer(saved.lastStep),
+		license: saved.license && isDirection(saved.license.mode) && timer(saved.license.since) !== null ? saved.license : null,
+		lastActive: typeof saved.lastActive === 'boolean' ? saved.lastActive : null,
+		offLatch: !!saved.offLatch,
+		activeOffAt: timer(saved.activeOffAt),
+		lastStep,
 		readings: list(saved.readings),
 		offSince: timer(saved.offSince),
 		segment: list(saved.segment),
 		segmentStart: timer(saved.segmentStart),
 		estimates: list(saved.estimates),
-		acRun: saved.acRun && isDirection(saved.acRun.mode) && timer(saved.acRun.since) !== null ? saved.acRun : null,
-		lastStop: saved.lastStop && isDirection(saved.lastStop.mode) && Number.isFinite(saved.lastStop.temperature) ? saved.lastStop : null,
+		acRun: saved.acRun && isDirection(saved.acRun.mode) && timer(saved.acRun.since) !== null && Number.isFinite(saved.acRun.startTemperature)
+			? {
+					mode: saved.acRun.mode,
+					since: saved.acRun.since,
+					startTemperature: saved.acRun.startTemperature,
+					low: Number.isFinite(saved.acRun.low) ? saved.acRun.low : saved.acRun.startTemperature,
+					high: Number.isFinite(saved.acRun.high) ? saved.acRun.high : saved.acRun.startTemperature,
+					nextCheck: timer(saved.acRun.nextCheck) ?? saved.acRun.since + MISSED_START_MILLISECONDS,
+					starvedSeen: !!saved.acRun.starvedSeen
+				}
+			: null,
+		lastStop: saved.lastStop && isDirection(saved.lastStop.mode) && Number.isFinite(saved.lastStop.temperature) && timer(saved.lastStop.time) !== null
+			? {
+					mode: saved.lastStop.mode,
+					time: saved.lastStop.time,
+					temperature: saved.lastStop.temperature,
+					runSlope: Number.isFinite(saved.lastStop.runSlope) ? saved.lastStop.runSlope : 0
+				}
+			: null,
 		lastForcedOff: timer(saved.lastForcedOff)
 	}
 }
@@ -379,8 +432,8 @@ function moving(slope, side) {
 }
 
 /**
- * Whether, after the last stop, the room is still moving the way that run pushed it (its 10 minute slope): the AC
- * coasting, or a stop that never reached it
+ * Whether, in the 45 minutes after the last stop, the room is still moving the way that run pushed it (its 10 minute
+ * slope): the AC coasting, or a stop that never reached it
  * @param   {Memory}  memory
  * @param   {number}  now
  * @returns {boolean}
@@ -388,7 +441,7 @@ function moving(slope, side) {
 function pushedByRun(memory, now) {
 	const stop = memory.lastStop
 
-	return !!stop && moving(recentSlope(memory, MISSED_STOP_SLOPE_MILLISECONDS, now), stop.mode === 'HEAT' ? 'up' : 'down')
+	return !!stop && now >= stop.time && now - stop.time <= MISSED_STOP_WINDOW_MILLISECONDS && moving(recentSlope(memory, MISSED_STOP_SLOPE_MILLISECONDS, now), stop.mode === 'HEAT' ? 'up' : 'down')
 }
 
 /**
@@ -404,8 +457,9 @@ function sideOf(estimate, ctx) {
 /**
  * The estimate to decide on. The current AC-off stretch gives a live estimate every refresh once it spans 15 minutes.
  * Of the fresh estimates, one on the other side of the center from a newer one is dropped (a transient loses to what
- * followed it); of the rest, an estimate formed before the AC last stopped in the mode opposite its side is stale. The
- * latest of each stretch left is combined.
+ * followed it); of the rest, an estimate formed before the AC last stopped in the mode opposite its side is stale, and
+ * so is one a newer reading went past the other side's start for (see track). The latest of each stretch left is
+ * combined.
  * @param   {Memory}   memory
  * @param   {Context}  ctx
  * @param   {number}   now
@@ -415,7 +469,7 @@ export function currentEstimate(memory, ctx, now) {
 	// After a stop the live estimate waits while the room still moves the way the run pushed it
 	const live = memory.segment.length && !pushedByRun(memory, now) ? estimateBase(memory.segment, TAU_HOURS) : null
 	const fresh = memory.estimates.filter(estimate => {
-		return isFresh(estimate, now)
+		return isFresh(estimate, now) && !estimate.stale
 	})
 
 	if (live) {
@@ -496,10 +550,6 @@ function addEstimate(memory, estimate, events) {
 		segmentStart: memory.segmentStart
 	})
 
-	if (memory.estimates.length > MAX_ESTIMATES) {
-		memory.estimates.splice(0, memory.estimates.length - MAX_ESTIMATES)
-	}
-
 	events.push({
 		type: 'estimate',
 		base: estimate.base,
@@ -530,19 +580,27 @@ function closeSegment(memory, events) {
 
 /**
  * Bookkeeping before any decision: readings, the AC's runs as Sensibo reports them, the estimator, and the time the AC
- * spent running in the latest estimate's direction
+ * spent running in the latest estimate's direction. An invalid reading (see readingValid) feeds nothing.
  * @param   {Memory}        memory
  * @param   {Observation}   observation
+ * @param   {Settings}      settings
  * @param   {Context}       ctx
+ * @param   {boolean}       valid
  * @param   {number}        now
  * @param   {PolicyEvent[]} events
  */
-function track(memory, observation, ctx, now, events) {
+function track(memory, observation, settings, ctx, valid, now, events) {
 	const { reported } = observation
 	const lastReading = memory.readings[memory.readings.length - 1]
-	const newReading = !lastReading || observation.readingTime > lastReading.time
+	const newReading = valid && (!lastReading || observation.readingTime > lastReading.time)
+	const room = valid ? observation.room : lastReading?.value ?? null
 	/** @type {null|Direction} */
 	const running = reported.on && isDirection(reported.mode) ? reported.mode : null
+	const acRun = memory.acRun
+
+	memory.estimates = memory.estimates.filter(estimate => {
+		return estimate.time >= now - ESTIMATE_KEEP_MILLISECONDS
+	})
 
 	if (newReading) {
 		memory.readings.push({
@@ -553,26 +611,74 @@ function track(memory, observation, ctx, now, events) {
 		memory.readings = memory.readings.filter(reading => {
 			return reading.time >= observation.readingTime - DRIFT_MILLISECONDS
 		})
+
+		// An estimate on side s is stale once a newer reading goes past the start of the opposite side
+		for (const estimate of memory.estimates) {
+			const side = sideOf(estimate, ctx)
+			const { start } = climateReactThresholds(opposite(side), observation.target, settings.thresholds)
+
+			if (estimate.time < observation.readingTime && (side === 'HEAT' ? observation.room > start : observation.room < start)) {
+				estimate.stale = true
+			}
+		}
 	}
 
-	if (memory.acRun && memory.acRun.mode !== running) {
-		memory.lastRunEnd[memory.acRun.mode] = now
+	// A gap in the refreshes (or a restart from an older save) restarts the run's timing
+	if (acRun && room !== null && memory.lastStep !== null && now - memory.lastStep > STEP_GAP_MILLISECONDS) {
+		Object.assign(acRun, {
+			since: now,
+			startTemperature: room,
+			low: room,
+			high: room,
+			nextCheck: now + MISSED_START_MILLISECONDS,
+			starvedSeen: false
+		})
+	}
+
+	if (acRun && acRun.mode !== running) {
+		const progress = acRun.mode === 'HEAT' ? acRun.high - acRun.startTemperature : acRun.startTemperature - acRun.low
+		const hours = (now - acRun.since) / HOUR
+
+		// A run that never moved the room (a starved pod) opens no gap
+		if (progress >= PROGRESS - 1e-9) {
+			memory.lastRunEnd[acRun.mode] = now
+		}
+
 		memory.lastStop = {
-			mode: memory.acRun.mode,
+			mode: acRun.mode,
 			time: now,
-			temperature: observation.room
+			temperature: room ?? acRun.startTemperature,
+			runSlope: hours > 0 && room !== null ? (room - acRun.startTemperature) / hours : 0
 		}
 		memory.acRun = null
 	}
 
-	if (running && !memory.acRun) {
+	if (running && !memory.acRun && room !== null) {
 		memory.acRun = {
 			mode: running,
 			since: now,
-			startTemperature: observation.room,
-			forcedStart: false
+			startTemperature: room,
+			low: room,
+			high: room,
+			nextCheck: now + MISSED_START_MILLISECONDS,
+			starvedSeen: false
 		}
 		memory.lastStop = null
+
+		if (memory.license && memory.license.mode !== running) {
+			memory.license = null
+		}
+	}
+
+	if (memory.acRun && newReading) {
+		memory.acRun.low = Math.min(memory.acRun.low, observation.room)
+		memory.acRun.high = Math.max(memory.acRun.high, observation.room)
+	}
+
+	if (memory.acRun && observation.otherPods.some(pod => {
+		return pod.on && pod.mode === opposite(memory.acRun.mode)
+	})) {
+		memory.acRun.starvedSeen = true
 	}
 
 	const latest = memory.estimates[memory.estimates.length - 1]
@@ -625,21 +731,34 @@ function track(memory, observation, ctx, now, events) {
 }
 
 /**
- * Whether the AC may start in `mode` now: not within an hour of a run in the other mode ending, unless the user did
- * something since. The only place the gap lives.
+ * Whether a user transition licensed `mode`: exempt from the gap until a run in the other mode starts
  * @param   {Memory}     memory
  * @param   {Direction}  mode
+ * @returns {boolean}
+ */
+function licensed(memory, mode) {
+	return memory.license?.mode === mode
+}
+
+/**
+ * Whether the AC may start in `mode` now: not within an hour of a run in the other mode ending, unless a user
+ * transition licensed it. Switching an AC that runs in the other mode ends that run now, so it is a start inside the
+ * gap. The only place the gap lives.
+ * @param   {Memory}     memory
+ * @param   {Direction}  mode
+ * @param   {Reported}   reported
  * @param   {number}     now
  * @returns {boolean}
  */
-export function startAllowed(memory, mode, now) {
-	const end = memory.lastRunEnd[opposite(mode)]
-
-	if (end === null || end > now || now - end >= GAP_MILLISECONDS) {
+export function startAllowed(memory, mode, reported, now) {
+	if (licensed(memory, mode)) {
 		return true
 	}
 
-	return memory.lastUserTransition !== null && memory.lastUserTransition >= end
+	const end = memory.lastRunEnd[opposite(mode)]
+	const switching = reported.on && reported.mode === opposite(mode)
+
+	return !switching && (end === null || end > now || now - end >= GAP_MILLISECONDS)
 }
 
 /**
@@ -770,11 +889,11 @@ function roomRule(memory, observation, ctx, now) {
 		return 'HEAT'
 	}
 
-	if (observation.room < observation.target - ctx.unit) {
+	if (observation.room < ctx.center - ctx.unit) {
 		return 'HEAT'
 	}
 
-	return observation.room > observation.target + ctx.unit ? 'COOL' : null
+	return observation.room > ctx.center + ctx.unit ? 'COOL' : null
 }
 
 /**
@@ -826,7 +945,7 @@ function shortTermRunDue(memory, observation, settings, ctx, estimate, decision,
 		return false
 	}
 
-	if (!startAllowed(memory, r, now)) {
+	if (!startAllowed(memory, r, observation.reported, now)) {
 		return false
 	}
 
@@ -935,11 +1054,12 @@ function runRule(memory, observation, ctx, sustainedSide, now, events) {
  * @param   {null|BaseEstimate}  estimate
  * @param   {null|Decision}      decision
  * @param   {null|Decision}      sustained
+ * @param   {boolean}            valid      readingValid
  * @param   {number}             now
  * @param   {PolicyEvent[]}      events
  * @returns {null|'start'}
  */
-function transition(memory, observation, settings, ctx, estimate, decision, sustained, now, events) {
+function transition(memory, observation, settings, ctx, estimate, decision, sustained, valid, now, events) {
 	const sustainedSide = sustained === 'HEAT' || sustained === 'COOL' ? sustained : null
 	const d = memory.direction
 
@@ -985,6 +1105,18 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 			}
 		}
 
+		memory.license = memory.phase === 'ARMED'
+			? {
+					mode: memory.direction,
+					since: now
+				}
+			: null
+
+		return null
+	}
+
+	// An invalid reading: only rules 1 and 2 act
+	if (!valid) {
 		return null
 	}
 
@@ -1088,9 +1220,9 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 
 /**
  * Missed stop: Sensibo reports the AC off, it stopped in the last 45 minutes, yet the room is at least 0.3 °C past
- * where it was at the stop (above for heat, below for cool) and still moving that way; off is forced at most every 15
- * minutes. Checked before the rules (the room guard stays quiet meanwhile). Does not record anything: wantedState does
- * when it forces.
+ * where it was at the stop (above for heat, below for cool) and, on AC-off readings, still moving that way at least
+ * half as fast as the run moved it; checked again every 30 minutes. Checked before the rules (the room guard stays quiet
+ * meanwhile). Does not record anything: wantedState does when it (would) force.
  * @param   {Memory}       memory
  * @param   {Observation}  observation
  * @param   {number}       now
@@ -1105,29 +1237,78 @@ function missedStopDue(memory, observation, now) {
 
 	const cooling = stop.mode === 'COOL'
 	const past = cooling ? stop.temperature - observation.room : observation.room - stop.temperature
+	// AC-off readings: taken after the refresh that saw the stop (a reading can be minutes older than the refresh)
+	const slope = slopeOf(memory.readings.filter(reading => {
+		return reading.time >= now - MISSED_STOP_SLOPE_MILLISECONDS && reading.time >= stop.time
+	}))
+	const away = slope === null ? 0 : cooling ? -slope : slope
 	const last = memory.lastForcedOff
 
-	if (past < MISSED_STOP_PAST - 1e-9 || !pushedByRun(memory, now)) {
+	if (past < MISSED_STOP_PAST - 1e-9 || away <= MOVING_AWAY || away < Math.abs(stop.runSlope) / 2) {
 		return false
 	}
 
-	return last === null || last > now || now - last >= FORCE_OFF_MILLISECONDS
+	return last === null || last > now || now - last >= FORCE_RECHECK_MILLISECONDS
+}
+
+/**
+ * Missed start, checked at minute 15 of a run and every 30 minutes after: the room has not moved 0.3 °C past the
+ * lowest (heat) or highest (cool) reading since the start, its 10 minute slope still points away, and no other pod ran
+ * the opposite mode at any time since the start (a starved pod is not a missed start)
+ * @param   {Memory}       memory
+ * @param   {Observation}  observation
+ * @param   {Direction}    d
+ * @param   {number}       now
+ * @returns {boolean}
+ */
+function missedStartDue(memory, observation, d, now) {
+	const acRun = memory.acRun
+
+	if (!acRun || acRun.mode !== d || now < acRun.nextCheck) {
+		return false
+	}
+
+	acRun.nextCheck = now + FORCE_RECHECK_MILLISECONDS
+
+	const progress = d === 'HEAT' ? observation.room - acRun.low : acRun.high - observation.room
+	const slope = recentSlope(memory, MISSED_STOP_SLOPE_MILLISECONDS, now)
+
+	return !acRun.starvedSeen && progress < PROGRESS && moving(slope, d === 'HEAT' ? 'down' : 'up')
+}
+
+/**
+ * A missed IR command was detected: sent with settings.armForces, otherwise only logged
+ * @param   {Wanted}          wanted
+ * @param   {'off'|'start'}   force
+ * @param   {Settings}        settings
+ * @param   {PolicyEvent[]}   events
+ */
+function detected(wanted, force, settings, events) {
+	if (settings.armForces) {
+		wanted.force = force
+	}
+
+	events.push({
+		type: settings.armForces ? 'force' : 'wouldForce',
+		reason: force === 'off' ? 'missed stop' : 'missed start'
+	})
 }
 
 /**
  * What the AC and Climate React should be doing in the current phase, the gap applied to every start, and any
- * force-send for a missed IR command
+ * (would-be) force-send for a missed IR command
  * @param   {Memory}        memory
  * @param   {Observation}   observation
  * @param   {Settings}      settings
  * @param   {Context}       ctx
  * @param   {null|'start'}  ruleForce
  * @param   {boolean}       missedStop  missedStopDue, checked before the rules
+ * @param   {boolean}       valid       readingValid
  * @param   {number}        now
  * @param   {PolicyEvent[]} events
  * @returns {Wanted}
  */
-function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, now, events) {
+function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, valid, now, events) {
 	const off = {
 		enabled: false,
 		direction: null,
@@ -1137,15 +1318,27 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 	}
 	const { reported } = observation
 
+	// Not active: the AC is left alone, except that the user's Active off holds it off until Sensibo reports it off;
+	// for 45 minutes after that stop, a lost stop is looked for
 	if (!observation.active) {
-		return {
-			ac: {
-				on: false,
-				mode: null
-			},
+		/** @type {Wanted} */
+		const left = {
+			ac: memory.offLatch
+				? {
+						on: false,
+						mode: null
+					}
+				: null,
 			climateReact: off,
 			force: null
 		}
+
+		if (valid && missedStop && memory.activeOffAt !== null && memory.lastStop.time >= memory.activeOffAt) {
+			memory.lastForcedOff = now
+			detected(left, 'off', settings, events)
+		}
+
+		return left
 	}
 
 	if (!observation.auto) {
@@ -1166,11 +1359,11 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 			return true
 		}
 
-		// Switching an AC that runs in the other mode ends that run now: the gap applies from here
-		const switching = reported.on && reported.mode === opposite(mode)
-		const userSince = memory.lastUserTransition !== null && memory.lastUserTransition >= now
+		if (!valid) {
+			return false
+		}
 
-		if (!startAllowed(memory, mode, now) || (switching && !userSince)) {
+		if (!startAllowed(memory, mode, reported, now)) {
 			events.push({
 				type: 'gap',
 				reason: `no start in ${mode} within an hour of a run in ${opposite(mode)}`
@@ -1191,10 +1384,6 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 		const pastStop = d === 'COOL' ? observation.room < thresholds.stop : observation.room > thresholds.stop
 		// Between the thresholds Climate React's cycle is left alone, but an AC on in the wrong mode is a mismatch
 		const on = pastStart ? start(d) : !pastStop && reported.on && reported.mode === d
-		// While the gap blocks d, Climate React may not start d by a crossing either: only its stop side acts
-		const switching = reported.on && reported.mode === opposite(d)
-		const userNow = memory.lastUserTransition !== null && memory.lastUserTransition >= now
-		const gapBlocks = !startAllowed(memory, d, now) || (switching && !userNow)
 
 		wanted = {
 			ac: {
@@ -1204,28 +1393,16 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 			climateReact: {
 				enabled: true,
 				direction: d,
-				stopOnly: gapBlocks,
+				// While the gap blocks d, Climate React may not start d by a crossing either: only its stop side acts
+				stopOnly: !startAllowed(memory, d, reported, now),
 				low: thresholds.low,
 				high: thresholds.high
 			},
 			force: null
 		}
 
-		const acRun = memory.acRun
-		// A pod the outdoor unit starves (another runs the other way) is not a missed start
-		const starved = observation.otherPods.some(pod => {
-			return pod.on && pod.mode === opposite(d)
-		})
-
-		// Missed start: on for 15 minutes without 0.3 °C of progress
-		if (on && acRun && acRun.mode === d && !acRun.forcedStart && !starved && now - acRun.since >= MISSED_START_MILLISECONDS
-			&& (d === 'HEAT' ? 1 : -1) * (observation.room - acRun.startTemperature) < PROGRESS) {
-			acRun.forcedStart = true
-			wanted.force = 'start'
-			events.push({
-				type: 'force',
-				reason: 'missed start'
-			})
+		if (valid && on && reported.on && missedStartDue(memory, observation, d, now)) {
+			detected(wanted, 'start', settings, events)
 		}
 	} else if (memory.phase === 'RUN') {
 		const r = memory.run.direction
@@ -1258,16 +1435,34 @@ function wantedState(memory, observation, settings, ctx, ruleForce, missedStop, 
 		}
 	}
 
+	// An invalid reading: the AC is wanted as Sensibo reports it
+	if (!valid) {
+		wanted.ac = {
+			on: reported.on,
+			mode: reported.on && isDirection(reported.mode) ? reported.mode : null
+		}
+		wanted.force = null
+
+		return wanted
+	}
+
 	if (!wanted.ac.on && !reported.on && missedStop) {
 		memory.lastForcedOff = now
-		wanted.force = 'off'
-		events.push({
-			type: 'force',
-			reason: 'missed stop'
-		})
+		detected(wanted, 'off', settings, events)
 	}
 
 	return wanted
+}
+
+/**
+ * Whether the latest reading can be acted on: a number, at most 10 minutes old
+ * @param   {Observation}  observation
+ * @param   {number}       now
+ * @returns {boolean}
+ */
+function readingValid(observation, now) {
+	return Number.isFinite(observation.room) && Number.isFinite(observation.readingTime)
+		&& now - observation.readingTime <= READING_MAX_AGE_MILLISECONDS
 }
 
 /**
@@ -1284,11 +1479,28 @@ export function step(memory, observation, settings, now) {
 	/** @type {PolicyEvent[]} */
 	const events = []
 	const ctx = context(observation, settings)
+	const valid = readingValid(observation, now)
 
-	track(next, observation, ctx, now, events)
+	track(next, observation, settings, ctx, valid, now, events)
+
+	// The user's Active off holds the AC off until Sensibo reports it off once
+	if (!observation.active && next.lastActive === true) {
+		next.offLatch = true
+		next.activeOffAt = now
+	}
+
+	if (next.offLatch && (observation.active || !observation.reported.on)) {
+		next.offLatch = false
+	}
 
 	const estimate = currentEstimate(next, ctx, now)
 	const decision = estimate ? decisionOf(estimate, ctx) : null
+
+	// The clock restarts after a gap in the refreshes
+	if (next.pending && now - next.pending.last > STEP_GAP_MILLISECONDS) {
+		next.pending = null
+	}
+
 	// An UNSURE refresh does not restart a REST clock; only HEAT or COOL do
 	const restHolds = next.pending?.decision === 'REST' && decision === 'UNSURE'
 
@@ -1296,16 +1508,20 @@ export function step(memory, observation, settings, now) {
 	if (decision !== null && next.pending?.decision !== decision && !restHolds) {
 		next.pending = {
 			decision,
-			since: now
+			since: now,
+			last: now
 		}
+	} else if (decision !== null) {
+		next.pending.last = now
 	}
 
 	const sustained = decision !== null && now - next.pending.since >= SUSTAIN_MILLISECONDS ? next.pending.decision : null
-	const missedStop = missedStopDue(next, observation, now)
-	const ruleForce = transition(next, observation, settings, ctx, estimate, decision, sustained, now, events)
-	const wanted = wantedState(next, observation, settings, ctx, ruleForce, missedStop, now, events)
+	const missedStop = valid && missedStopDue(next, observation, now)
+	const ruleForce = transition(next, observation, settings, ctx, estimate, decision, sustained, valid, now, events)
+	const wanted = wantedState(next, observation, settings, ctx, ruleForce, missedStop, valid, now, events)
 
 	next.lastStep = now
+	next.lastActive = observation.active
 
 	return {
 		memory: next,
