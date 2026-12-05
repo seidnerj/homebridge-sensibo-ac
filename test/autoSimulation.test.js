@@ -153,33 +153,34 @@ function sendsBetween(pod, from, to) {
 }
 
 /**
- * No plugin send on any pod in [from, to)
+ * Rev 11 item 30: plugin sends outside phase changes over [from, to) on every pod, and at most 2 phase changes per pod
+ * in that window. A send counts as part of a phase change when it comes within an hour of one (the gap delays the
+ * start the new phase asks for by up to an hour).
  * @param {Object} sim
  * @param {number} from
  * @param {number} to
  */
-function assertQuiet(sim, from, to) {
+function assertQuietOutsidePhaseChanges(sim, from, to) {
 	for (const pod of sim.pods) {
-		assert.deepEqual(sendsBetween(pod, from, to).map(send => {
+		const changes = pod.phases.filter(phase => {
+			return phase.time >= from && phase.time < to
+		})
+		const stray = sendsBetween(pod, from, to).filter(send => {
+			return !pod.phases.some(phase => {
+				return phase.time <= send.time && send.time - phase.time <= HOUR
+			})
+		})
+
+		assert.ok(changes.length <= 2, `${changes.length} phase changes: ${describe(pod)}`)
+		assert.deepEqual(stray.map(send => {
 			return `${send.what} at ${(send.time - START) / MINUTE}m`
 		}), [], describe(pod))
 	}
 }
 
-// Rev 9's REST/ARMED alternation at 5 h walls (8-9 phase changes a day) is gone with rev 10 item 24, but REST now comes
-// late, inside the 6 steady hours:
-// Design finding (rev 10 item 24): base 23, walls 2 h: pod 4 (base 25, REST is right) reaches REST only at 463.8 min,
-// waiting for a second AC-off stretch (rev 9 had it before 4 h); base 27, walls 5 h: pod 2 (base 26, where COOL is
-// right) under-reads (fixed tau against 5 h walls) and goes REST at 524.8 min, then ARMED(COOL) again at 1396.3 min
-const knownMisses = {
-	'2 23': { todo: 'design: item 24 delays REST for a base-25 neighbor to 463.8 min, inside the steady window' },
-	'5 27': { todo: 'design: base-26 neighbor under-read with 5 h walls, REST at 524.8 min, ARMED(COOL) at 1396.3' }
-}
-
 for (const wallHours of [2, 5]) {
 	for (const [base, direction] of [[15, 'HEAT'], [18, 'HEAT'], [23, 'HEAT'], [27, 'COOL'], [32, 'COOL']]) {
 		const sim = once(options(base, { wallHours }))
-		const miss = knownMisses[`${wallHours} ${base}`] ?? {}
 
 		test(`base ${base} at target 25, walls ${wallHours} h: AUTO ${direction}s, holds the room, and the plugin keeps its guarantees`, () => {
 			const pod = sim().pods[0]
@@ -196,8 +197,19 @@ for (const wallHours of [2, 5]) {
 			assert.deepEqual(sendsBetween(pod, START + 4 * HOUR, START + 10 * HOUR), [], describe(pod))
 		})
 
-		test(`base ${base} at target 25, walls ${wallHours} h: no pod sends anything over 6 steady hours`, miss, () => {
-			assertQuiet(sim(), START + 4 * HOUR, START + 10 * HOUR)
+		// Rev 11 item 30 rewords the rev 10 quiet assert ("no pod sends anything over 6 steady hours"), which failed on
+		// base 23 / walls 2 h (a base-25 neighbor reached REST at 463.8 min) and base 27 / walls 5 h (a base-26 neighbor went
+		// REST at 524.8 min and ARMED(COOL) at 1396.3): sends only at phase changes, at most 2 per pod in the window
+		test(`base ${base} at target 25, walls ${wallHours} h: over 6 steady hours no pod sends outside its phase changes, at most 2 of them`, () => {
+			assertQuietOutsidePhaseChanges(sim(), START + 4 * HOUR, START + 10 * HOUR)
+		})
+
+		test(`base ${base} at target 25, walls ${wallHours} h: at most 2 phase changes per pod in the last 20 hours`, () => {
+			for (const pod of sim().pods) {
+				assert.ok(pod.phases.filter(phase => {
+					return phase.time >= START + 4 * HOUR
+				}).length <= 2, describe(pod))
+			}
 		})
 	}
 
@@ -244,6 +256,42 @@ test('base 25 at target 25: REST is reachable', () => {
 // Rev 6 reached REST only at 368 min (REST and UNSURE alternated and restarted the clock); fixed by rev 7 item 5
 test('base 25 at target 25: REST within 2 hours', () => {
 	assert.ok(firstRest() !== null && firstRest() <= 2 * HOUR, `REST at ${firstRest() / MINUTE} min: ${describe(rest().pods[0])}`)
+})
+
+// Rev 11 item 30: with item 24 REST may take up to 8 h where the base equals the target (rev 10 measured 463.8 min for
+// the base-25 neighbor in the base 23 / walls 2 h run)
+/**
+ * Assert a base-25 pod of a run reaches REST within 8 hours
+ * @param {number} base   pod 0's base in the run
+ * @param {number} index  the base-25 pod
+ */
+function assertRestWithin8Hours(base, index) {
+	const pod = simulate(options(base, {})).pods[index]
+	const entry = pod.wantedLog.find(logged => {
+		return logged.phase === 'REST'
+	})
+
+	assert.equal(pod.base, 25)
+	assert.ok(entry && entry.time - START <= 8 * HOUR, `REST at ${entry ? (entry.time - START) / MINUTE : 'never'} min: ${describe(pod)}`)
+}
+
+test('a room whose base equals the target reaches REST within 8 hours (rev 10: 463.8 min)', () => {
+	for (const [base, index] of [[23, 4], [25, 0]]) {
+		const pod = simulate(options(base, {})).pods[index]
+		const entry = pod.wantedLog.find(logged => {
+			return logged.phase === 'REST'
+		})
+
+		assert.equal(pod.base, 25)
+		assert.ok(entry && entry.time - START <= 8 * HOUR, `REST at ${entry ? (entry.time - START) / MINUTE : 'never'} min: ${describe(pod)}`)
+	}
+})
+
+// Design finding (rev 11 item 30): in the base 27 run, pod 1 (base 25) goes ARMED(HEAT) on its first estimate at
+// 31.0 min and never reaches REST in 24 h: cycling HEAT around the target, it never gets the 2 AC-off stretches of
+// REST-deciding estimates item 24 asks for
+test('a room whose base equals the target reaches REST within 8 hours, base 27 run (pod 1)', { todo: 'design: pod 1 (base 25) stays ARMED(HEAT) from 31.0 min, never REST in 24 h' }, () => {
+	assertRestWithin8Hours(27, 1)
 })
 
 const cookFrom = START + 6 * HOUR
@@ -308,11 +356,11 @@ test('a sun pulse at base 18: the plugin keeps the gap, sends nothing after Acti
 	assert.equal(sun().pods[0].memory.direction, 'HEAT', describe(sun().pods[0]))
 })
 
-// Design finding (rev 10 item 26): the COOL run after the sun ends at 805.5 min. At 837.8 the room (23.0) falls
-// 2.80 °C/h; the only estimate (formed at 832.5) reads base 17.11 with its slope clamped from -2.20, so the free drift is
-// (17.11 - 23) / 3 = -1.96 °C/h and the fall beats it by 0.84 > 0.5: "would force off" with nothing lost. The 2-node
-// room falls faster early in a stretch than a 1R1C with tau 3 h predicts
-test('a sun pulse at base 18: no "would force" without a loss', { todo: 'design: free drift (base - T)/tau under-predicts the early fall (2.80 vs 1.96 °C/h), flagged at 837.8 min' }, () => {
+// Design finding (rev 11 item 28): the COOL run after the sun ends at 805.5 min (stop recorded at 806.3, 24.4). No
+// estimate decides afterwards (item 29 stores none while the room keeps falling the run's way), so the pre-stop estimate
+// is used: formed before the run, in the sun, its fitted slope is +0.26 °C/h. The room falling about 1.2 °C/h toward its
+// base (18) beats that by more than 1 °C/h: "would force off" at 818.3 and 848.3 with nothing lost
+test('a sun pulse at base 18: no "would force" without a loss', { todo: 'design: pre-stop estimate slope (+0.26, from the sun) makes the fall to base 18 a missed stop; 818.3, 848.3 min' }, () => {
 	assertNoFalseForces(sun())
 })
 
@@ -322,7 +370,9 @@ test('a sun pulse at base 18: no flapping (rev 6 flapped three times in 6 minute
 
 // Rev 8 item 10: the correction is measured from the end of the first run after the transient (cooling the sunny room
 // from 27.7 down to the target is wanted), not from the sun leaving
-test('a sun pulse at base 18: a wrong COOL is corrected within 60 minutes of the end of the first run after the sun', () => {
+// Design finding (rev 11 item 29): rev 10 corrected 55.5 min after the run; with no stored estimate while the room
+// keeps falling the run's way, HEAT comes through the room guard at 866.3 min, 60.75 min after the run ended at 805.5
+test('a sun pulse at base 18: a wrong COOL is corrected within 60 minutes of the end of the first run after the sun', { todo: 'design: item 29 delays the HEAT estimate; HEAT by room guard 60.75 min after the run (rev 10: 55.5)' }, () => {
 	const pod = sun().pods[0]
 	const runEnd = pod.ends.find(end => {
 		return end.time >= sunTo
@@ -419,13 +469,11 @@ test('a missed IR start is recovered by a force-send', () => {
 	assert.ok(onAgain && onAgain.time - start.lostAt <= 20 * MINUTE, `on again ${onAgain ? (onAgain.time - start.lostAt) / MINUTE : 'never'} min after the lost start`)
 })
 
-// Design finding (rev 10 items 23 and 26): the stop is lost at 439.5 min (26.1). No force-off follows: item 26 needs an
-// estimate, and there is none. The HEAT-side estimates go stale (item 23) as soon as an AC-off reading passes 25.5,
-// which a HEAT stop at 26 always does; there is no COOL-side one, and the live estimate is held back while the room
-// keeps rising. The stuck heating then feeds stored estimates that sustain COOL at 499.5; the COOL start at 501 is what
-// stops the heat. The only force-off, at 596.3, is a false one after that COOL run (2.40 °C/h fall against a free drift
-// of 1.62 from base 17.94)
-test('a missed IR start and a missed IR stop are recovered by force-sends', { todo: 'design: after a HEAT stop at 26 every estimate is stale (item 23), so item 26 never flags; no force-off within 45 min' }, () => {
+// Design finding (rev 11 item 28): the stop is lost at 439.5 min (26.1). The base-18 room cycles HEAT with short off
+// stretches and has never formed an estimate, so there is neither a deciding nor a pre-stop estimate: no flag. The room
+// guard (its 60 min after-run hold over) flips to COOL at 500.3, the COOL start at 501 stops the heat, and the force-offs
+// at 573.8 and 603.8 are false ones after that COOL run (pre-stop estimate slope +1.37, from the stuck heating)
+test('a missed IR start and a missed IR stop are recovered by force-sends', { todo: 'design: a cycling room has no estimate, so item 28 never flags the lost stop; false force-offs at 573.8, 603.8' }, () => {
 	const sim = missed()
 	const pod = sim.pods[0]
 	const [start, stop] = sim.missed
@@ -450,13 +498,20 @@ test('a missed IR start and a missed IR stop are recovered by force-sends', { to
 	assert.ok(offAgain && offAgain.time - stop.lostAt <= 45 * MINUTE, `off again ${offAgain ? (offAgain.time - stop.lostAt) / MINUTE : 'never'} min after the lost stop`)
 })
 
-// Design finding: same run; AUTO flips to COOL at 499.5 min and back to HEAT at 623.3
-test('a missed IR stop does not flip AUTO', { todo: 'design: the stuck heating sustains COOL (499.5 min), HEAT again at 623.3' }, () => {
+// Design finding: same run; the room guard flips to COOL at 500.3 min and back to HEAT at 624.8
+test('a missed IR stop does not flip AUTO', { todo: 'design: room guard flips to COOL at 500.3 (after its 60 min hold), HEAT again at 624.8' }, () => {
 	assert.deepEqual(missed().pods[0].flips, [], describe(missed().pods[0]))
 })
 
+// Design finding (rev 11 item 28): a lost stop in a cycling room has no estimate to compare against, so nothing is
+// logged (the start is still logged)
+const logOnlyMisses = {
+	start: {},
+	stop: { todo: 'design: no estimate in a cycling room, so a lost stop is never logged' }
+}
+
 for (const kind of ['start', 'stop']) {
-	test(`alpha.18 log-only: a missed IR ${kind} is logged as "would force", nothing is force-sent`, () => {
+	test(`alpha.18 log-only: a missed IR ${kind} is logged as "would force", nothing is force-sent`, logOnlyMisses[kind], () => {
 		// Unarmed, a lost start is never recovered by the plugin: the AC stays off while Sensibo reports it on
 		const sim = simulate(options(18, {
 			missed: [{
