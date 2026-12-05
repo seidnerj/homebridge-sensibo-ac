@@ -150,7 +150,7 @@ function sleep(milliseconds) {
 export default class AutoClimateReact {
 
 	/**
-	 * Sends to different pods are spaced this far apart (tests set 0)
+	 * Sends are spaced this far apart, across all pods (tests set 0)
 	 * @type {number}
 	 */
 	static podSpacingMilliseconds = 2000
@@ -515,7 +515,7 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Runs one job in this pod's queue, after the previous one finished, spaced from the last send to another pod
+	 * Runs one job in this pod's queue, after the previous one finished, spaced from the last send (see spaced)
 	 * @template T
 	 * @param   {() => Promise<T>}  job
 	 * @returns {Promise<T>}
@@ -540,24 +540,19 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Sends to different pods go out at least podSpacingMilliseconds apart
+	 * Sends go out at least podSpacingMilliseconds apart across all pods: each send reserves its slot before it sleeps,
+	 * so pods queued together get one slot each instead of all waking at the same time
 	 * @returns {Promise<void>}
 	 */
 	async spaced() {
 		const platform = this.platform
-		const last = platform.autoLastSend
+		const now = Date.now()
+		const at = Math.max(now, platform.autoNextSend ?? 0)
 
-		if (last && last.pod !== this.device.id && AutoClimateReact.podSpacingMilliseconds > 0) {
-			const wait = last.at + AutoClimateReact.podSpacingMilliseconds - Date.now()
+		platform.autoNextSend = at + AutoClimateReact.podSpacingMilliseconds
 
-			if (wait > 0) {
-				await sleep(wait)
-			}
-		}
-
-		platform.autoLastSend = {
-			pod: this.device.id,
-			at: Date.now()
+		if (at > now) {
+			await sleep(at - now)
 		}
 	}
 

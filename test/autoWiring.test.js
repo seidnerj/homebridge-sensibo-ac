@@ -699,6 +699,41 @@ describe('AUTO wiring: what Sensibo answers', () => {
 	})
 })
 
+describe('AUTO wiring: the send queues', () => {
+	test('sends queued on three pods at once go out one spacing apart, not two at the same time', async () => {
+		AutoClimateReact.podSpacingMilliseconds = 1000
+
+		const platform = {}
+		const sentAt = []
+		const pods = ['pod1', 'pod2', 'pod3', 'pod1'].map(id => {
+			const pod = Object.create(AutoClimateReact.prototype)
+
+			return Object.assign(pod, {
+				platform,
+				device: { id },
+				queue: Promise.resolve(),
+				inFlight: 0,
+				sendCount: 0
+			})
+		})
+		const sends = pods.map(pod => {
+			return pod.enqueue(async () => {
+				sentAt.push(Date.now() - NOW)
+			})
+		})
+
+		for (let elapsed = 0; elapsed < 5000; elapsed += 250) {
+			await settle()
+			mock.timers.tick(250)
+		}
+
+		await Promise.all(sends)
+		assert.deepEqual(sentAt.sort((a, b) => {
+			return a - b
+		}), [0, 1000, 2000, 3000])
+	})
+})
+
 describe('AUTO wiring: settings and reading Sensibo', () => {
 	test('armForces: missing is off armed and start log-only; anything but {off, start} booleans is a config error', () => {
 		assert.deepEqual(parseArmForces(undefined), {
