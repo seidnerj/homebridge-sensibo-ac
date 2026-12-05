@@ -219,7 +219,8 @@ export function simulate(options) {
 		pod.sensibo = {
 			...was,
 			on,
-			mode: newMode
+			mode: newMode,
+			changedAt: on !== was.on || newMode !== was.mode ? now : was.changedAt
 		}
 		sendIr(pod, now)
 	}
@@ -479,7 +480,8 @@ export function simulate(options) {
 			reported: {
 				on: pod.sensibo.on,
 				mode: pod.sensibo.mode,
-				climateReact: pod.sensibo.climateReact?.shape ?? null
+				climateReact: pod.sensibo.climateReact?.shape ?? null,
+				changedAt: pod.sensibo.changedAt ?? null
 			},
 			otherPods: pods.filter(other => {
 				return other !== pod
@@ -550,8 +552,10 @@ export function simulate(options) {
 		if (pod.memory.phase === 'ARMED' && pod.active) {
 			const { start } = climateReactThresholds(d, pod.target, settings.thresholds)
 			const pastStart = d === 'COOL' ? reading.value > start : reading.value < start
+			// Sensibo changing the AC after the reading holds every start and stop until a newer reading
+			const behind = observation.reported.changedAt !== null && observation.reported.changedAt > reading.time
 
-			if (pastStart && startAllowed(pod.memory, d, observation.reported, now) && !result.wanted.ac?.on) {
+			if (pastStart && !behind && startAllowed(pod.memory, d, observation.reported, now) && !result.wanted.ac?.on) {
 				pod.lateStarts.push({
 					time: now,
 					room: reading.value
