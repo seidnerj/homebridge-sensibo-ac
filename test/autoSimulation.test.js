@@ -7,6 +7,19 @@ import {
 
 /** @type {{name: string, sim: Object}[]} */
 const simulated = []
+// Rev 19 item 77: what alpha.18 ships, both force-sends armed, and both log-only (alpha.18 before item 77)
+const SHIPPING_FORCES = {
+	off: true,
+	start: false
+}
+const ARMED_FORCES = {
+	off: true,
+	start: true
+}
+const LOG_ONLY_FORCES = {
+	off: false,
+	start: false
+}
 
 /**
  * Run a simulation and keep it for the would-force report at the end
@@ -31,8 +44,12 @@ function simulate(simOptions) {
 		parts.push('F')
 	}
 
-	if (simOptions.armForces) {
-		parts.push('armed')
+	if (simOptions.armForces.start) {
+		parts.push('force-start armed')
+	}
+
+	if (!simOptions.armForces.off) {
+		parts.push('force-off log-only')
 	}
 
 	simulated.push({
@@ -65,7 +82,8 @@ function options(base, overrides) {
 		wallHours: 2,
 		baseDrift: null,
 		failures: [],
-		armForces: false,
+		// Rev 19 item 77 (Jonathan's decision A.1): force-off armed for lost stops, force-start log-only
+		armForces: SHIPPING_FORCES,
 		pulses: [],
 		doors: [],
 		missed: [],
@@ -672,9 +690,9 @@ test('Fahrenheit: at most 6 flips a day and no flapping', () => {
 	assertLoop(fahrenheit())
 })
 
-// Force-sends are armed here (alpha.18 only logs them, see the log-only test below)
+// Both force-sends are armed here (alpha.18 arms only force-off, see the tests below)
 const missed = once(options(18, {
-	armForces: true,
+	armForces: ARMED_FORCES,
 	missed: [{
 		pod: 0,
 		kind: 'start',
@@ -760,20 +778,31 @@ function lostStopCost(sim, stop) {
 	}
 }
 
-// Rev 12 item 34 rewords "a missed IR stop does not flip AUTO" (rev 11: COOL at 500.3 min, HEAT again at 624.8): the
-// room guard's opposite start after its 60 minute hold is what recovers a lost stop. Rev 13 item 37 moves this assert
-// to the shipping log-only config (below); here it stays for force-off armed, the proposal waiting on Jonathan
-test('force-sends armed (the item 37 proposal): a missed IR stop flips AUTO at most once, and the room never goes past target + 3 °C', () => {
-	const cost = lostStopCost(missed(), missed().missed[1])
+/**
+ * Rev 12 item 34's bound for a lost stop with force-off armed: at most one flip, the room never past target + 3 °C, and
+ * (rev 12 item 31) the AC off again within 45 minutes
+ * @param {Object} sim
+ * @param {Object} stop  the injector entry
+ */
+function assertForcedOffBound(sim, stop) {
+	const cost = lostStopCost(sim, stop)
 
+	assertPlugin(sim)
 	assert.ok(cost.flips <= 1, `${cost.flips} flips: ${describe(cost.pod)}`)
 	assert.ok(cost.peak <= 25 + 3, `peak ${cost.peak}: ${describe(cost.pod)}`)
+	assert.ok(cost.acOn <= 45 * MINUTE, `AC on ${cost.acOn / MINUTE} min: ${describe(cost.pod)}`)
+}
+
+// Rev 12 item 34 rewords "a missed IR stop does not flip AUTO" (rev 11: COOL at 500.3 min, HEAT again at 624.8): the
+// room guard's opposite start after its 60 minute hold is what recovers a lost stop when nothing forces it off
+test('both force-sends armed: a missed IR stop flips AUTO at most once, the room never goes past target + 3 °C, the AC is off within 45 min', () => {
+	assertForcedOffBound(missed(), missed().missed[1])
 })
 
 /**
  * A lost IR stop at hour 7 on pod 0 (base 18, heating)
  * @param {number} seed
- * @param {boolean} armForces
+ * @param {{off: boolean, start: boolean}} armForces
  * @param {boolean} sharedOutdoorUnit
  * @returns {() => Object}
  */
@@ -794,29 +823,17 @@ function lostStop(seed, armForces, sharedOutdoorUnit) {
 const lostStops = SEEDS.map(seed => {
 	return {
 		seed,
-		logOnly: lostStop(seed, false, false),
-		armed: lostStop(seed, true, false),
-		shared: lostStop(seed, false, true)
+		shipping: lostStop(seed, SHIPPING_FORCES, false),
+		shared: lostStop(seed, SHIPPING_FORCES, true),
+		logOnly: lostStop(seed, LOG_ONLY_FORCES, false)
 	}
 })
-// Lost-stop seeds that break item 37's bound, by `${flag}/${seed}`: run as todos, numbers in the reason. Rev 13 had 4
-// here with sharedOutdoorUnit on, item 40 holding the room guard's COOL start while the neighbors heated: seeds 3 (peak
-// 29.6 °C, AC on 222.0 min), 6 (31.0 °C, 657.0 min, COOL held 488.3 to 1043.3 min), 7 (31.0 °C, 651.0 min) and 10
-// (29.6 °C, 219.0 min). Rev 14 item 43 turns the flag off and exempts a room 1 °C past the other mode's stop
+// Lost-stop seeds that break the bound of their test, by `${flag}/${seed}`: run as todos, numbers in the reason. Rev
+// 13 had 4 here with sharedOutdoorUnit on and force-sends log-only, item 40 holding the room guard's COOL start while
+// the neighbors heated: seeds 3 (peak 29.6 °C, AC on 222.0 min), 6 (31.0 °C, 657.0 min, COOL held 488.3 to 1043.3 min),
+// 7 (31.0 °C, 651.0 min) and 10 (29.6 °C, 219.0 min). Rev 14 item 43 turns the flag off and exempts a room 1 °C past the
+// other mode's stop
 const LOST_STOP_TODO = new Map([])
-
-/**
- * Rev 13 item 37's measured bound for a lost stop with force-sends log-only
- * @param {Object} sim
- */
-function assertLostStopBound(sim) {
-	const cost = lostStopCost(sim, sim.missed[0])
-
-	assertPlugin(sim)
-	assert.ok(cost.flips <= 2, `${cost.flips} flips: ${describe(cost.pod)}`)
-	assert.ok(cost.peak <= 25 + 5, `peak ${cost.peak}: ${describe(cost.pod)}`)
-	assert.ok(cost.acOn <= 3 * HOUR, `AC on ${cost.acOn / MINUTE} min: ${describe(cost.pod)}`)
-}
 
 /**
  * @param {Object} sim
@@ -828,27 +845,28 @@ function costLine(sim) {
 	return `${cost.flips} flips, peak ${cost.peak} °C, AC on ${(cost.acOn / MINUTE).toFixed(1)} min`
 }
 
-// Rev 13 item 37: the item 34 test in the shipping config (force-sends log-only, sharedOutdoorUnit off per rev 14 item
-// 43), over 10 seeds. Review 8 measured 2 flips, a peak up to target + 4.5 °C and the AC on about 2 h; the measured bound
-// is asserted until Jonathan decides on arming force-off. Rev 14 item 43 keeps the flag-on case as a real test too
-for (const [flag, label] of [['logOnly', 'shipping flags'], ['shared', 'sharedOutdoorUnit on']]) {
+// Rev 19 item 77 (Jonathan's decision A.1, overriding rev 13 item 37): alpha.18 arms force-off for lost stops, so the
+// shipping config (sharedOutdoorUnit off per rev 14 item 43) gets item 34's bound over 10 seeds, and so does the flag-on
+// case. Force-sends log-only (alpha.18 before item 77) are reported next to it: review 8 measured 2 flips, a peak up to
+// target + 4.5 °C and the AC on about 2 h there; rev 18 measured 2 flips, peak 28.0-28.2 °C, AC on 133.5-153.0 min
+for (const [flag, label] of [['shipping', 'shipping flags'], ['shared', 'sharedOutdoorUnit on']]) {
 	const todo = SEEDS.filter(seed => {
 		return LOST_STOP_TODO.has(`${flag}/${seed}`)
 	})
 
-	test(`alpha.18 log-only, ${label}, ${SEEDS.length - todo.length} seeds: a missed IR stop flips AUTO at most twice, the room peaks at most at target + 5 °C, and the AC is off again within 3 h`, t => {
+	test(`alpha.18 force-off armed, ${label}, ${SEEDS.length - todo.length} seeds: a missed IR stop flips AUTO at most once, the room never goes past target + 3 °C, and the AC is off within 45 min`, t => {
 		const failures = []
 
 		for (const entry of lostStops) {
 			const sim = entry[flag]()
 
-			t.diagnostic(flag === 'logOnly'
-				? `seed ${entry.seed}: log-only ${costLine(sim)}; force-off armed ${costLine(entry.armed())}`
+			t.diagnostic(flag === 'shipping'
+				? `seed ${entry.seed}: force-off armed ${costLine(sim)}; log-only (reported) ${costLine(entry.logOnly())}`
 				: `seed ${entry.seed}: ${costLine(sim)}`)
 
 			try {
 				if (!todo.includes(entry.seed)) {
-					assertLostStopBound(sim)
+					assertForcedOffBound(sim, sim.missed[0])
 				}
 			} catch (error) {
 				failures.push(`seed ${entry.seed}: ${error.message.split('\n')[0]}`)
@@ -859,16 +877,19 @@ for (const [flag, label] of [['logOnly', 'shipping flags'], ['shared', 'sharedOu
 	})
 
 	for (const seed of todo) {
-		test.todo(`alpha.18 log-only, ${label}, seed ${seed}: a missed IR stop stays within item 37's bound (${LOST_STOP_TODO.get(`${flag}/${seed}`)})`, () => {
-			assertLostStopBound(lostStops[SEEDS.indexOf(seed)][flag]())
+		test.todo(`alpha.18 force-off armed, ${label}, seed ${seed}: a missed IR stop stays within item 34's bound (${LOST_STOP_TODO.get(`${flag}/${seed}`)})`, () => {
+			const sim = lostStops[SEEDS.indexOf(seed)][flag]()
+
+			assertForcedOffBound(sim, sim.missed[0])
 		})
 	}
 }
 
 for (const kind of ['start', 'stop']) {
-	// Rev 11 never logged a lost stop in a cycling room (no estimate); rev 12 item 31 needs none
-	test(`alpha.18 log-only: a missed IR ${kind} is logged as "would force", nothing is force-sent`, () => {
-		// Unarmed, a lost start is never recovered by the plugin: the AC stays off while Sensibo reports it on
+	// Rev 11 never logged a lost stop in a cycling room (no estimate); rev 12 item 31 needs none. Rev 19 item 77: alpha.18
+	// force-sends off, and only logs a missed start
+	test(`alpha.18: a missed IR ${kind} is ${kind === 'stop' ? 'force-sent off' : 'logged as "would force", nothing is force-sent'}`, () => {
+		// A lost start is never recovered by the plugin: the AC stays off while Sensibo reports it on
 		const sim = simulate(options(18, {
 			missed: [{
 				pod: 0,
@@ -883,9 +904,20 @@ for (const kind of ['start', 'stop']) {
 		assertPlugin(sim)
 		assertNoFalseForces(sim)
 		assert.ok(lost, 'the injector lost nothing')
-		assert.deepEqual(pod.forces, [])
+
+		if (kind === 'stop') {
+			assert.ok(pod.forces.some(force => {
+				return force.what === 'off' && force.time > lost && force.time - lost <= 45 * MINUTE
+			}), JSON.stringify(pod.forces))
+			assert.ok(pod.forces.every(force => {
+				return force.what === 'off'
+			}), JSON.stringify(pod.forces))
+		} else {
+			assert.deepEqual(pod.forces, [])
+		}
+
 		assert.ok(pod.wouldForces.some(force => {
-			return force.type === 'wouldForce' && force.reason === `missed ${kind}` && force.time - lost <= 45 * MINUTE
+			return force.type === (kind === 'stop' ? 'force' : 'wouldForce') && force.reason === `missed ${kind}` && force.time - lost <= 45 * MINUTE
 		}), JSON.stringify(pod.wouldForces))
 	})
 }
@@ -1414,14 +1446,15 @@ test(`item 55: after a target change, watched ${CHANGE_WATCH_HOURS} h, no cell h
 // in summer, of 0.3, 0.5 or 1.0 °C, lasting 10, 20 or 45 minutes, starting at the change, 15 minutes, 1 hour, 3 hours
 // or 12.5-15 hours after it, and coming back over about 15 minutes after it ends (the rebound real rooms show; the
 // simulator's door cools the walls, so a door never rebounds). Each pod of a run takes its own disturbance: 45
-// combinations, so 50 pods a cell cover them all (5 twice). A cell is a wall time and a season (its three target
-// changes rotate over the 10 runs). Bound: at most 1% of pods per cell start the other mode, so none of 50, through
-// walls 20 h; watched 20 hours after the change (the latest disturbance ends 15.75 h after it).
+// combinations. A cell is a wall time and a season (its three target changes rotate over the runs); watched 20 hours
+// after the change (the latest disturbance ends 15.75 h after it). Rev 19 item 78 (Jonathan's decision of 5 Dec 09:16:
+// one sensor per room, reading-only disturbances are a documented known issue): reported, not asserted, and sampled at
+// 4 runs (20 pods) a cell. Rev 18 measured 0 of 50 in every cell through walls 20 h.
 const DISTURBANCE_SIZES = [0.3, 0.5, 1]
 const DISTURBANCE_MINUTES = [10, 20, 45]
 const DISTURBANCE_AT = [0, 0.25, 1, 3, 'late']
 const DISTURBANCE_WATCH_HOURS = 20
-const DISTURBANCE_RUNS = 10
+const DISTURBANCE_RUNS = 4
 
 /**
  * The disturbances of run `run` in a cell, one per pod
@@ -1449,7 +1482,7 @@ function disturbances(mode, run, random) {
 	})
 }
 
-test(`item 70: target changes with a reading-only dip (winter) or bump (summer), ${DISTURBANCE_RUNS * 5} pods a cell, walls ${CHANGE_WALLS.join('/')} h: no cell has more than 1% of pods start the other mode`, t => {
+test(`item 70, reported: target changes with a reading-only dip (winter) or bump (summer), ${DISTURBANCE_RUNS * 5} pods a cell, walls ${CHANGE_WALLS.join('/')} h: pods that start the other mode; the plugin keeps its guarantees`, t => {
 	const failures = []
 
 	for (const wallHours of CHANGE_WALLS) {
@@ -1498,13 +1531,7 @@ test(`item 70: target changes with a reading-only dip (winter) or bump (summer),
 				}
 			}
 
-			const line = `walls ${wallHours} h, ${season === 'HEAT' ? 'winter dips' : 'summer bumps'}: ${wrong.length} of ${pods} pods${wrong.length ? ` (${wrong.join('; ')})` : ''}`
-
-			t.diagnostic(line)
-
-			if (wrong.length > pods / 100) {
-				failures.push(line)
-			}
+			t.diagnostic(`walls ${wallHours} h, ${season === 'HEAT' ? 'winter dips' : 'summer bumps'}: ${wrong.length} of ${pods} pods${wrong.length ? ` (${wrong.join('; ')})` : ''}`)
 		}
 	}
 
@@ -1933,7 +1960,8 @@ for (const house of WINTER_HOUSES) {
 	}
 }
 
-test('report: "would force off" logged with no loss injected, per scenario (rev 12 item 31 counts them)', t => {
+// Rev 19 item 77: with force-off armed these are sent (an off to an AC Sensibo already reports off)
+test('report: force-offs (or "would force off" where log-only) with no loss injected, per scenario (rev 12 item 31 counts them)', t => {
 	// Runs of the same scenario (the seeds) share a line: the total, then each run's per-pod counts
 	/** @type {Map<string, number[][]>} */
 	const byName = new Map()
@@ -2574,16 +2602,6 @@ function throttledFor(hours) {
 	}]
 }
 
-/**
- * The bound of item 75 for a cell: at most 1% of pods start the other mode through walls 12 h, 5% at walls 20 h
- * @param {number} wallHours
- * @param {number} pods
- * @returns {number}
- */
-function allowedWrong(wallHours, pods) {
-	return Math.floor(pods * (wallHours <= 12 ? 0.01 : 0.05))
-}
-
 const STEADY_SIZES = [0.5, 1, 1.5]
 const STEADY_MINUTES = [30, 60, 120]
 const STEADY_RUNS = 4
@@ -2632,8 +2650,10 @@ function steadyDisturbance(season, wallHours, restartDrift, run, random) {
 // move and armed the other mode, up to 30 of 40 pods at walls 20 h. Measured on this build with 18 runs (90 pods) a cell:
 // 0 through walls 20 h at both restart drifts; walls 40 h (reported) drift 0: winter 6, summer 5 of 90 (rev 17: 39 and
 // 42), drift 1: 0 and 0 (rev 17: 26 and 23). Rev 17 at walls 12/20 h, drift 0: winter 6/25, summer 7/25 of 90. Sampled
-// here: 4 runs (20 pods) a cell.
-test(`item 75: a reading-only bump (summer) or dip (winter) at a steady target, restartDrift 0 and 1, 20% 429s, ${STEADY_RUNS * 5} pods a cell, walls ${ITEM_75_WALLS.join('/')} h: at most 1% of pods start the other mode through walls 12 h, 5% at 20 h`, t => {
+// here: 4 runs (20 pods) a cell. Rev 19 item 78: reading-only disturbances are reported, not asserted (decision of 5 Dec
+// 09:16), except this abrupt-disturbance control, kept at 0 through walls 12 h; walls 20 h is reported (rev 19 item 76
+// reopened it: the comparison measured 9 of 50 at drift 0).
+test(`item 75: a reading-only bump (summer) or dip (winter) at a steady target, restartDrift 0 and 1, 20% 429s, ${STEADY_RUNS * 5} pods a cell, walls ${ITEM_75_WALLS.join('/')} h: no pod starts the other mode through walls 12 h (walls 20 h reported)`, t => {
 	const failures = []
 
 	for (const restartDrift of DRIFTS) {
@@ -2665,11 +2685,11 @@ test(`item 75: a reading-only bump (summer) or dip (winter) at a steady target, 
 					}
 				}
 
-				const line = `drift ${restartDrift}, walls ${wallHours} h, ${season === 'HEAT' ? 'winter dips' : 'summer bumps'}: ${wrong.length} of ${pods} pods${wrong.length ? ` (${wrong.join('; ')})` : ''}`
+				const line = `drift ${restartDrift}, walls ${wallHours} h, ${season === 'HEAT' ? 'winter dips' : 'summer bumps'}${wallHours > 12 ? ' (reported)' : ''}: ${wrong.length} of ${pods} pods${wrong.length ? ` (${wrong.join('; ')})` : ''}`
 
 				t.diagnostic(line)
 
-				if (wrong.length > allowedWrong(wallHours, pods)) {
+				if (wallHours <= 12 && wrong.length > 0) {
 					failures.push(line)
 				}
 			}
@@ -2683,7 +2703,7 @@ const LONG_SIZES = [0.5, 1, 1.5]
 const LONG_MINUTES = [45, 90, 120, 240]
 const LONG_AT = [0, 1, 3, 'late']
 const LONG_COMBINATIONS = LONG_SIZES.length * LONG_MINUTES.length * LONG_AT.length + LONG_AT.length
-const LONG_RUNS = 4
+const LONG_RUNS = 3
 
 /**
  * Item 70 extended: one disturbance per pod after the change, 0.5, 1.0 or 1.5 °C for 45, 90, 120 or 240 minutes, or
@@ -2731,8 +2751,9 @@ function longDisturbances(mode, combination, random) {
 
 // Measured on this build with 10 runs (50 pods, 52 disturbances) a cell: 0 through walls 20 h at both restart drifts;
 // walls 40 h (reported) drift 0: winter 1, summer 2; drift 1: 3 and 4 of 50. Rev 17 at walls 5/8/12/20 h, drift 0: winter 2/5/7/14, summer 0/7/8/11 of
-// 50. Sampled here: 4 runs (20 pods) a cell, each cell starting at another disturbance so the cells cover them all.
-test(`item 75: target changes with long (45-240 min) or repeated dips (winter) or bumps (summer), restartDrift 0 and 1, 20% 429s, ${LONG_RUNS * 5} pods a cell, walls ${ITEM_75_WALLS.join('/')} h: at most 1% of pods start the other mode through walls 12 h, 5% at 20 h`, t => {
+// 50. Rev 19 item 78: reported, not asserted (decision of 5 Dec 09:16), sampled at 3 runs (15 pods) a cell, each cell
+// starting at another disturbance.
+test(`item 75, reported: target changes with long (45-240 min) or repeated dips (winter) or bumps (summer), restartDrift 0 and 1, 20% 429s, ${LONG_RUNS * 5} pods a cell, walls ${ITEM_75_WALLS.join('/')} h: pods that start the other mode; the plugin keeps its guarantees`, t => {
 	const failures = []
 	let cell = 0
 
@@ -2788,14 +2809,7 @@ test(`item 75: target changes with long (45-240 min) or repeated dips (winter) o
 				}
 
 				cell++
-
-				const line = `drift ${restartDrift}, walls ${wallHours} h, ${season === 'HEAT' ? 'winter dips' : 'summer bumps'}: ${wrong.length} of ${pods} pods${wrong.length ? ` (${wrong.join('; ')})` : ''}`
-
-				t.diagnostic(line)
-
-				if (wrong.length > allowedWrong(wallHours, pods)) {
-					failures.push(line)
-				}
+				t.diagnostic(`drift ${restartDrift}, walls ${wallHours} h, ${season === 'HEAT' ? 'winter dips' : 'summer bumps'}: ${wrong.length} of ${pods} pods${wrong.length ? ` (${wrong.join('; ')})` : ''}`)
 			}
 		}
 	}
@@ -3005,4 +3019,214 @@ for (const [cell, rev17] of Object.entries(REV_17_COST)) {
 	})
 }
 
-test.todo('item 75 cost: rampDips, walls 12 h, restartDrift 1: median 6.31 h against rev 17\'s 4.39 h (+1.92 h, over the 1.5 h bound). The dips trigger HEAT runs inside them, which is review 12\'s B1; COOL then waits for two means after the step plus 0.2 °C. A 0.4 °C single-interval step cost this family +4.5 h; 0.5 °C single-interval met every cost cell (this one +0.79 h) but let 1 of 50 pods start the wrong mode in three item 70 extended cells through walls 20 h (bound 0). The safer side is kept. All 12 cells (rev 17 -> rev 18, hours): ramp 4.56->4.96, 6.03->6.08, 5.60->6.19, 7.86->7.99; rampDips 3.38->4.81, 4.82->5.17, 4.75->6.16, 4.39->6.31; diurnal 2.41->3.16, 3.85->3.88, 3.82->4.53, 6.45->6.45 (walls 5/5/12/12 at drift 0/1/0/1); peaks without dips at most 1.47 °C.')
+test.todo('item 75 cost: rampDips, walls 12 h, restartDrift 1: median 6.31 h against rev 17\'s 4.39 h (+1.92 h, over the 1.5 h bound), unchanged by rev 19 item 76 (re-measured 6.31 h, peak 2.18 °C). The dips trigger HEAT runs inside them, which is review 12\'s B1; COOL then waits for two means after the step plus 0.2 °C. A 0.4 °C single-interval step cost this family +4.5 h; 0.5 °C single-interval met every cost cell (this one +0.79 h) but let 1 of 50 pods start the wrong mode in three item 70 extended cells through walls 20 h. All 12 cells at rev 18 (rev 17 -> rev 18, hours): ramp 4.56->4.96, 6.03->6.08, 5.60->6.19, 7.86->7.99; rampDips 3.38->4.81, 4.82->5.17, 4.75->6.16, 4.39->6.31; diurnal 2.41->3.16, 3.85->3.88, 3.82->4.53, 6.45->6.45 (walls 5/5/12/12 at drift 0/1/0/1); peaks without dips at most 1.47 °C.')
+
+/**
+ * The value at fraction q of sorted values (nearest rank)
+ * @param {number[]} values
+ * @param {number} q
+ * @returns {number}
+ */
+function quantile(values, q) {
+	const sorted = [...values].sort((a, b) => {
+		return a - b
+	})
+
+	return sorted[Math.min(sorted.length - 1, Math.ceil(q * sorted.length) - 1)]
+}
+
+// Rev 19 item 79, F2 (real sun): winter rooms (bases 19-22.5) heated at 23 get 6-12 °C/h of sun into the air for 5 hours
+// from hour 8, with 20% 429s, at walls 5 and 12 h and restartDrift 0 and 1. COOL is right while the sun lasts; how far
+// the air goes past the target is the cost of switching late. Bound: the p90 of each pod's peak past the target at most
+// 2.5 °C per cell (review 13 B2 measured p90 4.2-4.6 °C, max 6.9 °C at walls 12 h before item 76; the comparison's V1
+// 2.48 °C, max 3.37 °C). 10 runs (50 pods) a cell.
+const SUN_WALLS = [5, 12]
+const SUN_RUNS = 10
+const SUN_FROM = START + 8 * HOUR
+const SUN_HOURS = 5
+
+/**
+ * One F2 cell: each pod's peak past the target from the start of the sun, and any broken plugin guarantee
+ * @param {number} restartDrift
+ * @param {number} wallHours
+ * @returns {{peaks: number[], failures: string[]}}
+ */
+function sunCell(restartDrift, wallHours) {
+	const random = prng(wallHours * 17 + restartDrift * 5 + 3)
+	const peaks = []
+	const failures = []
+
+	for (let run = 0; run < SUN_RUNS; run++) {
+		const bases = [0, 1, 2, 3, 4].map(() => {
+			return Math.round((19 + 3.5 * random()) * 10) / 10
+		})
+		const sim = runSimulation(options(bases[0], {
+			bases,
+			target: 23,
+			wallHours,
+			restartDrift,
+			seed: SEEDS[run % SEEDS.length],
+			hours: 8 + SUN_HOURS + 5,
+			failures: throttledFor(8 + SUN_HOURS + 5),
+			pulses: [0, 1, 2, 3, 4].map(pod => {
+				return {
+					pod,
+					from: SUN_FROM,
+					to: SUN_FROM + SUN_HOURS * HOUR,
+					rate: Math.round((6 + 6 * random()) * 10) / 10
+				}
+			})
+		}))
+
+		try {
+			assertPlugin(sim)
+		} catch (error) {
+			failures.push(`drift ${restartDrift} walls ${wallHours} run ${run}: ${error.message.split('\n')[0]}`)
+		}
+
+		for (const pod of sim.pods) {
+			peaks.push(Math.max(...pod.readings.filter(reading => {
+				return reading.time >= SUN_FROM
+			}).map(reading => {
+				return reading.air
+			})) - pod.target)
+		}
+	}
+
+	return {
+		peaks,
+		failures
+	}
+}
+
+/**
+ * @param {number[]} peaks
+ * @returns {string}
+ */
+function sunLine(peaks) {
+	return `peak past the target p90 ${quantile(peaks, 0.9).toFixed(2)} °C, median ${quantile(peaks, 0.5).toFixed(2)} °C, max ${Math.max(...peaks).toFixed(2)} °C over ${peaks.length} pods`
+}
+
+// F2 cells over the bound, by `${restartDrift}/${wallHours}`: todos, numbers in the reason
+const SUN_TODO = new Map([['0/12', 'p90 2.86 °C, median 1.90 °C, max 3.19 °C over 50 pods; the other three cells 2.17-2.36 °C, all 200 pods pooled reported by the test']])
+
+test(`item 79 F2: real sun on winter rooms at target 23, walls ${SUN_WALLS.join('/')} h, restartDrift 0 and 1, 20% 429s, ${SUN_RUNS * 5} pods a cell: the p90 peak past the target is at most 2.5 °C (${SUN_TODO.size} cell(s) todo)`, t => {
+	const failures = []
+	const pooled = []
+
+	for (const restartDrift of DRIFTS) {
+		for (const wallHours of SUN_WALLS) {
+			const cell = sunCell(restartDrift, wallHours)
+			const todo = SUN_TODO.has(`${restartDrift}/${wallHours}`)
+			const line = `drift ${restartDrift}, walls ${wallHours} h${todo ? ' (todo)' : ''}: ${sunLine(cell.peaks)}`
+
+			t.diagnostic(line)
+			failures.push(...cell.failures)
+			pooled.push(...cell.peaks)
+
+			if (!todo && quantile(cell.peaks, 0.9) > 2.5 + 1e-9) {
+				failures.push(line)
+			}
+		}
+	}
+
+	t.diagnostic(`all cells pooled (reported): ${sunLine(pooled)}`)
+	assert.deepEqual(failures, [])
+})
+
+for (const [cell, numbers] of SUN_TODO) {
+	const [restartDrift, wallHours] = cell.split('/').map(Number)
+
+	test.todo(`item 79 F2: real sun, restartDrift ${restartDrift}, walls ${wallHours} h: the p90 peak past the target is at most 2.5 °C (${numbers})`, () => {
+		assert.ok(quantile(sunCell(restartDrift, wallHours).peaks, 0.9) <= 2.5 + 1e-9)
+	})
+}
+
+// Rev 19 item 79, F5 (target across the base): winter rooms (bases 22.5-24) heated at 25 lowered to 21 (COOL is right),
+// summer rooms (bases 23.5-25) cooled at 22 raised to 26 (HEAT is right), at hour 8, with 20% 429s, at walls 5 and 12 h
+// and restartDrift 0 and 1, watched 24 h. Reported: hours to the first start in the right mode (about 10.5 h accepted,
+// Jonathan's decision H.1). Asserted (decision G.1): stuck pods at most 1% of the family; a pod is stuck when, over the
+// last 3 h of the watch, every reading is more than 0.2 °C past the right mode's start line and it never starts the
+// right mode then (a pod that settles on the line, inside the restartDrift band, is not stuck). 5 runs (25 pods) a cell.
+const ACROSS_WALLS = [5, 12]
+const ACROSS_RUNS = 5
+const ACROSS_WATCH_HOURS = 24
+const ACROSS_STUCK_HOURS = 3
+
+test(`item 79 F5: a target moved across the base, walls ${ACROSS_WALLS.join('/')} h, restartDrift 0 and 1, 20% 429s, ${ACROSS_RUNS * 5} pods a cell, watched ${ACROSS_WATCH_HOURS} h: at most 1% of pods stuck past the right mode's start line (time to switch reported)`, t => {
+	const failures = []
+	const stuck = []
+	let pods = 0
+
+	for (const restartDrift of DRIFTS) {
+		for (const wallHours of ACROSS_WALLS) {
+			for (const [mode, low, high, from, to] of [['COOL', 22.5, 24, 25, 21], ['HEAT', 23.5, 25, 22, 26]]) {
+				const random = prng(wallHours * 23 + restartDrift * 7 + (mode === 'COOL' ? 1 : 2))
+				const hours = []
+
+				for (let run = 0; run < ACROSS_RUNS; run++) {
+					const bases = [0, 1, 2, 3, 4].map(() => {
+						return Math.round((low + (high - low) * random()) * 10) / 10
+					})
+					const end = CHANGE_AT + ACROSS_WATCH_HOURS * HOUR
+					const sim = runSimulation(options(bases[0], {
+						bases,
+						target: from,
+						wallHours,
+						restartDrift,
+						seed: SEEDS[run % SEEDS.length],
+						hours: 8 + ACROSS_WATCH_HOURS,
+						failures: throttledFor(8 + ACROSS_WATCH_HOURS),
+						actions: [0, 1, 2, 3, 4].map(pod => {
+							return {
+								pod,
+								action: 'target',
+								time: CHANGE_AT,
+								value: to
+							}
+						})
+					}))
+					const { start: line } = climateReactThresholds(mode, to, sim.settings.thresholds)
+
+					try {
+						assertPlugin(sim)
+					} catch (error) {
+						failures.push(`drift ${restartDrift} walls ${wallHours} ${from}->${to} run ${run}: ${error.message.split('\n')[0]}`)
+					}
+
+					for (const pod of sim.pods) {
+						const right = pod.starts.filter(start => {
+							return start.time >= CHANGE_AT && start.mode === mode
+						})
+						const last = pod.readings.filter(reading => {
+							return reading.time >= end - ACROSS_STUCK_HOURS * HOUR
+						})
+
+						pods++
+						hours.push(right.length ? (right[0].time - CHANGE_AT) / HOUR : Infinity)
+
+						if (last.length && last.every(reading => {
+							return (mode === 'COOL' ? reading.value - line : line - reading.value) > 0.2 + 1e-9
+						}) && !right.some(start => {
+							return start.time >= end - ACROSS_STUCK_HOURS * HOUR
+						})) {
+							stuck.push(`drift ${restartDrift} walls ${wallHours} ${from}->${to} run ${run} pod ${pod.index} base ${pod.base}: last ${ACROSS_STUCK_HOURS} h ${Math.min(...last.map(reading => {
+								return reading.value
+							}))}-${Math.max(...last.map(reading => {
+								return reading.value
+							}))} against the start line ${line}`)
+						}
+					}
+				}
+
+				const started = hours.filter(Number.isFinite)
+
+				t.diagnostic(`drift ${restartDrift}, walls ${wallHours} h, ${mode} ${from} -> ${to}: ${started.length} of ${hours.length} pods started ${mode}${started.length ? `, hours after the change median ${quantile(started, 0.5).toFixed(1)}, max ${Math.max(...started).toFixed(1)}` : ''}`)
+			}
+		}
+	}
+
+	t.diagnostic(`stuck: ${stuck.length} of ${pods} pods${stuck.length ? ` (${stuck.join('; ')})` : ''}`)
+	assert.deepEqual(failures, [])
+	assert.ok(stuck.length <= pods / 100, `${stuck.length} of ${pods} pods stuck: ${stuck.join('; ')}`)
+})

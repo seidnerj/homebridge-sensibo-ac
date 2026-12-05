@@ -19,17 +19,32 @@ const settings = {
 	shortTermRun: false,
 	// Rev 14 item 43: off in alpha.18
 	sharedOutdoorUnit: false,
-	armForces: false
+	// Rev 19 item 77 (Jonathan's decision A.1): force-off armed for lost stops, force-start log-only
+	armForces: {
+		off: true,
+		start: false
+	}
 }
 // With the shared outdoor unit rule on (item 40, behind the flag)
 const shared = {
 	...settings,
 	sharedOutdoorUnit: true
 }
-// Force-sends armed, as they will be once a night of alpha.18 logs is checked
+// Both force-sends armed (force-start waits for a night of alpha.18 logs)
 const armed = {
 	...settings,
-	armForces: true
+	armForces: {
+		off: true,
+		start: true
+	}
+}
+// Both force-sends log-only (alpha.18 before rev 19 item 77)
+const logOnly = {
+	...settings,
+	armForces: {
+		off: false,
+		start: false
+	}
 }
 
 /**
@@ -348,10 +363,10 @@ test('rev 13 item 36: the Active off latch holds until Sensibo reports the AC of
 	assert.equal(cleared.wanted.ac, null)
 })
 
-test('not active: a stop lost after the user\'s Active off is looked for (log-only) for 45 minutes', () => {
+test('not active: a stop lost after the user\'s Active off is looked for for 45 minutes, and forced off (rev 19 item 77)', () => {
 	// Sensibo reports off after the Active off, but the AC keeps cooling
 	const room = ramp(26, -2, NOW)
-	const result = run(memoryWith({
+	const memory = {
 		phase: 'ARMED',
 		direction: 'COOL',
 		lastActive: true,
@@ -366,18 +381,32 @@ test('not active: a stop lost after the user\'s Active off is looked for (log-on
 			nextCheck: NOW,
 			starvedSeen: false
 		}
-	}), NOW, NOW + 60 * MINUTE, time => {
-		return {
-			active: false,
-			room: room(time)
-		}
-	}, settings)
-	const would = result.history.filter(entry => {
-		return entry.events.some(event => {
-			return event.type === 'wouldForce'
+	}
+	/**
+	 * @param {Object} options
+	 * @param {string} type
+	 * @returns {Object[]}  the refreshes with an event of that type
+	 */
+	const flagged = (options, type) => {
+		return run(memoryWith(memory), NOW, NOW + 60 * MINUTE, time => {
+			return {
+				active: false,
+				room: room(time)
+			}
+		}, options).history.filter(entry => {
+			return entry.events.some(event => {
+				return event.type === type
+			})
 		})
-	})
+	}
+	const forced = flagged(settings, 'force')
+	const would = flagged(logOnly, 'wouldForce')
 
+	assert.ok(forced.length >= 1 && forced.every(entry => {
+		return entry.time - NOW <= 45 * MINUTE && entry.wanted.force === 'off' && entry.wanted.ac === null
+	}), JSON.stringify(forced.map(entry => {
+		return (entry.time - NOW) / MINUTE
+	})))
 	assert.ok(would.length >= 1 && would.every(entry => {
 		return entry.time - NOW <= 45 * MINUTE && entry.wanted.force === null && entry.wanted.ac === null
 	}), JSON.stringify(would.map(entry => {
@@ -1469,7 +1498,7 @@ test('the estimator forms an estimate 25 minutes into an AC-off stretch and AUTO
 	assert.ok(JSON.stringify(result.memory).length < 20000)
 })
 
-test('missed stop: 10 to 45 minutes after a stop, the room 0.5 past its value at the stop and moving away over 1 °C/h logs it', () => {
+test('missed stop: 10 to 45 minutes after a stop, the room 0.5 past its value at the stop and moving away over 1 °C/h forces off', () => {
 	/**
 	 * A COOL run that Sensibo reports stopped at NOW, the room then going as `room` says
 	 * @param {(time: number) => number} room
@@ -1507,8 +1536,9 @@ test('missed stop: 10 to 45 minutes after a stop, the room 0.5 past its value at
 	assert.ok(stuck(forced[0].time) <= 25 + 1e-9, `room ${stuck(forced[0].time)}`)
 	assert.ok(forced[1].time - forced[0].time >= 30 * MINUTE && forced[1].time - NOW <= 45 * MINUTE)
 
-	// Unarmed, it is only logged
-	assert.deepEqual(forcedOff(stuck, settings), [])
+	// Rev 19 item 77: alpha.18 sends it (force-off armed, force-start log-only); unarmed, it is only logged
+	assert.equal(forcedOff(stuck, settings).length, 2)
+	assert.deepEqual(forcedOff(stuck, logOnly), [])
 
 	// Falling only 0.9 °C/h, or not 0.5 past the stop within the window, is not flagged
 	assert.deepEqual(forcedOff(ramp(25.5, -0.9, NOW), armed), [])
@@ -3584,6 +3614,31 @@ test('rev 18 item 71: a stretch that began inside a reading-only dip does not ar
 	})
 
 	assert.equal(rebound.memory.direction, 'COOL', JSON.stringify(rebound.events))
+})
+
+test('rev 19 item 76: a one-interval step out of a room already rising is a fast room (sun), not a disturbance: COOL', () => {
+	const stop = {
+		lastStop: {
+			mode: 'HEAT',
+			time: NOW - 3 * HOUR,
+			temperature: 24.0
+		}
+	}
+	const stretch = {
+		low: 24.0,
+		high: 25.1,
+		highAtLow: 24.0,
+		lowAtHigh: 24.0
+	}
+	// Rising 1 °C/h, then 0.6 °C in one interval (rev 18 read the step alone and kept HEAT)
+	const rising = afterHeatMeans(25.2, [24.0, 24.25, 24.5, 25.1], stretch, stop)
+
+	assert.equal(rising.memory.direction, 'COOL', JSON.stringify(rising.events))
+	// The same step out of a level room is still a disturbance
+	assert.equal(afterHeatMeans(24.8, [24.0, 24.05, 24.1, 24.7], {
+		...stretch,
+		high: 24.7
+	}, stop).memory.direction, 'HEAT')
 })
 
 test('rev 18 item 71: each stretch records the level before its run, and moved must pass it by 0.2 °C', () => {

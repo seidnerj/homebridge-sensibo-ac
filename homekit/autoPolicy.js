@@ -199,7 +199,8 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {boolean}  sharedOutdoorUnit  the group rule (rev 15 item 49): no arming from an estimate against the
  *   direction another pod is armed in, and no short-term run while another pod works the other way; false in alpha.18
  *   until Jonathan decides
- * @property {boolean}  armForces          send force-offs and force-starts; false (alpha.18) only logs "would force"
+ * @property {{off: boolean, start: boolean}}  armForces  which force-sends are sent; the others only log "would
+ *   force". alpha.18 arms off for lost stops (rev 19 item 77, Jonathan's decision A.1) and keeps start log-only
  *
  * @typedef {Object} Run  an open RUN
  * @property {Direction}    direction         r, against the ARMED direction d kept in Memory.direction
@@ -295,7 +296,7 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|{on: boolean, mode: null|Direction}}  ac
  * @property {null|WantedClimateReact}                   climateReact
  * @property {null|'off'|'start'}                         force  send this even though Sensibo already reports it (a
- *   missed IR command); only with settings.armForces
+ *   missed IR command); only when settings.armForces arms that side
  * @property {boolean}  climateReactEveryRefresh  a Climate React disable Sensibo has not taken yet is sent again on every
  *   refresh, not every 3 minutes (REST, and the Active off latch: a stale setup would start the AC)
  *
@@ -1392,8 +1393,9 @@ function ranWithinMemory(memory, mode, now) {
  * within 0.25 °C of each other (rev 17 item 65). Moved counts only with the room at least 0.2 °C past the level before
  * the stretch's closest point and past the level before the run that began it, and past the room at that stop (rev 18
  * items 71 and 72: a room coming back from a dip has moved off the dip's low, not further from the target). After a
- * step of more than 0.5 °C toward the side among the stop, the means and the room now that is not a rebound (a stretch
- * that began inside a reading-only bump or dip), moved counts only from the means after it.
+ * step of more than 0.5 °C toward the side among the stop, the means and the room now, out of a level or receding room
+ * (rev 19 item 76, one-interval steps included) and not a rebound (a stretch that began inside a reading-only bump or
+ * dip), moved counts only from the means after it.
  * @param   {Memory}     memory
  * @param   {Context}    ctx
  * @param   {Direction}  side  the direction about to be armed
@@ -1459,7 +1461,8 @@ function oppositeAllowed(memory, ctx, side, now) {
 		// Out of a level or receding room (a room already moving that way is a fast room, not a step); at the start of the
 		// sequence only after a stop (a disturbed run's stretch always has one)
 		const begin = index - span
-		const level = begin === 0 ? stopBegan && lately.length < OFF_MEANS_KEPT : span === 1 || stepTo(begin) < DISTURBANCE_TREND - 1e-9
+		// Rev 19 item 76: one-interval steps too (a room already rising 2 °C/h in the sun read as a step, peaks p90 4.2 °C)
+		const level = begin === 0 ? stopBegan && lately.length < OFF_MEANS_KEPT : stepTo(begin) < DISTURBANCE_TREND - 1e-9
 
 		return level && !sequence.slice(1, index - 1).some(earlier => {
 			return toward * (earlier - value) >= -REBOUND_WITHIN - 1e-9
@@ -2036,9 +2039,9 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 }
 
 /**
- * Missed stop, log-only data collection: Sensibo reports the AC off, the stop was 10 to 45 minutes ago, the room has
- * moved at least 0.5 °C past where it was at the stop in the run's direction, and its 10 minute slope on readings
- * after the stop still points that way by more than 1 °C/h. No estimate is involved, so cooking or sun can trip it;
+ * Missed stop (force-sent when armed, rev 19 item 77): Sensibo reports the AC off, the stop was 10 to 45 minutes ago,
+ * the room has moved at least 0.5 °C past where it was at the stop in the run's direction, and its 10 minute slope on
+ * readings after the stop still points that way by more than 1 °C/h. No estimate is involved, so cooking or sun can trip it;
  * checked again every 30 minutes. Checked before the rules (the room guard stays quiet meanwhile). Does not record
  * anything: wantedState does when it (would) force.
  * @param   {Memory}       memory
@@ -2101,19 +2104,21 @@ function missedStartDue(memory, observation, d, now) {
 }
 
 /**
- * A missed IR command was detected: sent with settings.armForces, otherwise only logged
+ * A missed IR command was detected: sent when settings.armForces arms that side, otherwise only logged
  * @param   {Wanted}          wanted
  * @param   {'off'|'start'}   force
  * @param   {Settings}        settings
  * @param   {PolicyEvent[]}   events
  */
 function detected(wanted, force, settings, events) {
-	if (settings.armForces) {
+	const armed = settings.armForces[force]
+
+	if (armed) {
 		wanted.force = force
 	}
 
 	events.push({
-		type: settings.armForces ? 'force' : 'wouldForce',
+		type: armed ? 'force' : 'wouldForce',
 		reason: force === 'off' ? 'missed stop' : 'missed start'
 	})
 }
