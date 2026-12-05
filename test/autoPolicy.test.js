@@ -262,6 +262,8 @@ test('not active: a stop lost after the user\'s Active off is looked for (log-on
 		phase: 'ARMED',
 		direction: 'COOL',
 		lastActive: true,
+		// Where the room settles on its own: above it, so falling 2 °C/h is the AC
+		estimates: [estimate(27, 0.3, NOW - 10 * MINUTE)],
 		acRun: {
 			mode: 'COOL',
 			since: NOW - 30 * MINUTE,
@@ -555,9 +557,8 @@ test('rule 3: no progress sends the start once more at minute 10, then aborts at
 	assert.equal(abort.memory.cooldownUntil.COOL, NOW + 5 * MINUTE + 2 * HOUR)
 })
 
-// Design finding (rev 9 item 16): with restartDrift 0, start(HEAT) is the center, so the RUN(COOL) reaching the center
-// (24.9) makes the COOL estimate stale and no COOL decision survives the run's end
-test('rule 3: any end goes to ARMED of a sustained HEAT/COOL decision', { todo: 'design: item 16 stales the COOL estimate when RUN(COOL) reaches the center (start(HEAT) = center)' }, () => {
+// Rev 9 item 16 made the COOL estimate stale when RUN(COOL) reached the center (24.9); rev 10 item 23 adds the band
+test('rule 3: any end goes to ARMED of a sustained HEAT/COOL decision', () => {
 	const result = step(inRun({}, {
 		estimates: [estimate(29, 0.3, NOW - 5 * MINUTE)],
 		pending: {
@@ -631,12 +632,28 @@ test('rule 5: the opposite decision switches ARMED only once sustained for 30 mi
 
 	assert.equal(flipped.memory.direction, 'HEAT')
 
-	const rest = run(memoryWith({
+	// Rev 10 item 24: REST also needs its decision held across 2 separate AC-off stretches
+	const restMemory = memoryWith({
 		phase: 'ARMED',
 		direction: 'HEAT',
 		estimates: [estimate(25, 0.2, NOW)]
-	}), NOW, NOW + 31 * MINUTE, () => {
+	})
+	const oneStretch = run(restMemory, NOW, NOW + 31 * MINUTE, () => {
 		return { room: 25.5 }
+	}, settings)
+
+	assert.equal(oneStretch.memory.phase, 'ARMED')
+
+	const rest = run(restMemory, NOW, NOW + 40 * MINUTE, time => {
+		const heating = time >= NOW + 32 * MINUTE && time < NOW + 35 * MINUTE
+
+		return {
+			room: 25.5,
+			reported: {
+				on: heating,
+				mode: 'HEAT'
+			}
+		}
 	}, settings)
 
 	assert.equal(rest.memory.phase, 'REST')
@@ -1128,53 +1145,53 @@ test('the estimator forms an estimate 25 minutes into an AC-off stretch and AUTO
 	assert.ok(JSON.stringify(result.memory).length < 20000)
 })
 
-test('missed stop: within 45 minutes of a stop, the room 0.3 past its value at the stop and moving away forces off', () => {
-	const room = ramp(24, -3, NOW)
-	const result = run(memoryWith({
-		phase: 'ARMED',
-		direction: 'COOL',
-		acRun: {
-			mode: 'COOL',
-			since: NOW - 20 * MINUTE,
-			startTemperature: 25.1,
-			low: 24.1,
-			high: 25.1,
-			nextCheck: NOW + HOUR,
-			starvedSeen: false
-		}
-	}), NOW, NOW + 60 * MINUTE, time => {
-		return { room: room(time) }
-	}, armed)
-	const forced = result.history.filter(entry => {
-		return entry.wanted.force === 'off'
-	})
+test('missed stop: within 45 minutes of a stop, the room 0.3 past its value at the stop and beating its own drift forces off', () => {
+	/**
+	 * A COOL run that Sensibo reports stopped at NOW, the room then going as `room` says
+	 * @param {(time: number) => number} room
+	 * @param {Object[]} estimates
+	 * @param {number} minutes
+	 * @returns {Object[]}  the refreshes that forced off
+	 */
+	const forcedOff = (room, estimates, minutes) => {
+		return run(memoryWith({
+			phase: 'ARMED',
+			direction: 'COOL',
+			estimates,
+			acRun: {
+				mode: 'COOL',
+				since: NOW - 20 * MINUTE,
+				startTemperature: 26.6,
+				low: 25.6,
+				high: 26.6,
+				nextCheck: NOW + HOUR,
+				starvedSeen: false
+			}
+		}), NOW, NOW + minutes * MINUTE, time => {
+			return { room: room(time) }
+		}, armed).history.filter(entry => {
+			return entry.wanted.force === 'off'
+		})
+	}
+	const stuck = ramp(25.5, -3, NOW)
+	// Rev 10 item 26: the room settles at 27 on its own, so falling 3 °C/h beats its drift (+0.5 °C/h) by far
+	const forced = forcedOff(stuck, [estimate(27, 0.3, NOW - 10 * MINUTE)], 60)
 
-	// The run stops at 24 (the first refresh), having cooled 3.3 °C/h; 23.7 or below and falling at least half as fast
-	// forces off, rechecked every 30 minutes up to 45 (rev 9 item 12)
-	assert.equal(forced.length, 2, `forced ${forced.length}`)
-	assert.ok(room(forced[0].time) <= 23.7 + 1e-9, `room ${room(forced[0].time)}`)
-	assert.ok(forced[0].time - NOW <= 10 * MINUTE)
-	assert.ok(forced[1].time - forced[0].time >= 30 * MINUTE)
-	assert.ok(forced[1].time - NOW <= 45 * MINUTE)
+	// Flagged once the 10 minute slope has readings after the stop; rechecked every 30 minutes up to 45. The first
+	// estimate goes stale (item 23) below 24.5 at minute 20, but the stuck AC's own stretch forms one 25 minutes in,
+	// clamped at 2 °C/h, which 3 °C/h still beats
+	assert.equal(forced.length, 2, `forced ${forced.map(entry => {
+		return (entry.time - NOW) / MINUTE
+	})}`)
+	assert.ok(stuck(forced[0].time) <= 25.2 + 1e-9, `room ${stuck(forced[0].time)}`)
+	assert.ok(forced[0].time - NOW <= 12 * MINUTE)
+	assert.ok(forced[1].time - forced[0].time >= 30 * MINUTE && forced[1].time - NOW <= 45 * MINUTE)
 
-	// Falling slower than half the run's own slope is the room, not the AC
-	assert.ok(run(memoryWith({
-		phase: 'ARMED',
-		direction: 'COOL',
-		acRun: {
-			mode: 'COOL',
-			since: NOW - 20 * MINUTE,
-			startTemperature: 25.1,
-			low: 24.1,
-			high: 25.1,
-			nextCheck: NOW + HOUR,
-			starvedSeen: false
-		}
-	}), NOW, NOW + 45 * MINUTE, time => {
-		return { room: ramp(24, -1.2, NOW)(time) }
-	}, armed).history.every(entry => {
-		return entry.wanted.force === null
-	}))
+	// With no estimate, no flag
+	assert.deepEqual(forcedOff(stuck, [], 20), [])
+
+	// A room falling at its own drift (the estimate formed 25 minutes in reads base = T + tau * slope) is not the AC
+	assert.deepEqual(forcedOff(ramp(25.5, -1.2, NOW), [], 45), [])
 
 	// A sun or cooking drift hours after a stop is not a missed stop
 	const later = run(memoryWith({
@@ -1446,7 +1463,9 @@ test('the sustain clock restarts after more than 5 minutes without a refresh, an
 	assert.deepEqual(result.memory.pending, {
 		decision: 'COOL',
 		since: NOW,
-		last: NOW
+		last: NOW,
+		stretch: NOW,
+		stretches: 1
 	})
 	assert.equal(step({
 		...memory,
@@ -1509,11 +1528,19 @@ test('an estimate on one side is stale once a newer reading goes past the other 
 		direction: 'HEAT',
 		estimates: [estimate(28, 0.3, NOW - 10 * MINUTE)]
 	})
-	// COOL side: start(HEAT) is 25 with restartDrift 0
-	const above = step(memory, observation(NOW, { room: 25.2 }), settings, NOW)
-	const below = step(memory, observation(NOW, { room: 24.9 }), settings, NOW)
+	// COOL side: start(HEAT) is 25 with restartDrift 0; rev 10 item 23 adds the band (0.5) and reads AC-off readings
+	const near = step(memory, observation(NOW, { room: 24.9 }), settings, NOW)
+	const below = step(memory, observation(NOW, { room: 24.4 }), settings, NOW)
+	const heating = step(memory, observation(NOW, {
+		room: 24.4,
+		reported: {
+			on: true,
+			mode: 'HEAT'
+		}
+	}), settings, NOW)
 
-	assert.ok(currentEstimate(above.memory, ctx, NOW))
+	assert.ok(currentEstimate(near.memory, ctx, NOW))
+	assert.ok(currentEstimate(heating.memory, ctx, NOW))
 	assert.equal(currentEstimate(below.memory, ctx, NOW), null)
 	assert.equal(below.memory.estimates[0].stale, true)
 })
@@ -1595,8 +1622,7 @@ test('after a stop the live estimate waits only 45 minutes for the room to stop 
 		lastStop: {
 			mode: 'HEAT',
 			time: NOW - 50 * MINUTE,
-			temperature: 26,
-			runSlope: 3
+			temperature: 26
 		}
 	}), NOW - 50 * MINUTE, NOW, time => {
 		return { room: room(time) }
@@ -1620,4 +1646,56 @@ test('after a stop the live estimate waits only 45 minutes for the room to stop 
 
 	assert.equal(live(NOW - 15 * MINUTE), null)
 	assert.ok(live(NOW - READING))
+})
+
+test('no plugin start or stop when Sensibo changed the AC after the reading (Climate React acted on a newer one)', () => {
+	const memory = memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT'
+	})
+	// The reading (24.9, past start) is from before Climate React stopped the AC
+	const stopped = step(memory, observation(NOW, {
+		room: 24.9,
+		readingTime: NOW - 2 * MINUTE,
+		reported: {
+			on: false,
+			mode: 'HEAT',
+			changedAt: NOW - MINUTE
+		}
+	}), settings, NOW)
+
+	assert.deepEqual(stopped.wanted.ac, {
+		on: false,
+		mode: null
+	})
+	assert.ok(stopped.events.some(event => {
+		return event.type === 'wait'
+	}))
+	// Climate React is still written
+	assert.equal(stopped.wanted.climateReact.enabled, true)
+
+	// The same past Climate React's change starts it
+	assert.equal(step(memory, observation(NOW, {
+		room: 24.9,
+		readingTime: NOW - 2 * MINUTE,
+		reported: {
+			on: false,
+			mode: 'HEAT',
+			changedAt: NOW - 3 * MINUTE
+		}
+	}), settings, NOW).wanted.ac.on, true)
+
+	// Nor is an AC that Climate React just started stopped on an older reading past stop
+	assert.deepEqual(step(memory, observation(NOW, {
+		room: 26.5,
+		readingTime: NOW - 2 * MINUTE,
+		reported: {
+			on: true,
+			mode: 'HEAT',
+			changedAt: NOW - MINUTE
+		}
+	}), settings, NOW).wanted.ac, {
+		on: true,
+		mode: 'HEAT'
+	})
 })
