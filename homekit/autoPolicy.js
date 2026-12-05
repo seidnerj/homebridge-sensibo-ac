@@ -45,8 +45,8 @@ const MAX_ESTIMATES = 2000
 const MAX_PAUSE_MILLISECONDS = 12 * HOUR
 // Missed stop: only this soon after a stop, the room this far past the stop threshold, its slope over this window, and
 // how often off is forced
-const MISSED_STOP_WINDOW_MILLISECONDS = 20 * MINUTE
-const MISSED_STOP_PAST = 0.5
+const MISSED_STOP_WINDOW_MILLISECONDS = 45 * MINUTE
+const MISSED_STOP_PAST = 0.3
 const MISSED_STOP_SLOPE_MILLISECONDS = 10 * MINUTE
 const FORCE_OFF_MILLISECONDS = 15 * MINUTE
 // The room guard reads only AC-off readings this long after the AC stopped, and stays quiet this long after a run
@@ -379,6 +379,19 @@ function moving(slope, side) {
 }
 
 /**
+ * Whether, after the last stop, the room is still moving the way that run pushed it (its 10 minute slope): the AC
+ * coasting, or a stop that never reached it
+ * @param   {Memory}  memory
+ * @param   {number}  now
+ * @returns {boolean}
+ */
+function pushedByRun(memory, now) {
+	const stop = memory.lastStop
+
+	return !!stop && moving(recentSlope(memory, MISSED_STOP_SLOPE_MILLISECONDS, now), stop.mode === 'HEAT' ? 'up' : 'down')
+}
+
+/**
  * The side of the target an estimate puts the room's base on: below it needs heat
  * @param   {BaseEstimate}  estimate
  * @param   {Context}       ctx
@@ -399,7 +412,8 @@ function sideOf(estimate, ctx) {
  * @returns {null|BaseEstimate}
  */
 export function currentEstimate(memory, ctx, now) {
-	const live = memory.segment.length ? estimateBase(memory.segment, TAU_HOURS) : null
+	// After a stop the live estimate waits while the room still moves the way the run pushed it
+	const live = memory.segment.length && !pushedByRun(memory, now) ? estimateBase(memory.segment, TAU_HOURS) : null
 	const fresh = memory.estimates.filter(estimate => {
 		return isFresh(estimate, now)
 	})
@@ -1073,16 +1087,16 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 }
 
 /**
- * Missed stop: Sensibo reports the AC off, it stopped in the last 20 minutes, yet the room is more than 0.5 °C past the
- * stop threshold of that run's mode and still moving that way; off is forced at most every 15 minutes. Checked before
- * the rules (the room guard stays quiet meanwhile). Does not record anything: wantedState does when it forces.
+ * Missed stop: Sensibo reports the AC off, it stopped in the last 45 minutes, yet the room is at least 0.3 °C past
+ * where it was at the stop (above for heat, below for cool) and still moving that way; off is forced at most every 15
+ * minutes. Checked before the rules (the room guard stays quiet meanwhile). Does not record anything: wantedState does
+ * when it forces.
  * @param   {Memory}       memory
  * @param   {Observation}  observation
- * @param   {Settings}     settings
  * @param   {number}       now
  * @returns {boolean}
  */
-function missedStopDue(memory, observation, settings, now) {
+function missedStopDue(memory, observation, now) {
 	const stop = memory.lastStop
 
 	if (!stop || observation.reported.on || now - stop.time > MISSED_STOP_WINDOW_MILLISECONDS || now < stop.time) {
@@ -1090,12 +1104,10 @@ function missedStopDue(memory, observation, settings, now) {
 	}
 
 	const cooling = stop.mode === 'COOL'
-	const threshold = climateReactThresholds(stop.mode, observation.target, settings.thresholds).stop
-	const past = cooling ? threshold - observation.room : observation.room - threshold
-	const slope = recentSlope(memory, MISSED_STOP_SLOPE_MILLISECONDS, now)
+	const past = cooling ? stop.temperature - observation.room : observation.room - stop.temperature
 	const last = memory.lastForcedOff
 
-	if (past <= MISSED_STOP_PAST || !moving(slope, cooling ? 'down' : 'up')) {
+	if (past < MISSED_STOP_PAST - 1e-9 || !pushedByRun(memory, now)) {
 		return false
 	}
 
@@ -1289,7 +1301,7 @@ export function step(memory, observation, settings, now) {
 	}
 
 	const sustained = decision !== null && now - next.pending.since >= SUSTAIN_MILLISECONDS ? next.pending.decision : null
-	const missedStop = missedStopDue(next, observation, settings, now)
+	const missedStop = missedStopDue(next, observation, now)
 	const ruleForce = transition(next, observation, settings, ctx, estimate, decision, sustained, now, events)
 	const wanted = wantedState(next, observation, settings, ctx, ruleForce, missedStop, now, events)
 

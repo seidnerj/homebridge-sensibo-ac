@@ -986,7 +986,7 @@ test('the estimator forms an estimate 25 minutes into an AC-off stretch and AUTO
 	assert.ok(JSON.stringify(result.memory).length < 20000)
 })
 
-test('missed stop: within 20 minutes of a stop, the room 0.5 past the stop threshold and moving away forces off once', () => {
+test('missed stop: within 45 minutes of a stop, the room 0.3 past its value at the stop and moving away forces off', () => {
 	const room = ramp(24, -3, NOW)
 	const result = run(memoryWith({
 		phase: 'ARMED',
@@ -997,17 +997,19 @@ test('missed stop: within 20 minutes of a stop, the room 0.5 past the stop thres
 			startTemperature: 25.1,
 			forcedStart: false
 		}
-	}), NOW, NOW + 45 * MINUTE, time => {
+	}), NOW, NOW + 60 * MINUTE, time => {
 		return { room: room(time) }
 	}, settings)
 	const forced = result.history.filter(entry => {
 		return entry.wanted.force === 'off'
 	})
 
-	// COOL stops at 24: past 23.5, ten minutes in; the next chance is 15 minutes later, outside the 20 minute window
-	assert.equal(forced.length, 1, `forced ${forced.length}`)
-	assert.ok(room(forced[0].time) < 23.5)
-	assert.ok(forced[0].time - NOW <= 20 * MINUTE)
+	// The run stops at 24 (the first refresh); 23.7 or below and falling forces off, then every 15 minutes up to 45
+	assert.equal(forced.length, 3, `forced ${forced.length}`)
+	assert.ok(room(forced[0].time) <= 23.7 + 1e-9, `room ${room(forced[0].time)}`)
+	assert.ok(forced[0].time - NOW <= 10 * MINUTE)
+	assert.ok(forced[1].time - forced[0].time >= 15 * MINUTE)
+	assert.ok(forced[2].time - NOW <= 45 * MINUTE)
 
 	// A sun or cooking drift hours after a stop is not a missed stop
 	const later = run(memoryWith({
