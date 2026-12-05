@@ -1,18 +1,6 @@
-import { gateSwingFields } from '../sensibo/fanSwing.js'
-
-/**
- * The fan level sent instead of 'auto' while Climate React as auto runs AUTO: 'low' (quiet), else the lowest level that
- * is not auto; null when the mode has no other level
- * @param   {undefined|string[]}  fanLevels  the mode's fan levels, as Sensibo lists them (lowest first)
- * @returns {null|string}
- */
-export function quietFanLevel(fanLevels) {
-	const levels = (fanLevels ?? []).filter(level => {
-		return level !== 'auto'
-	})
-
-	return levels.includes('low') ? 'low' : levels[0] ?? null
-}
+import {
+	gateSwingFields, quietFanLevel
+} from '../sensibo/fanSwing.js'
 
 export function sensiboFormattedACState(device, state, brokenThermostat) {
 	device.log.easyDebug(`${device.name} -> sensiboFormattedACState start`)

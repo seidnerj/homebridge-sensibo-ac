@@ -197,6 +197,39 @@ export function fastFanLevel(fanLevels) {
 }
 
 /**
+ * The fan level sent instead of 'auto' while Climate React as auto runs AUTO: 'low' (quiet), else the lowest level that
+ * is not auto; null when the mode has no other level
+ * @param   {undefined|string[]}  fanLevels  the mode's fan levels, as Sensibo lists them (lowest first)
+ * @returns {null|string}
+ */
+export function quietFanLevel(fanLevels) {
+	const levels = (fanLevels ?? []).filter(level => {
+		return level !== 'auto'
+	})
+
+	return levels.includes('low') ? 'low' : levels[0] ?? null
+}
+
+/**
+ * AUTO's fan level for a run (autoFanSpeed): none with "manual" (the AC keeps the user's level), low with "quiet", and
+ * with "fast" high when the room is more than FAST_DISTANCE from the target at the run's start, else low
+ * @param   {'manual'|'quiet'|'fast'}  autoFanSpeed
+ * @param   {undefined|string[]}       fanLevels  the mode's fan levels, as Sensibo lists them (lowest first)
+ * @param   {number}                   room       the latest reading, °C (NaN when there is none)
+ * @param   {number}                   target
+ * @returns {null|string}              null: leave the fan as it is
+ */
+export function autoFanLevel(autoFanSpeed, fanLevels, room, target) {
+	if (!fanLevels || autoFanSpeed === 'manual') {
+		return null
+	}
+
+	const far = autoFanSpeed === 'fast' && Number.isFinite(room) && Math.abs(room - target) > FAST_DISTANCE
+
+	return far ? fastFanLevel(fanLevels) : quietFanLevel(fanLevels)
+}
+
+/**
  * Removes from a command, or a Climate React state, every swing field the AC does not take in that mode: a field for
  * an axis the config says the AC lacks, and a position not in its list. 3D swing values ('horizontal', 'both') ride on
  * `swing` and also need the horizontal louver.

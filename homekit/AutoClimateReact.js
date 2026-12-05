@@ -5,10 +5,10 @@ import {
 	climateReactThresholds, targetFromThresholds, thresholdSettings
 } from './climateReactThresholds.js'
 import {
-	quietFanLevel, sensiboFormattedACState, sensiboFormattedClimateReactState
+	sensiboFormattedACState, sensiboFormattedClimateReactState
 } from './StateHandler.js'
 import {
-	FAST_DISTANCE, autoSwingPosition, fastFanLevel
+	autoFanLevel, autoSwingPosition, quietFanLevel
 } from '../sensibo/fanSwing.js'
 import { isRefusal } from '../sensibo/SensiboAPI.js'
 
@@ -608,11 +608,8 @@ export default class AutoClimateReact {
 		let fanLevel = null
 		let swing = null
 
-		if (settings && fanSpeeds && settings.autoFanSpeed !== 'manual') {
-			const { room } = this.reading(Date.now())
-			const far = settings.autoFanSpeed === 'fast' && Number.isFinite(room) && Math.abs(room - this.state.target) > FAST_DISTANCE
-
-			fanLevel = far ? fastFanLevel(fanSpeeds) : quietFanLevel(fanSpeeds)
+		if (settings) {
+			fanLevel = autoFanLevel(settings.autoFanSpeed, fanSpeeds, this.reading(Date.now()).room, this.state.target)
 		}
 
 		if (settings?.autoSwing) {

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import * as hap from 'hap-nodejs'
 import AutoClimateReact from '../homekit/AutoClimateReact.js'
 import {
-	autoSwingPosition, fastFanLevel, gateSwingFields, homeKitSwing, parseFanSwing, resolveFanSwing
+	autoFanLevel, autoSwingPosition, fastFanLevel, gateSwingFields, homeKitSwing, parseFanSwing, quietFanLevel, resolveFanSwing
 } from '../sensibo/fanSwing.js'
 import {
 	acDevice, callsTo, homeKitSet, makeAirConditioner, pressMode, settle
@@ -295,6 +295,25 @@ describe('fan and swing settings', () => {
 		assert.equal(fastFanLevel(['low', 'medium', 'high', 'strong', 'auto']), 'high')
 		assert.equal(fastFanLevel(['low', 'medium', 'auto']), 'medium')
 		assert.equal(fastFanLevel(['auto']), null)
+	})
+
+	test('the quiet fan is low, else the lowest level that is not auto', () => {
+		assert.equal(quietFanLevel(['quiet', 'low', 'medium', 'high', 'auto']), 'low')
+		assert.equal(quietFanLevel(['auto', 'medium', 'high']), 'medium')
+		assert.equal(quietFanLevel(['auto']), null)
+		assert.equal(quietFanLevel(undefined), null)
+	})
+
+	test('AUTO\'s fan level: none with manual, low with quiet, high with fast only past 2 °C from the target', () => {
+		const levels = ['low', 'medium', 'high', 'auto']
+
+		assert.equal(autoFanLevel('manual', levels, 18, 25), null)
+		assert.equal(autoFanLevel('quiet', levels, 18, 25), 'low')
+		assert.equal(autoFanLevel('fast', levels, 22.9, 25), 'high')
+		assert.equal(autoFanLevel('fast', levels, 27.1, 25), 'high')
+		assert.equal(autoFanLevel('fast', levels, 23, 25), 'low')
+		assert.equal(autoFanLevel('fast', levels, NaN, 25), 'low')
+		assert.equal(autoFanLevel('quiet', undefined, 18, 25), null)
 	})
 
 	test('the gate drops a field for a missing louver and a position not listed; 3D swing needs the horizontal louver', () => {
