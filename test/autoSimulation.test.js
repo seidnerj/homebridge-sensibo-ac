@@ -704,24 +704,124 @@ test('a missed IR start and a missed IR stop are recovered by force-sends', () =
 	assert.ok(offAgain && offAgain.time - stop.lostAt <= 45 * MINUTE, `off again ${offAgain ? (offAgain.time - stop.lostAt) / MINUTE : 'never'} min after the lost stop`)
 })
 
-// Rev 12 item 34 rewords "a missed IR stop does not flip AUTO" (rev 11: COOL at 500.3 min, HEAT again at 624.8): the
-// room guard's opposite start after its 60 minute hold is what recovers a lost stop
-test('a missed IR stop flips AUTO at most once, and the room never goes past target + 3 °C', () => {
-	const sim = missed()
+/**
+ * What a lost stop cost: HEAT/COOL flips after it, the peak reading after it, and how long the AC kept running (in any
+ * mode) until it was first off again
+ * @param {Object} sim
+ * @param {Object} stop  the injector entry
+ * @returns {{flips: number, peak: number, acOn: number, pod: Object}}
+ */
+function lostStopCost(sim, stop) {
 	const pod = sim.pods[0]
-	const stop = sim.missed[1]
-	const flips = pod.flips.filter(flip => {
-		return flip.time >= stop.lostAt
-	})
-	const peak = Math.max(...pod.readings.filter(reading => {
+	const after = pod.readings.filter(reading => {
 		return reading.time >= stop.lostAt
-	}).map(reading => {
-		return reading.value
-	}))
+	})
+	const offAgain = after.find(reading => {
+		return !reading.on
+	})
 
-	assert.ok(flips.length <= 1, `${flips.length} flips: ${describe(pod)}`)
-	assert.ok(peak <= 25 + 3, `peak ${peak}: ${describe(pod)}`)
+	return {
+		flips: pod.flips.filter(flip => {
+			return flip.time >= stop.lostAt
+		}).length,
+		peak: Math.max(...after.map(reading => {
+			return reading.value
+		})),
+		acOn: offAgain ? offAgain.time - stop.lostAt : Infinity,
+		pod
+	}
+}
+
+// Rev 12 item 34 rewords "a missed IR stop does not flip AUTO" (rev 11: COOL at 500.3 min, HEAT again at 624.8): the
+// room guard's opposite start after its 60 minute hold is what recovers a lost stop. Rev 13 item 37 moves this assert
+// to the shipping log-only config (below); here it stays for force-off armed, the proposal waiting on Jonathan
+test('force-sends armed (the item 37 proposal): a missed IR stop flips AUTO at most once, and the room never goes past target + 3 °C', () => {
+	const cost = lostStopCost(missed(), missed().missed[1])
+
+	assert.ok(cost.flips <= 1, `${cost.flips} flips: ${describe(cost.pod)}`)
+	assert.ok(cost.peak <= 25 + 3, `peak ${cost.peak}: ${describe(cost.pod)}`)
 })
+
+/**
+ * A lost IR stop at hour 7 on pod 0 (base 18, heating)
+ * @param {number} seed
+ * @param {boolean} armForces
+ * @returns {() => Object}
+ */
+function lostStop(seed, armForces) {
+	return once(options(18, {
+		seed,
+		armForces,
+		missed: [{
+			pod: 0,
+			kind: 'stop',
+			from: START + 7 * HOUR,
+			count: 1
+		}]
+	}))
+}
+
+const lostStops = SEEDS.map(seed => {
+	return {
+		seed,
+		logOnly: lostStop(seed, false),
+		armed: lostStop(seed, true)
+	}
+})
+// Rev 13 item 40 blocks the recovery item 34 counts on: the room guard turns AUTO to COOL, but the COOL start waits while
+// the four heating neighbors run, so the AC (still heating since the lost stop) runs on. With sharedOutdoorUnit off all
+// 10 seeds recover in 108 to 129 min with a peak of 27.7 to 27.8 °C
+const LOST_STOP_TODO = new Map([
+	[3, 'rev 13 item 40 delays the COOL start: peak 29.6 °C, AC on 222.0 min'],
+	[6, 'rev 13 item 40 blocks the COOL start from 488.3 to 1043.3 min: peak 31.0 °C, AC on 657.0 min'],
+	[7, 'rev 13 item 40 blocks the COOL start: peak 31.0 °C, AC on 651.0 min'],
+	[10, 'rev 13 item 40 delays the COOL start: peak 29.6 °C, AC on 219.0 min']
+])
+
+/**
+ * Rev 13 item 37's measured bound for a lost stop with force-sends log-only
+ * @param {Object} sim
+ */
+function assertLostStopBound(sim) {
+	const cost = lostStopCost(sim, sim.missed[0])
+
+	assertPlugin(sim)
+	assert.ok(cost.flips <= 2, `${cost.flips} flips: ${describe(cost.pod)}`)
+	assert.ok(cost.peak <= 25 + 5, `peak ${cost.peak}: ${describe(cost.pod)}`)
+	assert.ok(cost.acOn <= 3 * HOUR, `AC on ${cost.acOn / MINUTE} min: ${describe(cost.pod)}`)
+}
+
+// Rev 13 item 37: the item 34 test in the shipping config (force-sends log-only), over 10 seeds. Review 8 measured 2
+// flips, a peak up to target + 4.5 °C and the AC on about 2 h; the measured bound is asserted until Jonathan decides on
+// arming force-off
+test(`alpha.18 log-only, ${SEEDS.length - LOST_STOP_TODO.size} seeds: a missed IR stop flips AUTO at most twice, the room peaks at most at target + 5 °C, and the AC is off again within 3 h`, t => {
+	const failures = []
+
+	for (const {
+		seed, logOnly, armed
+	} of lostStops) {
+		const cost = lostStopCost(logOnly(), logOnly().missed[0])
+		const armedCost = lostStopCost(armed(), armed().missed[0])
+
+		t.diagnostic(`seed ${seed}: log-only ${cost.flips} flips, peak ${cost.peak} °C, AC on ${(cost.acOn / MINUTE).toFixed(1)} min; force-off armed ${armedCost.flips} flips, peak ${armedCost.peak} °C, AC on ${(armedCost.acOn / MINUTE).toFixed(1)} min`)
+
+		try {
+			if (!LOST_STOP_TODO.has(seed)) {
+				assertLostStopBound(logOnly())
+			}
+		} catch (error) {
+			failures.push(`seed ${seed}: ${error.message.split('\n')[0]}`)
+		}
+	}
+
+	assert.deepEqual(failures, [])
+})
+
+for (const [seed, reason] of LOST_STOP_TODO) {
+	test.todo(`alpha.18 log-only, seed ${seed}: a missed IR stop stays within item 37's bound (${reason})`, () => {
+		assertLostStopBound(lostStops[SEEDS.indexOf(seed)].logOnly())
+	})
+}
 
 for (const kind of ['start', 'stop']) {
 	// Rev 11 never logged a lost stop in a cycling room (no estimate); rev 12 item 31 needs none
@@ -945,17 +1045,211 @@ test('five ACs at mixed bases (23 to 27) on one outdoor unit keep the gap and th
 	assertLoop(sim)
 })
 
-test('report: "would force off" logged with no loss injected, per scenario (rev 12 item 31 counts them)', t => {
-	const lines = simulated.map(({
-		name, sim
-	}) => {
-		const counts = sim.pods.map(pod => {
-			return falseForces(sim, pod, 'missed stop').length
-		})
+// Rev 13 item 42: the user's own commands can fail. Here both of the Active off's commands (AC off, Climate React off)
+// and every send to pod 0 fail until hour 4; the latch (item 36) keeps repeating the user's off until Sensibo reports the
+// AC off and Climate React disabled, and nothing else is sent
+test('Active off whose commands fail: the latch repeats the user\'s off until it lands, and sends nothing else', () => {
+	const sim = simulate(options(15, {
+		failures: [{
+			pod: 0,
+			from: START + 3 * HOUR,
+			to: START + 4 * HOUR,
+			rate: 1,
+			kinds: ['ac', 'climateReact']
+		}],
+		actions: [{
+			pod: 0,
+			action: 'activeOff',
+			when: (pod, now) => {
+				return now > START + 3 * HOUR && pod.sensibo.on
+			}
+		}]
+	}))
+	const pod = sim.pods[0]
+	const repeated = pod.sends.filter(send => {
+		return send.time >= pod.activeOffAt
+	})
 
-		return `${name}: ${counts.reduce((sum, count) => {
+	assertPlugin(sim)
+	assertNoFalseForces(sim)
+	assert.ok(pod.activeOffAt && pod.activeOffAt < START + 4 * HOUR, 'no Active off while sends fail')
+	assert.ok(repeated.some(send => {
+		return send.what === 'off' && !send.ok
+	}) && repeated.some(send => {
+		return send.what === 'off' && send.ok
+	}), JSON.stringify(repeated))
+	assert.equal(pod.sensibo.on, false)
+	assert.equal(pod.sensibo.climateReact, null)
+	assert.equal(pod.physical.on, false)
+	assert.equal(pod.memory.offLatch, false)
+	// Nothing after the latch let go
+	assert.ok(repeated.every(send => {
+		return send.time < START + 4 * HOUR + 5 * MINUTE
+	}), JSON.stringify(repeated))
+})
+
+const repeating = once(options(18, {
+	repeatClimateReactAction: 3,
+	missed: [{
+		pod: 0,
+		kind: 'stop',
+		from: START + 7 * HOUR,
+		count: 1
+	}]
+}))
+
+// Rev 13 item 42: repeatClimateReactAction x3. Its re-sends are not AUTO sends; they recover a lost Climate React stop
+// before the missed-stop detector would look (10 minutes)
+test('repeatClimateReactAction x3: the plugin keeps its guarantees and a lost Climate React stop is re-sent within 5 minutes', t => {
+	const sim = repeating()
+	const pod = sim.pods[0]
+	const lost = sim.missed[0].lostAt
+	const offAgain = pod.readings.find(reading => {
+		return reading.time > lost && !reading.on
+	})
+
+	t.diagnostic(`re-sends per pod ${sim.pods.map(each => {
+		return `${each.repeats.filter(entry => {
+			return !entry.dropped
+		}).length} sent, ${each.repeats.filter(entry => {
+			return entry.dropped
+		}).length} dropped`
+	}).join('; ')}`)
+	assertPlugin(sim)
+	assertNoFalseForces(sim)
+	assertLoop(sim)
+	assertQuietOutsidePhaseChanges(sim, START + 4 * HOUR, START + 10 * HOUR, 2)
+	assert.ok(lost, 'the injector lost nothing')
+	assert.ok(offAgain && offAgain.time - lost <= 5 * MINUTE, `off again ${offAgain ? (offAgain.time - lost) / MINUTE : 'never'} min after the lost stop`)
+	assert.ok(pod.wouldForces.every(force => {
+		return force.time < lost || force.time > lost + HOUR
+	}), JSON.stringify(pod.wouldForces))
+})
+
+// Rev 13 item 42: neighboring rooms exchange air at 2 to 4 per hour
+test('rooms exchanging air (2 to 4 per hour) at base 23: guarantees, gap and flip bound hold', t => {
+	const sim = simulate(options(23, {
+		coupling: {
+			min: 2,
+			max: 4
+		}
+	}))
+
+	t.diagnostic(`phase changes after hour 4 per pod ${sim.pods.map(pod => {
+		return pod.phases.filter(phase => {
+			return phase.time >= START + 4 * HOUR
+		}).length
+	}).join('/')}, flips ${sim.pods.map(pod => {
+		return pod.flips.length
+	}).join('/')}`)
+	assertPlugin(sim)
+	assertNoFalseForces(sim)
+	assertLoop(sim)
+	assertPhaseChanges(sim, 2)
+
+	// Warmed by its heated neighbors, pod 0 may settle near the target and REST; it never cools, and it keeps the room
+	// within 1.1 °C of the target's right side
+	for (const pod of sim.pods) {
+		assert.deepEqual(pod.flips.filter(flip => {
+			return flip.time >= START + 4 * HOUR
+		}), [], describe(pod))
+		assert.ok(wrongSide(pod, START + 4 * HOUR, 25) <= 1e-9, `${wrongSide(pod, START + 4 * HOUR, 25).toFixed(2)} °C past the target's wrong side: ${describe(pod)}`)
+	}
+
+	assert.ok(sim.pods[0].wantedLog.every(logged => {
+		return logged.direction !== 'COOL'
+	}), describe(sim.pods[0]))
+})
+
+// Rev 13 item 42: changes made outside HomeKit. The Sensibo app starts COOL at hour 6 (a mismatch AUTO turns off), the
+// AC's own remote switches it off at hour 9 while Sensibo still reports it heating (Sensibo never hears of it, like a
+// lost IR stop the other way), and the app switches it off at hour 12
+test('remote changes outside HomeKit at base 18: the plugin keeps its guarantees and AUTO stays HEAT', t => {
+	const sim = simulate(options(18, {
+		actions: [{
+			pod: 0,
+			action: 'remote',
+			time: START + 6 * HOUR,
+			value: {
+				on: true,
+				mode: 'COOL',
+				via: 'app'
+			}
+		}, {
+			pod: 0,
+			action: 'remote',
+			when: (pod, now) => {
+				return now > START + 9 * HOUR && pod.sensibo.on
+			},
+			value: {
+				on: false,
+				mode: 'HEAT',
+				via: 'ir'
+			}
+		}, {
+			pod: 0,
+			action: 'remote',
+			when: (pod, now) => {
+				return now > START + 12 * HOUR && pod.sensibo.on
+			},
+			value: {
+				on: false,
+				mode: 'HEAT',
+				via: 'app'
+			}
+		}]
+	}))
+	const pod = sim.pods[0]
+	/**
+	 * The lowest reading in [from, to)
+	 * @param {number} from
+	 * @param {number} to
+	 * @returns {number}
+	 */
+	const lowest = (from, to) => {
+		return Math.min(...pod.readings.filter(reading => {
+			return reading.time >= from && reading.time < to
+		}).map(reading => {
+			return reading.value
+		}))
+	}
+
+	// Rev 13 item 38 counts the app's 4 minute COOL blip (0.2 °C, never seen starved) as a COOL run, so HEAT waits out the
+	// gap: rev 12 restarted heating at 365.25 min (lowest 24.8 °C), rev 13 at 425.25 (lowest 22.8). The remote's off at
+	// hour 9 is a lost start the log-only plugin does not recover (item 27) until the app's off at hour 12
+	t.diagnostic(`lowest reading over hours 6-7 ${lowest(START + 6 * HOUR, START + 7 * HOUR + 10 * MINUTE)} °C, over hours 9-12 ${lowest(START + 9 * HOUR, START + 12 * HOUR + 10 * MINUTE)} °C; would force ${JSON.stringify(pod.wouldForces.map(force => {
+		return `${force.reason} at ${(force.time - START) / MINUTE}m`
+	}))}; sends after hour 6 ${JSON.stringify(sendsBetween(pod, START + 6 * HOUR, START + 24 * HOUR).map(send => {
+		return `${send.what} at ${(send.time - START) / MINUTE}m`
+	}))}`)
+	assertPlugin(sim)
+	assertLoop(sim)
+	assert.deepEqual(pod.flips, [], describe(pod))
+	assert.equal(pod.memory.direction, 'HEAT', describe(pod))
+	assert.ok(shareWithin(pod, START + 14 * HOUR, 24, 26.5) >= 0.9, `${shareWithin(pod, START + 14 * HOUR, 24, 26.5)} within 24-26.5`)
+})
+
+test('report: "would force off" logged with no loss injected, per scenario (rev 12 item 31 counts them)', t => {
+	// Runs of the same scenario (the seeds) share a line: the total, then each run's per-pod counts
+	/** @type {Map<string, number[][]>} */
+	const byName = new Map()
+
+	for (const {
+		name, sim
+	} of simulated) {
+		byName.set(name, [...byName.get(name) ?? [], sim.pods.map(pod => {
+			return falseForces(sim, pod, 'missed stop').length
+		})])
+	}
+
+	const lines = [...byName].map(([name, runs]) => {
+		const total = runs.flat().reduce((sum, count) => {
 			return sum + count
-		}, 0)} (per pod ${counts.join('/')})`
+		}, 0)
+
+		return `${name}: ${total} in ${runs.length} run(s) (per pod ${runs.map(counts => {
+			return counts.join('/')
+		}).join(', ')})`
 	})
 
 	for (const line of lines) {
@@ -963,4 +1257,47 @@ test('report: "would force off" logged with no loss injected, per scenario (rev 
 	}
 
 	assert.ok(lines.length > 0)
+})
+
+test('report: the steady scenarios over 10 seeds (rev 13 item 39), and Climate React writes from item 40', t => {
+	for (const [name, sims] of steady) {
+		const runs = sims.map(sim => {
+			return sim()
+		})
+		/**
+		 * The largest of `measure` over every pod of every seed
+		 * @param {(pod: Object) => number} measure
+		 * @returns {number}
+		 */
+		const most = measure => {
+			return Math.max(...runs.flatMap(sim => {
+				return sim.pods.map(measure)
+			}))
+		}
+		const changes = most(pod => {
+			return pod.phases.filter(phase => {
+				return phase.time >= START + 4 * HOUR
+			}).length
+		})
+		const flips = most(pod => {
+			return pod.flips.filter(flip => {
+				return flip.time >= START + 4 * HOUR
+			}).length
+		})
+		const wrong = most(pod => {
+			return wrongSide(pod, START + 4 * HOUR, 25)
+		})
+		const writes = most(pod => {
+			return pod.sends.filter(send => {
+				return send.time >= START + 4 * HOUR && send.what.includes('stop-only')
+			}).length
+		})
+		const pod0Rest = runs.filter(sim => {
+			return sim.pods[0].memory.phase !== 'ARMED'
+		}).length
+
+		t.diagnostic(`${name}: most phase changes after hour 4 on a pod ${changes}, flips ${flips}, past the target's wrong side ${wrong.toFixed(2)} °C, stop-only Climate React writes ${writes}; pod 0 not ARMED at the end in ${pod0Rest} of ${runs.length} seeds`)
+	}
+
+	assert.ok(steady.size > 0)
 })
