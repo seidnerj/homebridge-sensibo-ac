@@ -8,13 +8,14 @@
  * rest is covered pairwise (every pair of setting values in some cell) with sampled seeds. Every cell checks the
  * family's existing bound; a bound a cell misses is a todo with its numbers (MATRIX_TODO), never a looser bound. The
  * full table goes out as diagnostics, with the cases the parked features target (short-term run, outdoor model).
+ * MG, X, F2 and F4 also run the house's own rooms (HOUSE_ROOMS).
  */
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { climateReactThresholds } from '../homekit/climateReactThresholds.js'
 import {
-	HOUR, prng, simulate, START
+	HOUR, HOUSE_ROOMS, prng, simulate, START
 } from './autoSimulator.js'
 import {
 	assertForcedOffBound, assertLoop, assertNoFalseForces, assertPlugin, lostStopCost, quantile, shareWithin, throttledFor
@@ -309,9 +310,49 @@ function guard(failures, where, check) {
  * @property {string} note        the family's own numbers
  */
 
+// The house's own rooms (autoSimulator.js HOUSE_ROOMS, fitted to its Eve history: time constants 0.6-2.6 h, where the
+// abstract rooms' 5-20 h walls settle in 6-25 h). MG, X, F2 and F4 run them beside the abstract rooms
+const HOUSE = 'house'
+// MG, X and F2's rooms: abstract walls 5 and 12 h, and the house
+const ROOM_SETS = [5, 12, HOUSE]
+
+/**
+ * Simulation options for a family's rooms: abstract walls of that many hours, or the house
+ * @param {number|string} walls
+ * @returns {{wallHours: number, rooms: null|import('./autoSimulator.js').Room[]}}
+ */
+function roomOptions(walls) {
+	return walls === HOUSE
+		? {
+				wallHours: 2,
+				rooms: HOUSE_ROOMS
+			}
+		: {
+				wallHours: Number(walls),
+				rooms: null
+			}
+}
+
+/**
+ * A number for a family's rooms, for its seeded draws (the abstract rooms keep their wall time)
+ * @param {number|string} walls
+ * @returns {number}
+ */
+function roomKey(walls) {
+	return walls === HOUSE ? 1 : Number(walls)
+}
+
+/**
+ * @param {number|string} walls
+ * @returns {string}
+ */
+function roomLabel(walls) {
+	return walls === HOUSE ? HOUSE : `walls ${walls}`
+}
+
 // F4 is the costliest family (30 changes of 34 h each): the matrix runs the binding wall times and 2 seeds per change
-// in full cells (autoSimulation.test.js runs walls 2-20 h at 3 seeds)
-const F4_WALLS = [5, 12, 20]
+// in full cells (autoSimulation.test.js runs walls 2-20 h at 3 seeds), and the house
+const F4_WALLS = [5, 12, 20, HOUSE]
 const F4_FULL_SEEDS = 2
 /** @type {{name: string, wrong: boolean, run: (cell: Object) => FamilyResult}[]} */
 const FAMILIES = [{
@@ -441,8 +482,8 @@ const FAMILIES = [{
 		const tally = emptyTally()
 		const failures = []
 		const on = START + 7 * HOUR
-		const morning = (seed, wallHours, heatOnly) => {
-			const random = prng(seed * 31 + wallHours)
+		const morning = (seed, walls, heatOnly) => {
+			const random = prng(seed * 31 + roomKey(walls))
 			const bases = [0, 1, 2, 3, 4].map(() => {
 				return Math.round((21.5 + 0.5 * random()) * 10) / 10
 			})
@@ -458,7 +499,7 @@ const FAMILIES = [{
 			return simulate(cellOptions(cell, bases[0], {
 				bases,
 				target: 23,
-				wallHours,
+				...roomOptions(walls),
 				seed,
 				failures: heatOnly ? [] : throttledFor(24),
 				pulses,
@@ -487,12 +528,12 @@ const FAMILIES = [{
 		let needless = 0
 
 		for (const seed of seedsFor(cell, [11, 12, 13, 14, 15], 2)) {
-			for (const wallHours of [5, 12]) {
-				const sim = morning(seed, wallHours, false)
-				const twin = morning(seed, wallHours, true)
+			for (const walls of ROOM_SETS) {
+				const sim = morning(seed, walls, false)
+				const twin = morning(seed, walls, true)
 				let wrong = 0
 
-				guard(failures, `MG seed ${seed} walls ${wallHours}`, () => {
+				guard(failures, `MG seed ${seed} ${roomLabel(walls)}`, () => {
 					assertPlugin(sim)
 				})
 
@@ -546,9 +587,9 @@ const FAMILIES = [{
 		let stuck = 0
 		let pods = 0
 
-		for (const wallHours of [5, 12]) {
+		for (const walls of ROOM_SETS) {
 			for (const [mode, low, high, from, to] of [['COOL', 22.5, 24, 25, 21], ['HEAT', 23.5, 25, 22, 26]]) {
-				const random = prng(wallHours * 23 + cell.restartDrift * 7 + (mode === 'COOL' ? 1 : 2))
+				const random = prng(roomKey(walls) * 23 + cell.restartDrift * 7 + (mode === 'COOL' ? 1 : 2))
 				const runs = cell.full ? 5 : 2
 
 				for (let run = 0; run < runs; run++) {
@@ -558,7 +599,7 @@ const FAMILIES = [{
 					const sim = simulate(cellOptions(cell, bases[0], {
 						bases,
 						target: from,
-						wallHours,
+						...roomOptions(walls),
 						seed: SEEDS[run % SEEDS.length],
 						hours: 32,
 						failures: throttledFor(32),
@@ -574,7 +615,7 @@ const FAMILIES = [{
 					const { start: line } = climateReactThresholds(mode, to, sim.settings.thresholds)
 
 					count(tally, sim, 32, startsOtherThan(sim, mode, change))
-					guard(failures, `X walls ${wallHours} ${from}->${to} run ${run}`, () => {
+					guard(failures, `X ${roomLabel(walls)} ${from}->${to} run ${run}`, () => {
 						assertPlugin(sim)
 					})
 
@@ -623,8 +664,8 @@ const FAMILIES = [{
 		const failures = []
 		const notes = []
 
-		for (const wallHours of [5, 12]) {
-			const random = prng(wallHours * 17 + cell.restartDrift * 5 + 3)
+		for (const walls of ROOM_SETS) {
+			const random = prng(roomKey(walls) * 17 + cell.restartDrift * 5 + 3)
 			const peaks = []
 
 			for (let run = 0; run < (cell.full ? 10 : 3); run++) {
@@ -634,7 +675,7 @@ const FAMILIES = [{
 				const sim = simulate(cellOptions(cell, bases[0], {
 					bases,
 					target: 23,
-					wallHours,
+					...roomOptions(walls),
 					seed: SEEDS[run % SEEDS.length],
 					hours: 18,
 					failures: throttledFor(18),
@@ -649,7 +690,7 @@ const FAMILIES = [{
 				}))
 
 				count(tally, sim, 18, 0)
-				guard(failures, `F2 walls ${wallHours} run ${run}`, () => {
+				guard(failures, `F2 ${roomLabel(walls)} run ${run}`, () => {
 					assertPlugin(sim)
 				})
 
@@ -664,10 +705,10 @@ const FAMILIES = [{
 
 			const p90 = quantile(peaks, 0.9)
 
-			notes.push(`walls ${wallHours} p90 ${p90.toFixed(2)} °C`)
+			notes.push(`${roomLabel(walls)} p90 ${p90.toFixed(2)} °C`)
 
 			if (p90 > 2.5 + 1e-9) {
-				failures.push(`F2 walls ${wallHours}: p90 peak past the target ${p90.toFixed(2)} °C over ${peaks.length} pods`)
+				failures.push(`F2 ${roomLabel(walls)}: p90 peak past the target ${p90.toFixed(2)} °C over ${peaks.length} pods`)
 			}
 		}
 
@@ -691,7 +732,7 @@ const FAMILIES = [{
 		let pods = 0
 		let index = 0
 
-		for (const wallHours of F4_WALLS) {
+		for (const walls of F4_WALLS) {
 			for (const [mode, from, to] of [['HEAT', 25, 21], ['HEAT', 25, 22], ['HEAT', 25, 23], ['COOL', 22, 24], ['COOL', 22, 25], ['COOL', 22, 27]]) {
 				const count55 = cell.full ? F4_FULL_SEEDS : 1
 				const seeds = Array.from({ length: count55 }, (_, k) => {
@@ -704,7 +745,7 @@ const FAMILIES = [{
 				for (const seed of seeds) {
 					const sim = simulate(cellOptions(cell, mode === 'HEAT' ? 17 : 30, {
 						target: from,
-						wallHours,
+						...roomOptions(walls),
 						seed,
 						hours: 34,
 						actions: [0, 1, 2, 3, 4].map(pod => {
@@ -723,7 +764,7 @@ const FAMILIES = [{
 					}).length
 
 					count(tally, sim, 34, startsOtherThan(sim, mode, change))
-					guard(failures, `F4 walls ${wallHours} ${from}->${to} seed ${seed}`, () => {
+					guard(failures, `F4 ${roomLabel(walls)} ${from}->${to} seed ${seed}`, () => {
 						assertPlugin(sim)
 					})
 					cellWrong += wrong
@@ -733,7 +774,7 @@ const FAMILIES = [{
 				wrongPods += cellWrong
 
 				if (cellWrong > seeds.length * 5 / 100) {
-					failures.push(`F4 walls ${wallHours} ${from}->${to}: ${cellWrong} of ${seeds.length * 5} pods started the other mode`)
+					failures.push(`F4 ${roomLabel(walls)} ${from}->${to}: ${cellWrong} of ${seeds.length * 5} pods started the other mode`)
 				}
 			}
 		}
@@ -812,37 +853,37 @@ const MATRIX_TODO = new Map([
 	['manual low, drift 0, overshoot 1, shared off, force-off armed/LS', 'no stop was lost in 10 of 10 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1332 min a pod-day'],
 	['quiet, drift 0, overshoot 1, shared off, force-off armed/LS', 'no stop was lost in 10 of 10 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1332 min a pod-day'],
 	['quiet, drift 0, overshoot 2, shared off, force-off log-only/LS', 'no stop was lost in 3 of 3 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1389 min a pod-day'],
-	['manual high, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 12: p90 peak past the target 2.86 °C over 50 pods'],
+	['manual high, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 12: p90 peak past the target 2.86 °C over 50 pods; house: p90 peak past the target 2.78 °C over 50 pods'],
 	['manual high, drift 1, overshoot 1, shared off, force-off armed/S', 'under 90% of pod 0 in band: base 27 walls 5: 1 runs with 0.89-0.89 of pod 0 in band'],
 	['manual low, drift 1, overshoot 2, shared on, force-off log-only/W', '4 COOL starts with sharedOutdoorUnit, over 10% of 4 without'],
 	['manual low, drift 1, overshoot 2, shared on, force-off log-only/S', 'under 90% of pod 0 in band: base 18 walls 5: 3 runs with 0.88-0.89 of pod 0 in band'],
-	['manual low, drift 1, overshoot 2, shared on, force-off log-only/X', '4 of 40 pods stuck past the right mode\'s start line'],
-	['manual low, drift 1, overshoot 2, shared on, force-off log-only/F2', 'walls 5: p90 peak past the target 3.59 °C over 15 pods'],
-	['quiet, drift 1, overshoot 1, shared on, force-off armed/X', '3 of 40 pods stuck past the right mode\'s start line'],
+	['manual low, drift 1, overshoot 2, shared on, force-off log-only/X', '6 of 60 pods (walls 5/12: 4 of 40, house: 2 of 20) stuck past the right mode\'s start line'],
+	['manual low, drift 1, overshoot 2, shared on, force-off log-only/F2', 'walls 5: p90 peak past the target 3.59 °C over 15 pods; house: p90 peak past the target 2.56 °C over 15 pods'],
+	['quiet, drift 1, overshoot 1, shared on, force-off armed/X', '5 of 60 pods (walls 5/12: 3 of 40, house: 2 of 20) stuck past the right mode\'s start line'],
 	['manual low, drift 0, overshoot 1, shared off, force-off armed/S', 'base 18 walls 2 seed 7: would force start with no loss injected: pod 3 base 19: 3.0m ARMED(HEAT) (user, room rule)'],
-	['manual low, drift 0, overshoot 1, shared off, force-off armed/MG', '6 of 50 pod-days with a COOL start the HEAT-only twin did not need'],
-	['manual low, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.53 °C over 50 pods; walls 12: p90 peak past the target 2.70 °C over 50 pods'],
+	['manual low, drift 0, overshoot 1, shared off, force-off armed/MG', '11 of 75 pod-days with a COOL start the HEAT-only twin did not need (walls 5/12: 6 of 50, house: 5 of 25)'],
+	['manual low, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.53 °C over 50 pods; walls 12: p90 peak past the target 2.70 °C over 50 pods; house: p90 peak past the target 2.71 °C over 50 pods'],
 	['manual high, drift 0, overshoot 2, shared off, force-off armed/S', 'under 90% of pod 0 in band: base 18 walls 2: 10 runs with 0.73-0.76 of pod 0 in band, base 18 walls 5: 10 runs with 0.87-0.89 of pod 0 in band, base 27 walls 2: 10 runs with 0.88-0.90 of pod 0 in band'],
-	['manual high, drift 0, overshoot 2, shared off, force-off armed/X', '3 of 100 pods stuck past the right mode\'s start line'],
-	['manual high, drift 0, overshoot 2, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.74 °C over 50 pods; walls 12: p90 peak past the target 3.62 °C over 50 pods'],
+	['manual high, drift 0, overshoot 2, shared off, force-off armed/X', '3 of 150 pods (walls 5/12: 3 of 100, house: 0 of 50) stuck past the right mode\'s start line'],
+	['manual high, drift 0, overshoot 2, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.74 °C over 50 pods; walls 12: p90 peak past the target 3.62 °C over 50 pods; house: p90 peak past the target 3.13 °C over 50 pods'],
 	['fast, drift 0, overshoot 2, shared on, force-off armed/W', '5 COOL starts with sharedOutdoorUnit, over 10% of 4 without'],
 	['fast, drift 0, overshoot 2, shared on, force-off armed/S', 'under 90% of pod 0 in band: base 18 walls 2: 3 runs with 0.73-0.76 of pod 0 in band, base 18 walls 5: 3 runs with 0.88-0.89 of pod 0 in band, base 27 walls 2: 3 runs with 0.83-0.84 of pod 0 in band, base 27 walls 5: 2 runs with 0.88-0.89 of pod 0 in band'],
-	['fast, drift 0, overshoot 2, shared on, force-off armed/X', '6 of 40 pods stuck past the right mode\'s start line'],
-	['fast, drift 0, overshoot 2, shared on, force-off armed/F2', 'walls 5: p90 peak past the target 2.76 °C over 15 pods; walls 12: p90 peak past the target 3.27 °C over 15 pods'],
+	['fast, drift 0, overshoot 2, shared on, force-off armed/X', '10 of 60 pods (walls 5/12: 6 of 40, house: 4 of 20) stuck past the right mode\'s start line'],
+	['fast, drift 0, overshoot 2, shared on, force-off armed/F2', 'walls 5: p90 peak past the target 2.76 °C over 15 pods; walls 12: p90 peak past the target 3.27 °C over 15 pods; house: p90 peak past the target 3.23 °C over 15 pods'],
 	['quiet, drift 0, overshoot 1, shared off, force-off armed/S', 'base 18 walls 2 seed 7: would force start with no loss injected: pod 3 base 19: 3.0m ARMED(HEAT) (user, room rule)'],
-	['quiet, drift 0, overshoot 1, shared off, force-off armed/MG', '6 of 50 pod-days with a COOL start the HEAT-only twin did not need'],
-	['quiet, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.53 °C over 50 pods; walls 12: p90 peak past the target 2.70 °C over 50 pods'],
-	['manual high, drift 0, overshoot 1, shared on, force-off armed/F2', 'walls 12: p90 peak past the target 2.90 °C over 50 pods'],
+	['quiet, drift 0, overshoot 1, shared off, force-off armed/MG', '11 of 75 pod-days with a COOL start the HEAT-only twin did not need (walls 5/12: 6 of 50, house: 5 of 25)'],
+	['quiet, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.53 °C over 50 pods; walls 12: p90 peak past the target 2.70 °C over 50 pods; house: p90 peak past the target 2.71 °C over 50 pods'],
+	['manual high, drift 0, overshoot 1, shared on, force-off armed/F2', 'walls 12: p90 peak past the target 2.90 °C over 50 pods; house: p90 peak past the target 2.79 °C over 50 pods'],
 	['manual high, drift 1, overshoot 2, shared off, force-off armed/S', 'under 90% of pod 0 in band: base 18 walls 2: 3 runs with 0.82-0.84 of pod 0 in band'],
 	['fast, drift 1, overshoot 1, shared off, force-off log-only/S', 'under 90% of pod 0 in band: base 27 walls 5: 1 runs with 0.88-0.88 of pod 0 in band'],
-	['fast, drift 0, overshoot 1, shared off, force-off armed/MG', '6 of 50 pod-days with a COOL start the HEAT-only twin did not need'],
-	['fast, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.54 °C over 50 pods; walls 12: p90 peak past the target 2.80 °C over 50 pods'],
-	['manual high, drift 0, overshoot 1, shared off, force-off log-only/F2', 'walls 12: p90 peak past the target 2.86 °C over 50 pods'],
+	['fast, drift 0, overshoot 1, shared off, force-off armed/MG', '11 of 75 pod-days with a COOL start the HEAT-only twin did not need (walls 5/12: 6 of 50, house: 5 of 25)'],
+	['fast, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.54 °C over 50 pods; walls 12: p90 peak past the target 2.80 °C over 50 pods; house: p90 peak past the target 2.74 °C over 50 pods'],
+	['manual high, drift 0, overshoot 1, shared off, force-off log-only/F2', 'walls 12: p90 peak past the target 2.86 °C over 50 pods; house: p90 peak past the target 2.81 °C over 50 pods'],
 	['quiet, drift 0, overshoot 2, shared off, force-off log-only/S', 'under 90% of pod 0 in band: base 18 walls 5: 3 runs with 0.81-0.82 of pod 0 in band, base 27 walls 2: 3 runs with 0.82-0.83 of pod 0 in band'],
-	['quiet, drift 0, overshoot 2, shared off, force-off log-only/F2', 'walls 5: p90 peak past the target 2.97 °C over 15 pods; walls 12: p90 peak past the target 3.85 °C over 15 pods'],
+	['quiet, drift 0, overshoot 2, shared off, force-off log-only/F2', 'walls 5: p90 peak past the target 2.97 °C over 15 pods; walls 12: p90 peak past the target 3.85 °C over 15 pods; house: p90 peak past the target 3.08 °C over 15 pods'],
 	// Since the target became a floor in a HEAT season (2.16 °C before): rooms settling just under 23 now heat to the
 	// stop at 24 before the sun comes
-	['manual high, drift 0, overshoot 1, shared on, force-off log-only/F2', 'walls 12: p90 peak past the target 2.55 °C over 15 pods']
+	['manual high, drift 0, overshoot 1, shared on, force-off log-only/F2', 'walls 12: p90 peak past the target 2.55 °C over 15 pods; house: p90 peak past the target 2.79 °C over 15 pods']
 ])
 
 /**

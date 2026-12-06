@@ -57,6 +57,8 @@ documented in README.md and config.schema.json; this file covers how to work on 
   plugin at startup; HomeKit gets the longest continuous range, the rest is logged.
 - `test/autoSimulator.js`: closed-loop simulation of five rooms on one shared outdoor unit (2-node thermal model,
   quantized and jittered pod readings, late refreshes, failed sends, restarts) with `autoPolicy.step` in the loop.
+  Rooms are either abstract (`wallHours`) or `HOUSE_ROOMS`, the house's five rooms fitted to its Eve history
+  (`test/houseRooms.test.js` holds them to it); the MG, X, F2 and F4 matrix families run both.
   The AC's power scales with its fan level (low 0.6, medium 0.8, high 1.0 of full power, an assumption), and AUTO's
   fan comes from `fanSwing.js`'s `autoFanLevel`, the function the plugin ships. `test/simulationChecks.js` holds the
   checks the simulation tests share; `test/settingsMatrix.js` runs the settings matrix (split over
