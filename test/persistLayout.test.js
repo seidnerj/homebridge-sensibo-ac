@@ -107,3 +107,26 @@ test('storage lives in now/ and legacy MD5 keys still migrate', async () => {
 
 	await fs.stat(path.join(dir, 'now', sha))
 })
+
+test('a layout that cannot be created falls back to the old flat directory, and the plugin still starts', async () => {
+	await fs.writeFile(path.join(dir, 'now'), 'not a directory')
+
+	const store = storage.create()
+	const dirs = await openNowStore(dir, store, log)
+
+	assert.equal(dirs.nowDir, dir)
+	assert.equal(dirs.eveDir, dir)
+	await store.setItem('state', { ok: true })
+	assert.deepEqual(await store.getItem('state'), { ok: true })
+})
+
+test('a copy cut short by a crash is redone, never kept half-written', async () => {
+	await put(SHA, 'full state')
+	await fs.mkdir(path.join(dir, 'now'))
+	await fs.writeFile(path.join(dir, 'now', `${SHA}.tmp`), 'full st')
+
+	const { nowDir } = await migratePersistLayout(dir, log)
+
+	assert.equal(await fs.readFile(path.join(nowDir, SHA), 'utf8'), 'full state')
+	await assert.rejects(fs.stat(path.join(nowDir, `${SHA}.tmp`)))
+})

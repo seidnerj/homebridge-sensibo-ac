@@ -11,6 +11,20 @@ const NODE_PERSIST_FILE = /^[a-f0-9]{64}$/
 const FAKEGATO_FILE = /^homebridge_.*_persist\.json$/
 
 /**
+ * @param   {string}  file
+ * @returns {Promise<boolean>}
+ */
+async function exists(file) {
+	try {
+		await fs.access(file)
+
+		return true
+	} catch {
+		return false
+	}
+}
+
+/**
  * Creates now/, eve/ and history/ under the persist directory and copies the files written before they existed
  * @param   {string}    persistDir
  * @param   {Function}  log  debug logger
@@ -34,14 +48,18 @@ export async function migratePersistLayout(persistDir, log) {
 			continue
 		}
 
-		try {
-			await fs.copyFile(path.join(persistDir, file), path.join(target, file), fsCb.constants.COPYFILE_EXCL)
-			log(`persistLayout - copied ${file} into ${path.basename(target)}/`)
-		} catch (error) {
-			if (error.code !== 'EEXIST') {
-				throw error
-			}
+		const destination = path.join(target, file)
+
+		if (await exists(destination)) {
+			continue
 		}
+
+		// Copied under a temporary name and renamed, so a crash never leaves a half-written file that later starts skip
+		const temp = `${destination}.tmp`
+
+		await fs.copyFile(path.join(persistDir, file), temp)
+		await fs.rename(temp, destination)
+		log(`persistLayout - copied ${file} into ${path.basename(target)}/`)
 	}
 
 	return dirs
@@ -49,14 +67,28 @@ export async function migratePersistLayout(persistDir, log) {
 
 /**
  * Opens the now store: lays out the persist directory, initializes node-persist in now/, then migrates node-persist v3
- * files left in the persist directory itself through it
+ * files left in the persist directory itself through it. Returns the directories in use: the flat persist directory for
+ * now/ and eve/ when the layout could not be made
  * @param   {string}    persistDir
  * @param   {{init: Function, setItem: Function}}  storage  a node-persist instance
  * @param   {Function}  log  debug logger
  * @returns {Promise<{nowDir: string, eveDir: string, historyDir: string}>}
  */
 export async function openNowStore(persistDir, storage, log) {
-	const dirs = await migratePersistLayout(persistDir, log)
+	let dirs
+
+	// The plugin must start and control the ACs even when the new layout cannot be made (a directory owned by another
+	// user, a full disk): it then runs from the flat directory, as before alpha.23
+	try {
+		dirs = await migratePersistLayout(persistDir, log)
+	} catch (error) {
+		log(`persistLayout - could not lay out ${persistDir} (${error?.message ?? error}), using it as before`)
+		dirs = {
+			nowDir: persistDir,
+			eveDir: persistDir,
+			historyDir: path.join(persistDir, 'history')
+		}
+	}
 
 	await storage.init({
 		dir: dirs.nowDir,
