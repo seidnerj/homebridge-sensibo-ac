@@ -173,7 +173,8 @@ export function prng(seed) {
  * @property {Object[]}  failures   {pod?, from, to, rate, kinds: ('ac'|'climateReact')[]}: each such command fails (429)
  *   with probability rate
  * @property {boolean}   armForces  settings.armForces
- * @property {Object[]}  pulses    {pod, from, to, rate}: heat into the air, °C/h (cooking, sun)
+ * @property {Object[]}  pulses    {pod, from, to, rate}: heat into the air, °C/h (cooking, sun), for the abstract room
+ *   (another room gets the same share of its AC's power)
  * @property {Object[]}  doors     {pod, from, to}
  * @property {Object[]}  missed    {pod, kind: 'start'|'stop', from, count}: the next IR commands of that kind are lost
  * @property {Object[]}  outages   {from, to}: the plugin can neither refresh nor send
@@ -1017,11 +1018,13 @@ export function simulate(options) {
 		for (const pod of pods) {
 			const served = pod.physical.on && pod.physical.mode === outdoorMode
 			const power = served ? (pod.physical.mode === 'HEAT' ? 1 : -1) * pod.room.power * FAN_POWER[pod.physical.fanLevel] : 0
+			// A pulse's rate is set for the abstract room. Sun and AC both heat the air, so a room converts it by its own
+			// air's heat per °C, which its AC power carries: the same sun is the same share of the AC in every room
 			const pulse = options.pulses.filter(entry => {
 				return entry.pod === pod.index && now >= entry.from && now < entry.to
 			}).reduce((sum, entry) => {
 				return sum + entry.rate
-			}, 0)
+			}, 0) * pod.room.power / AC_POWER
 			const door = options.doors.some(entry => {
 				return entry.pod === pod.index && now >= entry.from && now < entry.to
 			})
