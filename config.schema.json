@@ -281,7 +281,7 @@
 			},
 			"enableHistoryStorage": {
 				"title": "Enable History Storage",
-				"description": "Record temperature & humidity measurements over time, viewable as History in the Eve app",
+				"description": "Record temperature & humidity measurements over time, viewable as History in the Eve app, and keep each AC's full history (Sensibo's event log, readings, AUTO's decisions, commands) in sensibo-persist/history",
 				"type": "boolean",
 				"default": false,
 				"required": false

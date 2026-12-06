@@ -36,7 +36,7 @@ Check with: `node -v` & `homebridge -V` and update if needed
 - **AC Sync Button** - easily toggle the state of the AC between ON/OFF in case your AC is out of sync (does not send commands to the AC)
 - **Climate React** - enable/disable Climate React (Smart mode). To adjust the settings, use the Sensibo app or turn on `Climate React Auto Setup`
 - **Occupancy Sensor** - show the Home/Away status from Sensibo in the Home app via Occupancy sensor
-- **History Storage** - store temperature and humidity measurements over time, review them in the Eve app as a graph
+- **History Storage** - store temperature and humidity measurements over time, review them in the Eve app as a graph, and keep a full per-AC history (Sensibo's event log, readings, AUTO's decisions, commands) for analysis
 
 Depending on your AC device and which remote code you've setup in the Sensibo app you may also have access to:
 
@@ -168,7 +168,7 @@ See below the table for additional details on these settings.
 | `enableRepeatClimateReactAction` |  When set to `true`, re-sends the last Climate React action when nothing changed the AC since, in case the AC missed it  |          |  `false` |  Boolean  |
 | `commandRepeatCount` |  How many times the repeated Climate React action is sent (1-3)  |          |  `1` |  Integer  |
 | `commandRepeatDelaySeconds` |  Seconds between repeated Climate React commands (1-60)  |          |  `1` |  Integer  |
-| `enableHistoryStorage`     |  When set to `true`, temperature & humidity measurements will be stored over time, viewable as History in the Eve app  |          |  `false` |   Boolean |
+| `enableHistoryStorage`     |  When set to `true`, temperature & humidity measurements will be stored over time, viewable as History in the Eve app, and each AC's full history is kept in `sensibo-persist/history` (see History storage)  |          |  `false` |   Boolean |
 | `enableOccupancySensor`    |  Adds an occupancy sensor to represent the state of someone at home  |          |  `false` |  Boolean  |
 | `enableSyncButton`         |  When set to `true`, adds an **AC Sync** switch to toggle the state of the accessory in the Home app, without sending a command to the unit  |          |  `false` |  Boolean  |
 | `syncButtonInAccessory`    |  When set to `true`, adds an **AC Sync** switch (like `enableSyncButton` above) but within the acessory. It will also remove the standalone Sync Switch (if one exists)  |          |  `false` |  Boolean  |
@@ -430,6 +430,16 @@ To add the **Occupancy Sensor**, add `"enableOccupancySensor": true` to your con
 ### History storage
 
 Enabling this feature will store measurements of temperature, humidity and TVOCs (where relevant). This historic data can then be viewed as a graph in the Eve app under the accessory.
+
+For each AC it also keeps a full history of its own, for analysis, in `sensibo-persist/history/<pod id>/<YYYY-MM>.jsonl` (one JSON object per line; past months are gzipped, nothing is deleted). It holds:
+
+- every reading the pod sends (temperature, humidity), as Sensibo returns it; the Eve graph is fed from these same readings, so it only gets fresh ones
+- Sensibo's event log for the pod, copied as is: every AC state change with its reason (Climate React, the Sensibo app, the plugin, a schedule), Climate React triggers and connection events, each with the target the plugin wanted (with `brokenThermostat` the AC is sent 30 or 16)
+- what the plugin itself saw and did: AC state and Climate React changes it noticed, the pod going offline and back, HomeKit changes, AUTO's decisions with the estimate behind them, what AUTO learned about the room, every command it sent and how it ended, Sensibo API errors, and each start with the plugin version and the config keys that changed (never the API key, username or password)
+
+The event log is fetched only when a pod's state changed (or reused from the repeat Climate React action's fetch), and once per pod at startup. About 1 MB a day for five pods before gzip. Copied events include the Sensibo account's name and email; the files stay on the Homebridge host.
+
+The plugin's current state (AUTO's memory, the cached state, the device list, the login token) lives in `sensibo-persist/now/`, and Eve's history files in `sensibo-persist/eve/`. Versions before 3.0.2-alpha.23 kept both in `sensibo-persist/` itself; the first start copies them over and leaves the originals, so going back to an older version still works.
 
 To enable the **History storage** feature, add `"enableHistoryStorage": true` to your config.
 

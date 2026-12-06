@@ -539,3 +539,48 @@ test('a HomeKit write on the AC reaches the recorder with the old and new value'
 
 	assert.deepEqual(changes, [['pod1', 'targetTemperature', before, before + 1]])
 })
+
+test('coverage: every row of the design\'s coverage table has a record type the recorder writes', async () => {
+	const coverage = {
+		'Room temperature, humidity': 'measurements',
+		'AC on/off, mode, target sent, fan, swing, light': 'acStateSeen',
+		'Who changed it (reason)': 'event',
+		'Climate React triggers, enable/disable, thresholds': 'smartMode',
+		'Pod offline/online': 'connection',
+		'AUTO decisions and the estimate behind them': 'auto',
+		'Learned room speed, last mode': 'learned',
+		'HomeKit changes': 'homekit',
+		'Commands sent and outcome': 'send',
+		'API errors, 429s': 'apiError',
+		'Plugin start, version, config changes': 'start'
+	}
+	const r = recorder()
+
+	platform.sensiboApi.getDeviceEvents = async () => {
+		return [sensiboEvent('2026-12-06T14:59:00Z', 'G')]
+	}
+	r.recordRefresh(accessory, device())
+	await r.fetchChangedEvents()
+	r.recordConnection('pod1', false, 'stale')
+	r.recordAuto('pod1', { type: 'phase' })
+	r.recordLearned('pod1', { lastMode: 'HEAT' })
+	r.recordHomeKit('pod1', 'mode', 'COOL', 'HEAT')
+	r.recordSend('pod1', {
+		origin: 'auto',
+		kind: 'ac',
+		payload: {},
+		outcome: 'ok'
+	})
+	r.recordApiError('/pods/pod1/acStates', 500, 'boom')
+	r.recordStart('3.0.2-alpha.23', {})
+
+	const types = new Set(history.appends.map(([, line]) => {
+		return line.type
+	}))
+
+	for (const [row, type] of Object.entries(coverage)) {
+		assert.ok(types.has(type), `${row}: no ${type} line`)
+	}
+
+	assert.ok(written('acStateSeen')[0].requestedTargetTemperature !== undefined, 'the requested target is recorded')
+})
