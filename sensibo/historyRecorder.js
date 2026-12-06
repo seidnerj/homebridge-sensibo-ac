@@ -1,4 +1,8 @@
 import { isPodOffline } from './podConnection.js'
+import { selectNewEvents } from './sensiboEvents.js'
+
+// Fetches of Sensibo's event log for different pods are spaced this far apart, to stay clear of its rate limit
+const EVENT_FETCH_SPACING_MILLISECONDS = 2000
 
 /**
  * @typedef {import('./history.js').History} History
@@ -9,6 +13,7 @@ import { isPodOffline } from './podConnection.js'
  * @property {string} [measurementTime]  the last measurement's own time
  * @property {string} [acState]  the last acState, as JSON without its timestamp
  * @property {string} [smartMode]  the last smartMode, as JSON
+ * @property {import('./sensiboEvents.js').EventCursor | null} [eventCursor]  the last Sensibo event recorded
  */
 
 /**
@@ -31,6 +36,10 @@ export class HistoryRecorder {
 		this.last = last
 		/** Pods whose acState or smartMode changed since Sensibo's event log was last fetched for them */
 		this.changed = new Set()
+		/** Events older than this happened before this run: a startup fetch backfills them */
+		this.startedAt = now()
+		/** @type {Promise<void> | null} the change fetch running now */
+		this.fetching = null
 	}
 
 	/**
@@ -185,6 +194,101 @@ export class HistoryRecorder {
 				reason
 			})
 		})
+	}
+
+	/**
+	 * Copies the Sensibo events not yet recorded for a pod, as is, oldest first, and clears the pod's change
+	 * @param {string}    podId
+	 * @param {Object[]}  events  as getDeviceEvents returned them
+	 */
+	recordEvents(podId, events) {
+		this.changed.delete(podId)
+		this.guard(`${podId}'s Sensibo events`, () => {
+			const last = this.last[podId] ??= {}
+			const {
+				fresh, cursor
+			} = selectNewEvents(events, last.eventCursor ?? null)
+
+			if (fresh.length === 0) {
+				return
+			}
+
+			const requestedTargetTemperature = this.requestedTarget(podId)
+
+			for (const event of fresh) {
+				this.history.append(podId, {
+					time: event.timestamp,
+					source: 'sensibo',
+					type: 'event',
+					event,
+					requestedTargetTemperature,
+					backfilled: Date.parse(event.timestamp) < this.startedAt
+				})
+			}
+
+			last.eventCursor = cursor
+			this.save()
+		})
+	}
+
+	/**
+	 * Fetches Sensibo's event log for each pod whose state changed and whose log no refresh fetched since, spaced
+	 * apart; skipped while a command is being sent. A failed fetch keeps the pod for the next call.
+	 * @returns {Promise<void>}
+	 */
+	fetchChangedEvents() {
+		if (this.fetching) {
+			return this.fetching
+		}
+
+		this.fetching = this.fetchEvents([...this.changed], true).finally(() => {
+			this.fetching = null
+		})
+
+		return this.fetching
+	}
+
+	/**
+	 * At startup: one event-log fetch per AC, recording what happened while Homebridge was down
+	 * @returns {Promise<void>}
+	 */
+	backfill() {
+		const ids = (this.platform.activeAccessories ?? []).filter(accessory => {
+			return accessory.type === 'AirConditioner'
+		}).map(accessory => {
+			return accessory.id
+		})
+
+		return this.fetchEvents(ids, false)
+	}
+
+	/**
+	 * @param   {string[]}  ids
+	 * @param   {boolean}   onlyChanged  skip a pod whose change was cleared meanwhile (a refresh fetched its log)
+	 * @returns {Promise<void>}
+	 */
+	async fetchEvents(ids, onlyChanged) {
+		let first = true
+
+		for (const id of ids) {
+			if (this.platform.setProcessing || (onlyChanged && !this.changed.has(id))) {
+				continue
+			}
+
+			if (!first) {
+				await new Promise(resolve => {
+					setTimeout(resolve, EVENT_FETCH_SPACING_MILLISECONDS)
+				})
+			}
+
+			first = false
+
+			try {
+				this.recordEvents(id, await this.platform.sensiboApi.getDeviceEvents(id))
+			} catch (error) {
+				this.platform.log.easyDebug(`History - fetching ${id}'s Sensibo events failed, will try again: ${error?.message ?? error}`)
+			}
+		}
 	}
 
 }

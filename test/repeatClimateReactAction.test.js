@@ -279,3 +279,25 @@ test('with brokenThermostat, the re-send keeps the user target and still sends t
 	assert.equal(sent[0][1].targetTemperature, 16)
 	assert.equal(ac.state.targetTemperature, 24)
 })
+
+test('the events the repeat fetched are recorded in the history, without a second fetch', async () => {
+	const {
+		platform, calls
+	} = makeAc({})
+	const recorded = []
+
+	platform.historyRecorder = {
+		recordRefresh: () => {},
+		recordEvents: (id, events) => {
+			recorded.push([id, events.length])
+		},
+		fetchChangedEvents: async () => {}
+	}
+	await refreshOnce(platform, [refreshedDevice(true)])
+	platform.sensiboApi.setEvents([acEvent(NOW + 20 * SECOND, 'UserAPI', climateReactResult)])
+	mock.timers.tick(85 * SECOND)
+	await refreshOnce(platform, [refreshedDevice(true)])
+
+	assert.deepEqual(recorded, [['pod1', 1]])
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 1)
+})

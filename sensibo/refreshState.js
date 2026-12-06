@@ -36,6 +36,13 @@ async function repeatClimateReactAction(platform, airConditioner, device) {
 	}
 
 	const events = await platform.sensiboApi.getDeviceEvents(device.id)
+
+	// The history copies Sensibo's event log; this fetch counts as the pod's log fetch for this refresh
+	try {
+		platform.historyRecorder?.recordEvents(device.id, events)
+	} catch {
+		log.easyDebug(`${airConditioner.name} - History: recording Sensibo's events failed`)
+	}
 	const acStateChanges = events
 		.filter(event => {
 			return event.eventKind == eventKinds.AC_STATE.CHANGED
@@ -354,6 +361,14 @@ async function refreshAllDevices(platform) {
 	// NOTE: these must be awaited: an unawaited rejection (e.g. a 504 from getDeviceEvents) becomes an
 	//       UnhandledPromiseRejection that crashes the child bridge
 	const results = await Promise.allSettled(pending)
+
+	// Sensibo's event log for the pods whose state changed and that no fetch above covered; never awaited (it spaces its
+	// calls) and never rejects
+	try {
+		Promise.resolve(platform.historyRecorder?.fetchChangedEvents()).catch(() => {})
+	} catch {
+		log.easyDebug('History: fetching Sensibo\'s events failed')
+	}
 
 	results
 		.filter(result => {

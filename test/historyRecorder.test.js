@@ -253,3 +253,147 @@ test('a recorder failure never throws', () => {
 		r.recordConnection('pod1', false, 'stale')
 	})
 })
+
+/**
+ * An /events entry as Sensibo returns it
+ * @param   {string}  timestamp
+ * @param   {string}  requestId
+ * @returns {object}
+ */
+function sensiboEvent(timestamp, requestId) {
+	return {
+		objectId: 'pod1',
+		objectKind: 'device',
+		eventKind: 1000000,
+		timestamp,
+		details: {
+			requestId,
+			reason: 'Trigger'
+		},
+		eventDescription: 'ac state changed'
+	}
+}
+
+test('events are copied as is, oldest first, with the requested target', () => {
+	accessory.autoClimateReact = { state: { target: 23 } }
+
+	const r = recorder()
+	const newer = sensiboEvent('2026-12-06T14:50:00Z', 'B')
+	const older = sensiboEvent('2026-12-06T14:40:00Z', 'A')
+
+	r.recordEvents('pod1', [newer, older])
+	r.recordEvents('pod1', [newer, older])
+
+	assert.deepEqual(written('event'), [{
+		time: '2026-12-06T14:40:00Z',
+		source: 'sensibo',
+		type: 'event',
+		event: older,
+		requestedTargetTemperature: 23,
+		backfilled: true
+	}, {
+		time: '2026-12-06T14:50:00Z',
+		source: 'sensibo',
+		type: 'event',
+		event: newer,
+		requestedTargetTemperature: 23,
+		backfilled: true
+	}])
+})
+
+test('an event after the recorder started is not marked backfilled', () => {
+	recorder().recordEvents('pod1', [sensiboEvent('2026-12-06T15:00:05Z', 'C')])
+
+	assert.equal(written('event')[0].backfilled, false)
+})
+
+test('recording a pod\'s events clears its change, so it is not fetched again', async () => {
+	const r = recorder()
+
+	r.recordRefresh(accessory, device())
+	r.recordEvents('pod1', [])
+	await r.fetchChangedEvents()
+
+	assert.equal(platform.sensiboApi.calls.length, 0)
+})
+
+test('a seen change with no events fetched makes exactly one getDeviceEvents call', async () => {
+	const r = recorder()
+
+	platform.sensiboApi.getDeviceEvents = async id => {
+		platform.sensiboApi.calls.push(['getDeviceEvents', id])
+
+		return [sensiboEvent('2026-12-06T14:59:00Z', 'D')]
+	}
+	r.recordRefresh(accessory, device())
+	await r.fetchChangedEvents()
+	await r.fetchChangedEvents()
+
+	assert.deepEqual(platform.sensiboApi.calls, [['getDeviceEvents', 'pod1']])
+	assert.equal(written('event').length, 1)
+})
+
+test('no change, no fetch', async () => {
+	const r = recorder()
+
+	r.recordRefresh(accessory, device())
+	await r.fetchChangedEvents()
+	platform.sensiboApi.calls.length = 0
+	r.recordRefresh(accessory, device())
+	await r.fetchChangedEvents()
+
+	assert.equal(platform.sensiboApi.calls.length, 0)
+})
+
+test('a 429 on the change fetch loses nothing and duplicates nothing', async () => {
+	const r = recorder()
+	let fail = true
+
+	platform.sensiboApi.getDeviceEvents = async () => {
+		if (fail) {
+			fail = false
+
+			throw {
+				errorURL: 'https://home.sensibo.com/api/v2/pods/pod1/events',
+				message: 'Request failed with status code 429',
+				response: {},
+				status: 429
+			}
+		}
+
+		return [sensiboEvent('2026-12-06T14:58:00Z', 'E'), sensiboEvent('2026-12-06T14:57:00Z', 'F')]
+	}
+	r.recordRefresh(accessory, device())
+	await r.fetchChangedEvents()
+
+	assert.equal(written('event').length, 0)
+	assert.equal(written('acStateSeen').length, 1)
+
+	await r.fetchChangedEvents()
+	await r.fetchChangedEvents()
+
+	assert.deepEqual(written('event').map(record => {
+		return record.event.details.requestId
+	}), ['F', 'E'])
+})
+
+test('no fetch while a command is being sent; it waits for the next call', async () => {
+	const r = recorder()
+
+	r.recordRefresh(accessory, device())
+	platform.setProcessing = true
+	await r.fetchChangedEvents()
+
+	assert.equal(platform.sensiboApi.calls.length, 0)
+
+	platform.setProcessing = false
+	await r.fetchChangedEvents()
+
+	assert.equal(platform.sensiboApi.calls.length, 1)
+})
+
+test('backfill fetches each AC pod once', async () => {
+	await recorder().backfill()
+
+	assert.deepEqual(platform.sensiboApi.calls, [['getDeviceEvents', 'pod1']])
+})

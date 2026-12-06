@@ -313,6 +313,9 @@ class SensiboACPlatform {
 
 							throw ('this.devices is not set')
 						}
+
+						// What happened while Homebridge was down, from Sensibo's event log; not awaited, never rejects
+						this.historyRecorder?.backfill()
 					})
 
 				this.log.info(`Found ${this.devices.length} Sensibo devices, restored existing or added new accessories to Homebridge based on your plugin settings.`)
