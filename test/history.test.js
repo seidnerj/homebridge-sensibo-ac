@@ -159,3 +159,86 @@ test('writes keep order per pod under concurrency', async () => {
 		return 2 * i + 1
 	}))
 })
+
+/**
+ * Every line written for a pod, across plain and gzipped month files
+ * @param   {string}  pod
+ * @returns {Promise<number[]>}
+ */
+async function allNumbers(pod) {
+	const podDir = path.join(dir, pod)
+	const numbers = []
+
+	for (const file of await fs.readdir(podDir)) {
+		const raw = await fs.readFile(path.join(podDir, file))
+		const text = file.endsWith('.gz') ? zlib.gunzipSync(raw).toString('utf8') : raw.toString('utf8')
+
+		for (const line of text.trim().split('\n').filter(Boolean)) {
+			numbers.push(JSON.parse(line).n)
+		}
+	}
+
+	return numbers.sort((x, y) => {
+		return x - y
+	})
+}
+
+test('records out of time order around a month end lose nothing and never gzip the newest month', async () => {
+	const history = createHistory({
+		dir,
+		log
+	})
+
+	history.append('pod1', record('2026-11-30T23:58:00Z', 1))
+	history.append('pod1', record('2026-12-01T00:00:10Z', 2))
+	history.append('pod1', record('2026-11-30T23:59:55Z', 3))
+	history.append('pod1', record('2026-12-01T00:01:00Z', 4))
+	history.append('pod1', record('2026-11-30T23:59:58Z', 5))
+	await history.flush()
+
+	assert.deepEqual(await allNumbers('pod1'), [1, 2, 3, 4, 5])
+	await assert.rejects(fs.stat(path.join(dir, 'pod1', '2026-12.jsonl.gz')))
+})
+
+test('a past month left both plain and gzipped is merged, not overwritten', async () => {
+	const podDir = path.join(dir, 'pod1')
+
+	await fs.mkdir(podDir)
+	await fs.writeFile(path.join(podDir, '2026-10.jsonl.gz'), zlib.gzipSync(JSON.stringify(record('2026-10-01T00:00:00Z', 1)) + '\n'))
+	await fs.writeFile(path.join(podDir, '2026-10.jsonl'), JSON.stringify(record('2026-10-31T00:00:00Z', 2)) + '\n')
+
+	const history = createHistory({
+		dir,
+		log
+	})
+
+	history.append('pod1', record('2026-12-06T10:00:00Z', 3))
+	await history.flush()
+
+	assert.deepEqual(await allNumbers('pod1'), [1, 2, 3])
+	await assert.rejects(fs.stat(path.join(podDir, '2026-10.jsonl')))
+})
+
+test('a gzip that fails does not stop appends, and warns once', async () => {
+	const podDir = path.join(dir, 'pod1')
+	const stuck = path.join(podDir, '2026-10.jsonl')
+
+	await fs.mkdir(podDir)
+	await fs.writeFile(stuck, JSON.stringify(record('2026-10-01T00:00:00Z', 0)) + '\n')
+	await fs.chmod(stuck, 0)
+
+	const history = createHistory({
+		dir,
+		log
+	})
+
+	history.append('pod1', record('2026-12-06T10:00:00Z', 1))
+	history.append('pod1', record('2026-12-06T10:01:00Z', 2))
+	await history.flush()
+	await fs.chmod(stuck, 0o644)
+
+	assert.deepEqual((await lines(path.join(podDir, '2026-12.jsonl'))).map(line => {
+		return line.n
+	}), [1, 2])
+	assert.equal(warnings.length, 1)
+})
