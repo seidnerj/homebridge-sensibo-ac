@@ -298,3 +298,30 @@ test('getDeviceEvents rejects with the response body when the status is not succ
 		message: 'nope'
 	})
 })
+
+test('a failed request is recorded in the history with its path and status', async () => {
+	const platform = apiPlatform({})
+	const recorded = []
+
+	platform.historyRecorder = {
+		recordApiError: (path, status, message) => {
+			recorded.push([path, status, message])
+		}
+	}
+
+	const api = await SensiboApi(platform)
+
+	axios.defaults.adapter = async config => {
+		const error = new Error('Request failed with status code 400')
+
+		error.config = config
+		error.response = {
+			data: { reason: 'bad request' },
+			status: 400
+		}
+		throw error
+	}
+
+	await assert.rejects(api.setDeviceACState('pod1', {}))
+	assert.deepEqual(recorded, [['/pods/pod1/acStates', 400, 'Request failed with status code 400']])
+})

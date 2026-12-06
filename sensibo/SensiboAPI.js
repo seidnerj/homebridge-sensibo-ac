@@ -22,6 +22,8 @@ const maxRetryAfterMilliseconds = 30000
 const requestTimeoutMilliseconds = 30000
 let credentials
 let log
+// The platform, for its history recorder (set in the default export)
+let historyPlatform
 let storage
 
 /**
@@ -390,12 +392,14 @@ async function apiRequest(method, path, data) {
 
 				// log.warn(error)
 
+				historyPlatform?.historyRecorder?.recordApiError?.(path, errorContent.status ?? null, errorContent.message)
 				reject(errorContent)
 			})
 	})
 }
 
 export default async function (platform) {
+	historyPlatform = platform
 	credentials = {
 		username: platform.username,
 		password: platform.password

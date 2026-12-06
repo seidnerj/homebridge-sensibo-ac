@@ -3,6 +3,12 @@ import { selectNewEvents } from './sensiboEvents.js'
 
 // Fetches of Sensibo's event log for different pods are spaced this far apart, to stay clear of its rate limit
 const EVENT_FETCH_SPACING_MILLISECONDS = 2000
+// One apiError line per request path per this long, so a stretch of 429s does not flood the history
+const API_ERROR_SPACING_MILLISECONDS = 60 * 1000
+// Config keys whose values never reach the history
+const SECRET_CONFIG_KEYS = new Set(['apiKey', 'username', 'password'])
+// The key in `last` for records that belong to no pod
+const PLATFORM_KEY = '_platform'
 
 /**
  * @typedef {import('./history.js').History} History
@@ -14,6 +20,8 @@ const EVENT_FETCH_SPACING_MILLISECONDS = 2000
  * @property {string} [acState]  the last acState, as JSON without its timestamp
  * @property {string} [smartMode]  the last smartMode, as JSON
  * @property {import('./sensiboEvents.js').EventCursor | null} [eventCursor]  the last Sensibo event recorded
+ * @property {Record<string, string>} [learned]  the last learned values, as JSON per field
+ * @property {Record<string, string>} [config]  (platform only) the config at the last start, as JSON per key
  */
 
 /**
@@ -40,6 +48,8 @@ export class HistoryRecorder {
 		this.startedAt = now()
 		/** @type {Promise<void> | null} the change fetch running now */
 		this.fetching = null
+		/** @type {Map<string, number>} when an apiError line was last written, per request path */
+		this.apiErrorAt = new Map()
 	}
 
 	/**
@@ -289,6 +299,149 @@ export class HistoryRecorder {
 				this.platform.log.easyDebug(`History - fetching ${id}'s Sensibo events failed, will try again: ${error?.message ?? error}`)
 			}
 		}
+	}
+
+	/**
+	 * A change the user made from HomeKit
+	 * @param {string}   podId
+	 * @param {string}   prop  the state property, e.g. targetTemperature, mode, active
+	 * @param {unknown}  from
+	 * @param {unknown}  to
+	 */
+	recordHomeKit(podId, prop, from, to) {
+		this.guard(`${podId}'s HomeKit change`, () => {
+			this.write(podId, {
+				source: 'plugin',
+				type: 'homekit',
+				prop,
+				from,
+				to,
+				requestedTargetTemperature: prop === 'targetTemperature' ? to : this.requestedTarget(podId)
+			})
+		})
+	}
+
+	/**
+	 * An AUTO decision or phase change, as AUTO logged it
+	 * @param {string}  podId
+	 * @param {{type: string, [key: string]: unknown}}  event  a policy event
+	 */
+	recordAuto(podId, event) {
+		this.guard(`${podId}'s AUTO event`, () => {
+			const {
+				type, ...fields
+			} = event
+
+			this.write(podId, {
+				source: 'plugin',
+				type: 'auto',
+				event: type,
+				...fields
+			})
+		})
+	}
+
+	/**
+	 * What AUTO learned about the room, written when a field changed (only the changed fields)
+	 * @param {string}  podId
+	 * @param {Record<string, unknown>}  learned  e.g. {tau, lastMode}
+	 */
+	recordLearned(podId, learned) {
+		this.guard(`${podId}'s learned state`, () => {
+			const last = (this.last[podId] ??= {}).learned ??= {}
+			const changed = {}
+
+			for (const [key, value] of Object.entries(learned)) {
+				const json = JSON.stringify(value ?? null)
+
+				if (json !== last[key]) {
+					last[key] = json
+					changed[key] = value
+				}
+			}
+
+			if (Object.keys(changed).length > 0) {
+				this.write(podId, {
+					source: 'plugin',
+					type: 'learned',
+					...changed
+				})
+				this.save()
+			}
+		})
+	}
+
+	/**
+	 * A command the plugin sent and how it ended
+	 * @param {string}  podId
+	 * @param {{origin: string, kind: string, payload: Object, outcome: string, error?: string}}  send
+	 */
+	recordSend(podId, send) {
+		this.guard(`${podId}'s send`, () => {
+			this.write(podId, {
+				source: 'plugin',
+				type: 'send',
+				...send
+			})
+		})
+	}
+
+	/**
+	 * A failed Sensibo request; at most one line per path per minute
+	 * @param {string}         path    the request path, e.g. /pods/<id>/events
+	 * @param {number | null}  status
+	 * @param {string}         message
+	 */
+	recordApiError(path, status, message) {
+		this.guard(`an API error on ${path}`, () => {
+			const now = this.now()
+
+			if (now - (this.apiErrorAt.get(path) ?? -Infinity) < API_ERROR_SPACING_MILLISECONDS) {
+				return
+			}
+
+			this.apiErrorAt.set(path, now)
+			this.write(/^\/pods\/([^/?]+)/.exec(path)?.[1] ?? null, {
+				source: 'plugin',
+				type: 'apiError',
+				path,
+				status,
+				message
+			})
+		})
+	}
+
+	/**
+	 * The plugin started: its version and the config keys that changed since the last start (secret keys left out)
+	 * @param {string}  version
+	 * @param {Record<string, unknown>}  config  the platform config as Homebridge passed it
+	 */
+	recordStart(version, config) {
+		this.guard('the start', () => {
+			const platformLast = this.last[PLATFORM_KEY] ??= {}
+			const before = platformLast.config ?? {}
+			/** @type {Record<string, string>} */
+			const now = {}
+
+			for (const [key, value] of Object.entries(config)) {
+				if (!SECRET_CONFIG_KEYS.has(key)) {
+					now[key] = JSON.stringify(value)
+				}
+			}
+
+			const changedKeys = [...new Set([...Object.keys(before), ...Object.keys(now)])].filter(key => {
+				return before[key] !== now[key]
+			}).sort()
+
+			platformLast.config = now
+			this.write(null, {
+				source: 'plugin',
+				type: 'start',
+				version,
+				changedKeys
+			})
+			this.save()
+		})
 	}
 
 }

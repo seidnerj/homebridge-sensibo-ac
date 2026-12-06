@@ -208,6 +208,13 @@ export default (device, platform) => {
 				await sensiboApi.setDeviceACState(device.id, sensiboNewACState)
 			} catch (error) {
 				device.autoClimateReact?.stateHandlerSendDone()
+				platform.historyRecorder?.recordSend?.(device.id, {
+					origin: prop === '_' ? 'repeat' : 'homekit',
+					kind: 'ac',
+					payload: sensiboNewACState,
+					outcome: 'failed',
+					error: error?.message ?? String(error)
+				})
 				// If something goes wrong, wait 1 second and then call refreshState to get the current Sensibo state for all devices and update to match
 				log.error(`${device.name} - StateHandler - ERROR setting ${prop} to ${value}`)
 				log.warn(`${device.name} - Error message: ${JSON.stringify(error, null, 4)}`)
@@ -232,6 +239,12 @@ export default (device, platform) => {
 			}
 
 			device.autoClimateReact?.stateHandlerSendDone()
+			platform.historyRecorder?.recordSend?.(device.id, {
+				origin: prop === '_' ? 'repeat' : 'homekit',
+				kind: 'ac',
+				payload: sensiboNewACState,
+				outcome: 'ok'
+			})
 
 			setTimeout(() => {
 				log.easyDebug(`${device.name} - StateHandler - resetting setProcessing to false after successful API call, Prop: ${prop}`)
@@ -353,7 +366,10 @@ export default (device, platform) => {
 				}
 			}
 
+			const previous = state[prop]
+
 			Reflect.set(state, prop, value, ...args)
+			platform.historyRecorder?.recordHomeKit?.(device.id, prop, previous, value)
 
 			// Send Reset Filter command
 			if (prop === 'filterChange') {

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { HistoryRecorder } from '../sensibo/historyRecorder.js'
 import { updatePodConnections } from '../sensibo/podConnection.js'
 import {
-	acDevice, fakePlatform
+	acDevice, fakePlatform, makeAirConditioner
 } from './helpers.js'
 
 const NOW = Date.parse('2026-12-06T15:00:00Z')
@@ -396,4 +396,146 @@ test('backfill fetches each AC pod once', async () => {
 	await recorder().backfill()
 
 	assert.deepEqual(platform.sensiboApi.calls, [['getDeviceEvents', 'pod1']])
+})
+
+test('a HomeKit change writes homekit with from, to and the requested target', () => {
+	recorder().recordHomeKit('pod1', 'targetTemperature', 23, 24)
+
+	const [line] = written('homekit')
+
+	assert.equal(line.prop, 'targetTemperature')
+	assert.equal(line.from, 23)
+	assert.equal(line.to, 24)
+	assert.equal(line.requestedTargetTemperature, 24)
+})
+
+test('an AUTO event writes one auto line with its fields', () => {
+	recorder().recordAuto('pod1', {
+		type: 'phase',
+		from: 'REST',
+		to: 'ARMED',
+		reason: 'estimate',
+		base: 21.5,
+		sigma: 0.3
+	})
+
+	assert.deepEqual(written('auto').map(line => {
+		return {
+			...line,
+			time: undefined,
+			source: undefined,
+			type: undefined
+		}
+	}), [{
+		time: undefined,
+		source: undefined,
+		type: undefined,
+		event: 'phase',
+		from: 'REST',
+		to: 'ARMED',
+		reason: 'estimate',
+		base: 21.5,
+		sigma: 0.3
+	}])
+})
+
+test('learned state writes only what changed', () => {
+	const r = recorder()
+
+	r.recordLearned('pod1', {
+		tau: { hours: 1.2 },
+		lastMode: 'HEAT'
+	})
+	r.recordLearned('pod1', {
+		tau: { hours: 1.2 },
+		lastMode: 'HEAT'
+	})
+	r.recordLearned('pod1', {
+		tau: { hours: 1.4 },
+		lastMode: 'HEAT'
+	})
+
+	assert.deepEqual(written('learned').map(line => {
+		return [line.tau, line.lastMode]
+	}), [[{ hours: 1.2 }, 'HEAT'], [{ hours: 1.4 }, undefined]])
+})
+
+test('a send writes its origin, payload and outcome', () => {
+	recorder().recordSend('pod1', {
+		origin: 'auto',
+		kind: 'ac',
+		payload: { on: true },
+		outcome: 'failed',
+		error: '504'
+	})
+
+	const [line] = written('send')
+
+	assert.equal(line.origin, 'auto')
+	assert.equal(line.outcome, 'failed')
+	assert.equal(line.error, '504')
+	assert.deepEqual(line.payload, { on: true })
+})
+
+test('apiError is rate-limited per path and goes to the pod named in the path', () => {
+	let now = NOW
+	const r = new HistoryRecorder(platform, history, () => {
+		return now
+	}, {})
+
+	r.recordApiError('/pods/pod1/events', 429, 'Too Many Requests')
+	now += 30000
+	r.recordApiError('/pods/pod1/events', 429, 'Too Many Requests')
+	r.recordApiError('/users/me/pods', 500, 'boom')
+	now += 31000
+	r.recordApiError('/pods/pod1/events', 429, 'Too Many Requests')
+
+	assert.deepEqual(history.appends.filter(([, line]) => {
+		return line.type === 'apiError'
+	}).map(([pod, line]) => {
+		return [pod, line.path, line.status]
+	}), [['pod1', '/pods/pod1/events', 429], [null, '/users/me/pods', 500], ['pod1', '/pods/pod1/events', 429]])
+})
+
+test('start writes the version and changed config keys, never secrets', () => {
+	const r = recorder()
+
+	r.recordStart('3.0.2-alpha.23', {
+		apiKey: 'k',
+		autoFanSpeed: 'quiet',
+		climateReactAsAuto: true
+	})
+	r.recordStart('3.0.2-alpha.23', {
+		apiKey: 'other',
+		autoFanSpeed: 'fast',
+		climateReactAsAuto: true
+	})
+
+	const lines = written('start')
+
+	assert.deepEqual(lines.map(line => {
+		return [line.version, line.changedKeys]
+	}), [['3.0.2-alpha.23', ['autoFanSpeed', 'climateReactAsAuto']], ['3.0.2-alpha.23', ['autoFanSpeed']]])
+	assert.equal(history.appends[0][0], null)
+	assert.doesNotMatch(JSON.stringify(history.appends) + JSON.stringify(r.last), /"k"|other/)
+})
+
+test('a HomeKit write on the AC reaches the recorder with the old and new value', async () => {
+	const {
+		ac, platform: acPlatform
+	} = makeAirConditioner({}, {})
+	const changes = []
+
+	acPlatform.historyRecorder = {
+		recordHomeKit: (...args) => {
+			changes.push(args)
+		},
+		recordSend: () => {}
+	}
+
+	const before = ac.state.targetTemperature
+
+	ac.state.targetTemperature = before + 1
+
+	assert.deepEqual(changes, [['pod1', 'targetTemperature', before, before + 1]])
 })

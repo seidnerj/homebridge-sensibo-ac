@@ -7,6 +7,7 @@ import {
 import {
 	sensiboFormattedACState, sensiboFormattedClimateReactState
 } from './StateHandler.js'
+import { roomTau } from './baseTemperature.js'
 import {
 	autoFanLevel, autoSwingPosition, quietFanLevel
 } from '../sensibo/fanSwing.js'
@@ -946,12 +947,44 @@ export default class AutoClimateReact {
 		}
 
 		this.logEvents(result.events)
+		this.recordLearned()
 
 		if (important || now - this.lastSave >= SAVE_MILLISECONDS) {
 			this.save()
 		}
 
 		return result.wanted
+	}
+
+	/**
+	 * Records one of this pod's sends in the history (see sensibo/historyRecorder.js)
+	 * @param {'ac' | 'smartMode'}  kind
+	 * @param {Object}  payload
+	 * @param {'ok' | 'failed' | 'reverted'}  outcome
+	 * @param {any}  [error]
+	 */
+	recordSend(kind, payload, outcome, error) {
+		this.platform.historyRecorder?.recordSend?.(this.device.id, {
+			origin: 'auto',
+			kind,
+			payload,
+			outcome,
+			...(error === undefined ? {} : { error: error?.message ?? String(error) })
+		})
+	}
+
+	/**
+	 * Records what AUTO learned about the room (the room's time constant, the last mode); the recorder writes only changes
+	 */
+	recordLearned() {
+		try {
+			this.platform.historyRecorder?.recordLearned?.(this.device.id, {
+				tau: this.memory.tauFits ? roomTau(this.memory.tauFits) : null,
+				lastMode: this.state.lastMode ?? null
+			})
+		} catch (error) {
+			this.platform.log.easyDebug(`${this.device.name} - History: recording learned state failed: ${error?.message ?? error}`)
+		}
 	}
 
 	/**
@@ -982,6 +1015,7 @@ export default class AutoClimateReact {
 				}
 
 				this.lastLogged.set(event.type, text)
+				this.platform.historyRecorder?.recordAuto?.(this.device.id, event)
 
 				if (event.type === 'memory' || event.type === 'group') {
 					log.info(text)
@@ -991,6 +1025,8 @@ export default class AutoClimateReact {
 
 				continue
 			}
+
+			this.platform.historyRecorder?.recordAuto?.(this.device.id, event)
 
 			switch (event.type) {
 				case 'force':
@@ -1358,6 +1394,7 @@ export default class AutoClimateReact {
 				await this.platform.sensiboApi.setDeviceACState(device.id, payload)
 			} catch (error) {
 				log.warn(`${device.name} - Auto: sending AC ${ac.on ? 'on' : 'off'} failed: ${error?.message ?? error}`)
+				this.recordSend('ac', payload, 'failed', error)
 
 				if (ac.force && !ac.on) {
 					this.forceOffPending = true
@@ -1369,6 +1406,8 @@ export default class AutoClimateReact {
 			if (ac.force && !ac.on) {
 				this.forceOffPending = false
 			}
+
+			this.recordSend('ac', payload, 'ok')
 
 			const landedAt = Date.now()
 			const changed = this.reported.on !== ac.on || (ac.on && this.reported.mode !== state.mode)
@@ -1525,6 +1564,7 @@ export default class AutoClimateReact {
 				await this.platform.sensiboApi.setDeviceClimateReactState(device.id, payload)
 			} catch (error) {
 				log.warn(`${device.name} - Auto: sending Climate React failed: ${error?.message ?? error}`)
+				this.recordSend('smartMode', payload, 'failed', error)
 				// The fan, swing or light change is still to be written
 				this.climateReactDirty ||= dirty
 
@@ -1534,6 +1574,8 @@ export default class AutoClimateReact {
 
 				return false
 			}
+
+			this.recordSend('smartMode', payload, 'ok')
 
 			// A stop-only setup is not assumed taken: the policy's 6 minute fallback (rev 16 item 57) waits for Sensibo
 			// to report it
@@ -1666,6 +1708,7 @@ export default class AutoClimateReact {
 			: targetFromThresholds(mode, smartMode.lowTemperatureThreshold, smartMode.highTemperatureThreshold, thresholdSettings(platform, this.device))
 
 		this.climateReactGaveUp = true
+		this.recordSend('smartMode', { mismatch }, 'reverted')
 
 		if (sensiboTarget === null) {
 			platform.log.warn(`${this.device.name} - Auto: Sensibo did not take Climate React for 30 minutes (${mismatch}), stopped sending it`)

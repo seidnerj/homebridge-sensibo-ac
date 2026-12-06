@@ -175,6 +175,8 @@ class SensiboACPlatform {
 		this.nowPath = path.join(this.persistPath, 'now')
 		this.evePath = path.join(this.persistPath, 'eve')
 		this.historyPath = path.join(this.persistPath, 'history')
+		// The config as Homebridge passed it, for the history's start record (which leaves out its secret keys)
+		this.rawConfig = config
 
 		/** @type {import("../types.js").PlatformState} */
 		this.emptyState = {
@@ -289,6 +291,7 @@ class SensiboACPlatform {
 					log: this.log
 				})
 				this.historyRecorder = new HistoryRecorder(this, this.history, Date.now, await this.storage.getItem('historyLast') ?? {})
+				this.historyRecorder.recordStart(PLUGIN_VERSION, this.rawConfig)
 			}
 
 			try {
