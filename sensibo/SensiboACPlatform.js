@@ -1,5 +1,5 @@
 import path from 'path'
-import migrateLegacyPersist from './persistMigration.js'
+import { openNowStore } from './persistLayout.js'
 import { parseArmForces } from '../homekit/AutoClimateReact.js'
 import refreshState from './refreshState.js'
 import SensiboApi from './SensiboAPI.js'
@@ -170,6 +170,9 @@ class SensiboACPlatform {
 		})
 
 		this.persistPath = path.join(this.api.user.persistPath(), '/../sensibo-persist')
+		this.nowPath = path.join(this.persistPath, 'now')
+		this.evePath = path.join(this.persistPath, 'eve')
+		this.historyPath = path.join(this.persistPath, 'history')
 
 		/** @type {import("../types.js").PlatformState} */
 		this.emptyState = {
@@ -276,12 +279,7 @@ class SensiboACPlatform {
 
 		this.api.on('didFinishLaunching', async () => {
 			this.log.info('Loading API and devices...')
-			await this.storage.init({
-				dir: this.persistPath,
-				forgiveParseErrors: true
-			})
-
-			await migrateLegacyPersist(this.persistPath, this.storage, this.log.easyDebug)
+			await openNowStore(this.persistPath, this.storage, this.log.easyDebug)
 
 			try {
 				this.log.easyDebug(`index.js didFinishLaunching - running getItem('state'), SensiboAPI() and refreshState()`)

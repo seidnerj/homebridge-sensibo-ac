@@ -79,7 +79,7 @@ class SensiboAccessory {
 			this.loggingService = new FakeGatoHistoryService(type, this.accessory, {
 				log: this.log,
 				storage: 'fs',
-				path: platform.persistPath,
+				path: platform.evePath,
 				// Without new entries (an offline pod's readings are not logged), add nothing instead of the last value
 				disableRepeatLastData: true
 			})

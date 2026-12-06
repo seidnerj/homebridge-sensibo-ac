@@ -84,6 +84,9 @@ test('defaults when only an apiKey is configured', () => {
 	assert.equal(platform.refreshDelay, 5000)
 	assert.equal(platform.pollingInterval, 85000)
 	assert.equal(platform.persistPath, '/hb/sensibo-persist')
+	assert.equal(platform.nowPath, '/hb/sensibo-persist/now')
+	assert.equal(platform.evePath, '/hb/sensibo-persist/eve')
+	assert.equal(platform.historyPath, '/hb/sensibo-persist/history')
 	assert.deepEqual(listeners.map(([event]) => {
 		return event
 	}), ['didFinishLaunching'])
