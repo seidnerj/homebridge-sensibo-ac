@@ -27,11 +27,95 @@ const MAX_LAG = 180 * 1000
 // The sender tries a mismatch again this often; the plugin saves its memory at least this often
 const RESEND = 3 * MINUTE
 const SAVE = 15 * MINUTE
-// Air to walls, hours; the walls hold WALL_RATIO times the air's heat
+// Air to walls, hours; the walls hold WALL_RATIO times the air's heat (the abstract rooms most scenarios run)
 const AIR_WALL_HOURS = 0.04
 const WALL_RATIO = 4
 // What the AC does to the air at full power (high fan), °C/h
 const AC_POWER = 24
+
+/**
+ * @typedef {Object} Room
+ * @property {string} name
+ * @property {number} airWallHours  air to walls, hours
+ * @property {number} wallRatio     the walls hold this many times the air's heat
+ * @property {number} wallHours     walls to base, hours
+ * @property {number} power         what the AC does to the air at full power (high fan), °C/h
+ */
+
+/**
+ * The house's five rooms, fitted to 28 winter days of Eve history (10-minute averages, HEAT, Climate React 24-25,
+ * quiet fan): after a run the air falls toward the walls with a time constant of about 23 minutes (0.25-0.4 °C in 10
+ * minutes, about 1 °C in 30), then the room settles with free-drift time constants of 0.9 h (Master Bedroom, Eve
+ * 0.6), 1.3 h (Kids Bedroom, Study, Eve 1.3-1.4) and 2 h (Living Room, Game Room, Eve 2.6); a low-fan run lifts it
+ * 1 °C in 10-13 minutes. Living Room is the ducted unit, Master Bedroom the larger wall unit, the other three the
+ * identical smaller ones. A joint least-squares fit of those measurements (drop RMS 0.09-0.27 °C per room);
+ * houseRooms.test.js holds the rooms to them. Pod order: Living, Master, Kids, Study, Game.
+ * @type {Room[]}
+ */
+export const HOUSE_ROOMS = [{
+	name: 'Living Room',
+	airWallHours: 0.7,
+	wallRatio: 1.2,
+	wallHours: 1.05,
+	power: 13.1
+}, {
+	name: 'Master Bedroom',
+	airWallHours: 0.7,
+	wallRatio: 1.2,
+	wallHours: 0.18,
+	power: 14.8
+}, {
+	name: 'Kids Bedroom',
+	airWallHours: 0.7,
+	wallRatio: 1.2,
+	wallHours: 0.5,
+	power: 11.3
+}, {
+	name: 'Study',
+	airWallHours: 0.7,
+	wallRatio: 1.2,
+	wallHours: 0.5,
+	power: 11.3
+}, {
+	name: 'Game Room',
+	airWallHours: 0.7,
+	wallRatio: 1.2,
+	wallHours: 1.05,
+	power: 11.3
+}]
+
+/**
+ * The abstract room most scenarios run: walls to base in `wallHours`
+ * @param {number} wallHours
+ * @returns {Room}
+ */
+export function abstractRoom(wallHours) {
+	return {
+		name: `walls ${wallHours} h`,
+		airWallHours: AIR_WALL_HOURS,
+		wallRatio: WALL_RATIO,
+		wallHours,
+		power: AC_POWER
+	}
+}
+
+/**
+ * Moves a room's air and walls on by `hours`
+ * @param {Room} room
+ * @param {{air: number, wall: number}} state  changed in place
+ * @param {number} base  where the walls settle, °C
+ * @param {number[]} heats  what goes into the air besides the walls, °C/h (the AC, sun, a door, other rooms), summed
+ *   in this order after the walls' share
+ * @param {number} hours
+ */
+export function stepRoom(room, state, base, heats, hours) {
+	const exchange = (state.wall - state.air) / room.airWallHours
+
+	state.air += hours * heats.reduce((sum, heat) => {
+		return sum + heat
+	}, exchange)
+	state.wall += hours * (-exchange / room.wallRatio + (base - state.wall) / room.wallHours)
+}
 
 // Item 90: the share of AC_POWER each fan level delivers (an assumption: the AC's capacity scales with its airflow)
 export const FAN_POWER = {
@@ -80,7 +164,8 @@ export function prng(seed) {
  * @property {boolean}   sharedOutdoorUnit  settings.sharedOutdoorUnit
  * @property {number}    seed
  * @property {number}    hours
- * @property {number}    wallHours  walls to base, hours (tau is 3 h in the estimator)
+ * @property {number}    wallHours  walls to base, hours (tau is 3 h in the estimator), for abstractRoom
+ * @property {null|Room[]}  [rooms]  one per pod instead of abstractRoom(wallHours) for all (HOUSE_ROOMS: the house)
  * @property {null|{amplitude: number, periodHours: number}}  baseDrift  every base moves by amplitude * sin over the period
  * @property {Object[]}  [baseRamps]  {from, hours, delta}: every base moves linearly by delta °C over that many hours
  *   from `from`, and stays moved (rev 18 item 75's ramps)
@@ -123,18 +208,27 @@ export function prng(seed) {
  */
 
 /**
- * The settling time constant of a simulated room once its air and walls move together, hours: the slow eigenvalue of
- * the 2-node model (the air holds 1, the walls WALL_RATIO; air to walls AIR_WALL_HOURS, walls to base wallHours)
+ * A room's settling time constant once its air and walls move together, hours: the slow eigenvalue of the 2-node model
+ * (the air holds 1, the walls wallRatio; air to walls airWallHours, walls to base wallHours)
+ * @param {Room} room
+ * @returns {number}
+ */
+export function roomTau(room) {
+	const a = 1 / room.airWallHours
+	const b = a / room.wallRatio + 1 / room.wallHours
+	const trace = a + b
+	const det = a / room.wallHours
+
+	return 2 / (trace - Math.sqrt(trace ** 2 - 4 * det))
+}
+
+/**
+ * The settling time constant of the abstract room with walls to base in `wallHours`, hours
  * @param {number} wallHours
  * @returns {number}
  */
 export function effectiveTau(wallHours) {
-	const a = 1 / AIR_WALL_HOURS
-	const b = a / WALL_RATIO + 1 / wallHours
-	const trace = a + b
-	const det = a / wallHours
-
-	return 2 / (trace - Math.sqrt(trace ** 2 - 4 * det))
+	return roomTau(abstractRoom(wallHours))
 }
 
 /**
@@ -183,6 +277,7 @@ export function simulate(options) {
 		return {
 			index,
 			base,
+			room: options.rooms?.[index] ?? abstractRoom(options.wallHours),
 			air: temperature,
 			wall: temperature,
 			target: options.targets ? options.targets[index] : options.target,
@@ -921,7 +1016,7 @@ export function simulate(options) {
 
 		for (const pod of pods) {
 			const served = pod.physical.on && pod.physical.mode === outdoorMode
-			const power = served ? (pod.physical.mode === 'HEAT' ? 1 : -1) * AC_POWER * FAN_POWER[pod.physical.fanLevel] : 0
+			const power = served ? (pod.physical.mode === 'HEAT' ? 1 : -1) * pod.room.power * FAN_POWER[pod.physical.fanLevel] : 0
 			const pulse = options.pulses.filter(entry => {
 				return entry.pod === pod.index && now >= entry.from && now < entry.to
 			}).reduce((sum, entry) => {
@@ -932,10 +1027,8 @@ export function simulate(options) {
 			})
 				? (DOOR_OUTSIDE - pod.air) / DOOR_HOURS
 				: 0
-			const exchange = (pod.wall - pod.air) / AIR_WALL_HOURS
 
-			pod.air += hours * (exchange + power + pulse + door + exchanged[pod.index])
-			pod.wall += hours * (-exchange / WALL_RATIO + (pod.base + drift + ramped - pod.wall) / options.wallHours)
+			stepRoom(pod.room, pod, pod.base + drift + ramped, [power, pulse, door, exchanged[pod.index]], hours)
 		}
 
 		// Readings, staggered by 15 s per pod; Climate React acts on them in Sensibo at once
