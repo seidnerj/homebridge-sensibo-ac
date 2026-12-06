@@ -48,6 +48,10 @@ export class HistoryRecorder {
 		this.startedAt = now()
 		/** @type {Promise<void> | null} the change fetch running now */
 		this.fetching = null
+		/** @type {Promise<void> | null} a change fetch waiting for the running one */
+		this.followUp = null
+		/** Pods whose event log was fetched in this run (by any fetch) */
+		this.fetchedThisRun = new Set()
 		/** @type {Map<string, number>} when an apiError line was last written, per request path */
 		this.apiErrorAt = new Map()
 	}
@@ -213,6 +217,7 @@ export class HistoryRecorder {
 	 */
 	recordEvents(podId, events) {
 		this.changed.delete(podId)
+		this.fetchedThisRun.add(podId)
 		this.guard(`${podId}'s Sensibo events`, () => {
 			const last = this.last[podId] ??= {}
 			const {
@@ -242,16 +247,27 @@ export class HistoryRecorder {
 	}
 
 	/**
-	 * Fetches Sensibo's event log for each pod whose state changed and whose log no refresh fetched since, spaced
-	 * apart; skipped while a command is being sent. A failed fetch keeps the pod for the next call.
+	 * Fetches Sensibo's event log for each pod whose state changed and whose log no fetch covered since, spaced apart;
+	 * a pod is skipped while a command is being sent and when a fetch fails, and stays for the next call. One fetch runs
+	 * at a time: a call during one runs once after it, for the pods still waiting.
 	 * @returns {Promise<void>}
 	 */
 	fetchChangedEvents() {
-		if (this.fetching) {
-			return this.fetching
+		if (this.followUp) {
+			return this.followUp
 		}
 
-		this.fetching = this.fetchEvents([...this.changed], true).finally(() => {
+		if (this.fetching) {
+			this.followUp = this.fetching.then(() => {
+				this.followUp = null
+
+				return this.fetchChangedEvents()
+			})
+
+			return this.followUp
+		}
+
+		this.fetching = this.fetchEvents([...this.changed]).finally(() => {
 			this.fetching = null
 		})
 
@@ -259,29 +275,29 @@ export class HistoryRecorder {
 	}
 
 	/**
-	 * At startup: one event-log fetch per AC, recording what happened while Homebridge was down
+	 * At startup: each AC whose event log no fetch covered yet in this run waits for one, to record what happened while
+	 * Homebridge was down; it goes through the same queue as the change fetch, so no pod is fetched twice
 	 * @returns {Promise<void>}
 	 */
 	backfill() {
-		const ids = (this.platform.activeAccessories ?? []).filter(accessory => {
-			return accessory.type === 'AirConditioner'
-		}).map(accessory => {
-			return accessory.id
-		})
+		for (const accessory of this.platform.activeAccessories ?? []) {
+			if (accessory.type === 'AirConditioner' && !this.fetchedThisRun.has(accessory.id)) {
+				this.changed.add(accessory.id)
+			}
+		}
 
-		return this.fetchEvents(ids, false)
+		return this.fetchChangedEvents()
 	}
 
 	/**
 	 * @param   {string[]}  ids
-	 * @param   {boolean}   onlyChanged  skip a pod whose change was cleared meanwhile (a refresh fetched its log)
 	 * @returns {Promise<void>}
 	 */
-	async fetchEvents(ids, onlyChanged) {
+	async fetchEvents(ids) {
 		let first = true
 
 		for (const id of ids) {
-			if (this.platform.setProcessing || (onlyChanged && !this.changed.has(id))) {
+			if (this.platform.setProcessing || !this.changed.has(id)) {
 				continue
 			}
 

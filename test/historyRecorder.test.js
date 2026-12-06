@@ -584,3 +584,28 @@ test('coverage: every row of the design\'s coverage table has a record type the 
 
 	assert.ok(written('acStateSeen')[0].requestedTargetTemperature !== undefined, 'the requested target is recorded')
 })
+
+test('the startup backfill and the first change fetch fetch each pod once', async () => {
+	const r = recorder()
+
+	r.recordRefresh(accessory, device())
+
+	const change = r.fetchChangedEvents()
+	const backfill = r.backfill()
+
+	await Promise.all([change, backfill])
+	await r.fetchChangedEvents()
+
+	assert.deepEqual(platform.sensiboApi.calls, [['getDeviceEvents', 'pod1']])
+})
+
+test('a pod the backfill skips while a command is sent is fetched by the next change fetch', async () => {
+	const r = recorder()
+
+	platform.setProcessing = true
+	await r.backfill()
+	platform.setProcessing = false
+	await r.fetchChangedEvents()
+
+	assert.deepEqual(platform.sensiboApi.calls, [['getDeviceEvents', 'pod1']])
+})
