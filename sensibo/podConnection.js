@@ -87,6 +87,7 @@ export function updatePodConnections(platform, devices, now) {
 			if (wasOffline) {
 				platform.offlinePods.delete(device.id)
 				platform.log.info(`${name} - the Sensibo pod is back online, its readings are shown again`)
+				platform.historyRecorder?.recordConnection(device.id, true, null)
 			}
 
 			continue
@@ -103,6 +104,7 @@ export function updatePodConnections(platform, devices, now) {
 
 			platform.offlinePodSuspects.delete(device.id)
 			platform.log.warn(`${name} - the Sensibo pod is offline (${reason}), HomeKit shows its readings as No Response until it is back`)
+			platform.historyRecorder?.recordConnection(device.id, false, reason)
 		}
 
 		platform.offlinePods.set(device.id, reason)

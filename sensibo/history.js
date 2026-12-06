@@ -8,7 +8,7 @@ import { createGzip } from 'zlib'
 
 /**
  * @typedef {object} History
- * @property {(podId: string | null, record: {time: string}) => void} append  queues one JSON line for the pod (null: the
+ * @property {(podId: string | null, record: {time: string, [key: string]: any}) => void} append  queues one JSON line for the pod (null: the
  *   platform), in the month file the record's time falls in; never throws
  * @property {() => Promise<void>} flush  resolves when every queued write is done
  */

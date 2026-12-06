@@ -243,6 +243,12 @@ async function refreshAllDevices(platform) {
 				case 'AirConditioner':
 					// Update AC state, note: updateHomeKit gets called within StateHandler.js, e.g. GET when prop === 'update'
 					accessory.state.update(airConditionerStateFromRefresh(platform, accessory, device))
+					// The recorder never throws, and the guard keeps a future change to it from reaching the refresh
+					try {
+						platform.historyRecorder?.recordRefresh(accessory, device)
+					} catch {
+						log.easyDebug(`${accessory.name} - History: recording the refresh failed`)
+					}
 
 					// Climate React as auto decides from the raw response, but not while a command is being sent: the
 					// refresh is skipped then (rev 16 item 63a)

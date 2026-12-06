@@ -1,4 +1,6 @@
 import path from 'path'
+import { createHistory } from './history.js'
+import { HistoryRecorder } from './historyRecorder.js'
 import { openNowStore } from './persistLayout.js'
 import { parseArmForces } from '../homekit/AutoClimateReact.js'
 import refreshState from './refreshState.js'
@@ -280,6 +282,14 @@ class SensiboACPlatform {
 		this.api.on('didFinishLaunching', async () => {
 			this.log.info('Loading API and devices...')
 			await openNowStore(this.persistPath, this.storage, this.log.easyDebug)
+
+			if (this.enableHistoryStorage) {
+				this.history = createHistory({
+					dir: this.historyPath,
+					log: this.log
+				})
+				this.historyRecorder = new HistoryRecorder(this, this.history, Date.now, await this.storage.getItem('historyLast') ?? {})
+			}
 
 			try {
 				this.log.easyDebug(`index.js didFinishLaunching - running getItem('state'), SensiboAPI() and refreshState()`)

@@ -100,3 +100,21 @@ test('an empty device list rejects the refresh', async () => {
 
 	await assert.rejects(refreshState(platform), /allDevices is not set/)
 })
+
+test('a throwing recorder does not break the refresh', async () => {
+	const {
+		ac, platform
+	} = loopPlatform(async () => {
+		return [acDevice({ targetTemperature: 21 })]
+	})
+
+	platform.historyRecorder = {
+		recordRefresh: () => {
+			throw new Error('disk full')
+		}
+	}
+
+	await refreshState(platform)
+
+	assert.equal(ac.state.targetTemperature, 21)
+})

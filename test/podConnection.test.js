@@ -7,6 +7,7 @@ import AirConditioner from '../homekit/AirConditioner.js'
 import AirQualitySensor from '../homekit/AirQualitySensor.js'
 import HumiditySensor from '../homekit/HumiditySensor.js'
 import refreshState from '../sensibo/refreshState.js'
+import { HistoryRecorder } from '../sensibo/historyRecorder.js'
 import {
 	isPodOffline, podOfflineReason, updatePodConnections
 } from '../sensibo/podConnection.js'
@@ -270,6 +271,11 @@ describe('HomeKit while the pod is offline', () => {
 			refreshDelay: 1,
 			pollingInterval: 0
 		})
+		// The AC's Eve entries come from the history recorder, one per fresh measurement
+		platform.historyRecorder = new HistoryRecorder(platform, {
+			append: () => {},
+			flush: async () => {}
+		}, Date.now, {})
 		platform.sensiboApi.getAllDevices = async () => {
 			return [device]
 		}
@@ -342,7 +348,10 @@ describe('HomeKit while the pod is offline', () => {
 				lastSeen: { secondsAgo: 40 }
 			},
 			measurements: {
-				time: { secondsAgo: 40 },
+				time: {
+					time: new Date(Date.now() - 40000).toISOString(),
+					secondsAgo: 40
+				},
 				temperature: 23.5,
 				humidity: 48
 			}

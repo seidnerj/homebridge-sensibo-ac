@@ -674,24 +674,9 @@ class AirConditioner extends SensiboAccessory {
 	}
 
 	updateHomeKit() {
-		// An offline pod's readings are frozen: they are neither logged nor pushed, reads answer No Response (StateManager)
+		// An offline pod's readings are frozen: they are not pushed, reads answer No Response (StateManager). Eve's history
+		// gets each fresh measurement from the history recorder (sensibo/historyRecorder.js), not from HomeKit updates.
 		const readingsLive = !this.podOffline()
-
-		// log new state with FakeGato
-		if (this.loggingService && readingsLive) {
-			this.log.easyDebug(`${this.name} - Making FakeGato log entry`)
-
-			const logEntry = {
-				time: Math.floor((new Date()).getTime() / 1000),
-				temp: this.state.currentTemperature
-			}
-
-			if (!this.disableHumidity || this.DryService) {
-				logEntry.humidity = this.state.relativeHumidity
-			}
-
-			this.loggingService.addEntry(logEntry)
-		}
 
 		if (this.ClimateReactService) {
 			const smartModeEnabledState = this.state?.smartMode?.enabled ?? false
