@@ -1,0 +1,81 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+	eventKey, selectNewEvents
+} from '../sensibo/sensiboEvents.js'
+
+/**
+ * An event shaped like Sensibo's /events entries (6 Dec 2026 probe)
+ * @param   {string}       timestamp
+ * @param   {number}       eventKind
+ * @param   {string|null}  requestId
+ * @returns {object}
+ */
+function event(timestamp, eventKind, requestId) {
+	return {
+		objectId: 'pod1',
+		objectKind: 'device',
+		eventKind,
+		timestamp,
+		details: requestId ? { requestId } : {},
+		eventDescription: 'ac state changed'
+	}
+}
+
+const a = event('2026-12-06T06:40:14Z', 1000000, 'U2xJHpKpwz')
+const b = event('2026-12-06T06:41:00Z', 1000000, 'Q9')
+const c = event('2026-12-06T06:41:00Z', 3000000, null)
+
+test('eventKey joins time, kind and request id', () => {
+	assert.equal(eventKey(a), '2026-12-06T06:40:14Z|1000000|U2xJHpKpwz')
+	assert.equal(eventKey(c), '2026-12-06T06:41:00Z|3000000|')
+})
+
+test('first call returns all, oldest first', () => {
+	const {
+		fresh, cursor
+	} = selectNewEvents([c, b, a], null)
+
+	assert.deepEqual(fresh, [a, b, c])
+	assert.deepEqual(cursor, {
+		time: '2026-12-06T06:41:00Z',
+		keys: [eventKey(b), eventKey(c)]
+	})
+})
+
+test('second call with the cursor returns only newer events', () => {
+	const first = selectNewEvents([b, a], null)
+	const d = event('2026-12-06T07:00:00Z', 1000000, 'Z1')
+	const { fresh } = selectNewEvents([d, b, a], first.cursor)
+
+	assert.deepEqual(fresh, [d])
+})
+
+test('same-second events with different keys are both kept; a repeat of one is not', () => {
+	const first = selectNewEvents([b, a], null)
+	const {
+		fresh, cursor
+	} = selectNewEvents([c, b, a], first.cursor)
+
+	assert.deepEqual(fresh, [c])
+	assert.deepEqual(cursor.keys, [eventKey(b), eventKey(c)])
+	assert.deepEqual(selectNewEvents([c, b, a], cursor).fresh, [])
+})
+
+test('unsorted input is sorted by timestamp', () => {
+	const d = event('2026-12-06T07:00:00Z', 1000000, 'Z1')
+
+	assert.deepEqual(selectNewEvents([b, d, a], null).fresh.map(eventKey), [a, b, d].map(eventKey))
+})
+
+test('no events keeps the cursor', () => {
+	const cursor = {
+		time: '2026-12-06T06:41:00Z',
+		keys: [eventKey(b)]
+	}
+
+	assert.deepEqual(selectNewEvents([], cursor), {
+		fresh: [],
+		cursor
+	})
+})
