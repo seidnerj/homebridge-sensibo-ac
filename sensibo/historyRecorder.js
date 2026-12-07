@@ -54,6 +54,8 @@ export class HistoryRecorder {
 		this.fetchedThisRun = new Set()
 		/** @type {Map<string, number>} when an apiError line was last written, per request path */
 		this.apiErrorAt = new Map()
+		/** @type {Promise<void>} the chain of historyLast saves */
+		this.saving = Promise.resolve()
 	}
 
 	/**
@@ -101,10 +103,36 @@ export class HistoryRecorder {
 		}
 	}
 
+	/**
+	 * Saves what was last recorded as it is now, once every line appended so far is written, so after a restart the
+	 * saved state never runs ahead of the lines on disk (which would lose records). Saves run in order.
+	 */
 	save() {
-		Promise.resolve(this.platform.storage.setItem('historyLast', this.last)).catch(error => {
-			this.platform.log.easyDebug(`History - saving historyLast failed: ${error?.message ?? error}`)
-		})
+		const snapshot = structuredClone(this.last)
+
+		this.saving = this.saving
+			.then(() => {
+				return this.history.flush()
+			})
+			.then(() => {
+				return this.platform.storage.setItem('historyLast', snapshot)
+			})
+			.catch(error => {
+				this.platform.log.easyDebug(`History - saving historyLast failed: ${error?.message ?? error}`)
+			})
+	}
+
+	/**
+	 * Resolves once every queued line and save is written (Homebridge's shutdown waits a few seconds); never rejects
+	 * @returns {Promise<void>}
+	 */
+	async flush() {
+		try {
+			await this.saving
+			await this.history.flush()
+		} catch (error) {
+			this.platform.log.easyDebug(`History - flushing failed: ${error?.message ?? error}`)
+		}
 	}
 
 	/**

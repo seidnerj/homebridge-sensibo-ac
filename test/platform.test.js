@@ -89,7 +89,28 @@ test('defaults when only an apiKey is configured', () => {
 	assert.equal(platform.historyPath, '/hb/sensibo-persist/history')
 	assert.deepEqual(listeners.map(([event]) => {
 		return event
-	}), ['didFinishLaunching'])
+	}), ['didFinishLaunching', 'shutdown'])
+})
+
+test('shutdown flushes the history\'s queued lines and cursor', () => {
+	const {
+		platform, listeners
+	} = construct({ apiKey: 'k' })
+	const [, onShutdown] = listeners.find(([event]) => {
+		return event === 'shutdown'
+	})
+	let flushed = 0
+
+	platform.historyRecorder = {
+		flush: async () => {
+			flushed++
+		}
+	}
+	onShutdown()
+
+	assert.equal(flushed, 1)
+	delete platform.historyRecorder
+	assert.doesNotThrow(onShutdown)
 })
 
 test('configured values override the defaults', () => {

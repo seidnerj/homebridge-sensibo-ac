@@ -354,6 +354,11 @@ class SensiboACPlatform {
 				this.log.warn('Deprecation warning: The disableDry and disableFan options have been deprecated, please use modesToExclude instead. See README.md for more details')
 			}
 		})
+
+		// Homebridge exits a few seconds after shutdown: enough to write the queued history lines and then their cursor
+		this.api.on('shutdown', () => {
+			this.historyRecorder?.flush()
+		})
 	}
 
 	/**

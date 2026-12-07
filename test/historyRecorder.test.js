@@ -275,9 +275,84 @@ test('the last recorded values are saved to the now store', async () => {
 	platform.storage.setItem = async (key, value) => {
 		saved[key] = value
 	}
-	recorder().recordRefresh(accessory, device())
+
+	const r = recorder()
+
+	r.recordRefresh(accessory, device())
+	await r.flush()
 
 	assert.equal(saved.historyLast.pod1.measurementTime, '2026-12-06T14:59:30Z')
+})
+
+test('the cursor is saved only after the lines appended before it are written, as it was then', async () => {
+	const saves = []
+	let release
+
+	history.flush = () => {
+		return new Promise(resolve => {
+			release = resolve
+		})
+	}
+	platform.storage.setItem = async (key, value) => {
+		saves.push(value)
+	}
+
+	const r = recorder()
+
+	r.recordRefresh(accessory, device())
+	await new Promise(resolve => {
+		setImmediate(resolve)
+	})
+
+	assert.deepEqual(saves, [], 'not saved while its lines are still queued')
+
+	r.last.pod1.measurementTime = 'changed later'
+	release()
+	await new Promise(resolve => {
+		setImmediate(resolve)
+	})
+
+	assert.equal(saves.length, 1)
+	assert.equal(saves[0].pod1.measurementTime, '2026-12-06T14:59:30Z')
+})
+
+test('saves are written in order and flush waits for the last one', async () => {
+	const saves = []
+
+	platform.storage.setItem = async (key, value) => {
+		await new Promise(resolve => {
+			setTimeout(resolve, saves.length === 0 ? 20 : 0)
+		})
+		saves.push(value.pod1.measurementTime)
+	}
+
+	const r = recorder()
+
+	r.recordRefresh(accessory, device())
+	r.recordRefresh(accessory, device({
+		measurements: {
+			time: {
+				time: '2026-12-06T15:01:00Z',
+				secondsAgo: 5
+			},
+			temperature: 22.6,
+			humidity: 60
+		}
+	}))
+	await r.flush()
+
+	assert.deepEqual(saves, ['2026-12-06T14:59:30Z', '2026-12-06T15:01:00Z'])
+})
+
+test('flush never rejects when saving fails', async () => {
+	platform.storage.setItem = async () => {
+		throw new Error('disk full')
+	}
+
+	const r = recorder()
+
+	r.recordRefresh(accessory, device())
+	await assert.doesNotReject(r.flush())
 })
 
 test('a restored state does not re-write an unchanged pod', () => {
