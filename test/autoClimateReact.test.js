@@ -364,3 +364,44 @@ describe('climateReactAsAuto in v3', () => {
 		assert.deepEqual([state.active, state.auto, state.direction, state.manualMode, state.target], [true, false, 'HEAT', 'HEAT', 21])
 	})
 })
+
+test('the history gets a repeated wait, memory, group or gap event once, and again after it was gone; other events every time', () => {
+	const {
+		ac, platform
+	} = makeAirConditioner({ climateReactAsAuto: true }, {})
+	const recorded = []
+
+	platform.historyRecorder = {
+		recordAuto: (podId, event) => {
+			recorded.push(`${podId} ${event.type} ${event.reason ?? ''}`)
+		}
+	}
+
+	const auto = ac.autoClimateReact
+	const wait = reason => {
+		return {
+			type: 'wait',
+			reason
+		}
+	}
+	const phase = {
+		type: 'phase',
+		from: 'REST',
+		to: 'ARMED',
+		reason: 'estimate'
+	}
+
+	auto.logEvents([wait('A'), phase])
+	auto.logEvents([wait('A'), phase])
+	auto.logEvents([wait('B'), {
+		type: 'gap',
+		reason: 'G'
+	}])
+	auto.logEvents([{
+		type: 'gap',
+		reason: 'G'
+	}])
+	auto.logEvents([wait('B')])
+
+	assert.deepEqual(recorded, ['pod1 wait A', 'pod1 phase estimate', 'pod1 phase estimate', 'pod1 wait B', 'pod1 gap G', 'pod1 wait B'])
+})

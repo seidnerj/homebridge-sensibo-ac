@@ -445,6 +445,37 @@ describe('HomeKit while the pod is offline', () => {
 		assert.equal(log.infos.length, 1)
 	})
 
+	test('refreshes through offline, online and offline again write one connection record per change, and readings only while online', async () => {
+		const {
+			platform, refresh
+		} = refreshedAc()
+		const lines = []
+
+		platform.historyRecorder.history = {
+			append: (podId, record) => {
+				lines.push([podId, record])
+			},
+			flush: async () => {}
+		}
+
+		await refresh(offlineDevice({}))
+		await refresh(offlineDevice({}))
+		await refresh(freshDevice(22))
+		await refresh(freshDevice(22.5))
+		await refresh(offlineDevice({}))
+
+		const kinds = lines.filter(([, record]) => {
+			return record.type === 'connection' || record.type === 'measurements'
+		}).map(([podId, record]) => {
+			return record.type === 'connection' ? `${podId} ${record.online ? 'online' : 'offline'}` : `${podId} reading ${record.measurements.temperature}`
+		})
+
+		assert.deepEqual(kinds, ['pod1 offline', 'pod1 online', 'pod1 reading 22', 'pod1 reading 22.5', 'pod1 offline'])
+		assert.equal(lines.find(([, record]) => {
+			return record.type === 'connection'
+		})[1].reason, 'Sensibo reports it is not connected, reading 528 min old')
+	})
+
 	test('one not alive fetch of a pod seen recently keeps its readings in HomeKit and logs nothing', async () => {
 		const {
 			ac, humiditySensor, fakeGato, log, refresh
