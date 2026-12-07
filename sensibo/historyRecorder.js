@@ -19,7 +19,7 @@ const PLATFORM_KEY = '_platform'
  * @property {string} [measurementTime]  the last measurement's own time
  * @property {string} [acState]  the last acState, as JSON without its timestamp
  * @property {string} [smartMode]  the last smartMode, as JSON
- * @property {import('./sensiboEvents.js').EventCursor | null} [eventCursor]  the last Sensibo event recorded
+ * @property {import('./sensiboEvents.js').EventCursor | null} [eventCursor]  which Sensibo events were recorded
  * @property {Record<string, string>} [learned]  the last learned values, as JSON per field
  * @property {Record<string, string>} [config]  (platform only) the config at the last start, as JSON per key
  */
