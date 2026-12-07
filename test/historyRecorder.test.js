@@ -406,7 +406,9 @@ function sensiboEvent(timestamp, requestId) {
 test('events are copied as is, oldest first, with the requested target', () => {
 	accessory.autoClimateReact = { state: { target: 23 } }
 
-	const r = recorder()
+	const r = new HistoryRecorder(platform, history, () => {
+		return NOW
+	}, { pod1: { targets: [['2026-12-06T14:00:00.000Z', 23]] } })
 	const newer = sensiboEvent('2026-12-06T14:50:00Z', 'B')
 	const older = sensiboEvent('2026-12-06T14:40:00Z', 'A')
 
@@ -419,6 +421,7 @@ test('events are copied as is, oldest first, with the requested target', () => {
 		type: 'event',
 		event: older,
 		requestedTargetTemperature: 23,
+		requestedTargetTemperatureUnit: 'C',
 		backfilled: true
 	}, {
 		time: '2026-12-06T14:50:00Z',
@@ -426,8 +429,72 @@ test('events are copied as is, oldest first, with the requested target', () => {
 		type: 'event',
 		event: newer,
 		requestedTargetTemperature: 23,
+		requestedTargetTemperatureUnit: 'C',
 		backfilled: true
 	}])
+})
+
+test('an event gets the target the plugin wanted at the event\'s time, not at the fetch', () => {
+	let now = NOW
+	const r = new HistoryRecorder(platform, history, () => {
+		return now
+	}, {})
+
+	accessory.autoClimateReact = { state: { target: 23 } }
+	r.recordRefresh(accessory, device())
+	now += 10 * 60 * 1000
+	accessory.autoClimateReact.state.target = 25
+	r.recordAuto('pod1', { type: 'phase' })
+	now += 5 * 60 * 1000
+	r.recordEvents('pod1', [
+		sensiboEvent('2026-12-06T15:12:00Z', 'AFTER'),
+		sensiboEvent('2026-12-06T15:05:00Z', 'BETWEEN'),
+		sensiboEvent('2026-12-06T14:50:00Z', 'BEFORE')
+	])
+
+	assert.deepEqual(written('event').map(line => {
+		return [line.event.details.requestId, line.requestedTargetTemperature]
+	}), [['BEFORE', null], ['BETWEEN', 23], ['AFTER', 25]])
+})
+
+test('the requested target is written in the AC\'s own unit, with the unit', () => {
+	accessory.temperatureUnit = 'F'
+	accessory.usesFahrenheit = true
+	accessory.state.targetTemperature = 24
+
+	const r = recorder()
+
+	r.recordRefresh(accessory, device({
+		acState: {
+			on: true,
+			mode: 'cool',
+			targetTemperature: 75,
+			temperatureUnit: 'F',
+			fanLevel: 'low'
+		}
+	}))
+	r.recordHomeKit('pod1', 'targetTemperature', 23, 24)
+
+	assert.deepEqual([written('acStateSeen')[0], written('homekit')[0]].map(line => {
+		return [line.requestedTargetTemperature, line.requestedTargetTemperatureUnit]
+	}), [[75.2, 'F'], [75.2, 'F']])
+})
+
+test('the remembered targets keep one day, and the last one before it', () => {
+	let now = NOW
+	const r = new HistoryRecorder(platform, history, () => {
+		return now
+	}, {})
+
+	for (const target of [20, 21, 22, 23, 24]) {
+		accessory.state.targetTemperature = target
+		r.recordAuto('pod1', { type: 'phase' })
+		now += 10 * 60 * 60 * 1000
+	}
+
+	assert.deepEqual(r.last.pod1.targets.map(([, target]) => {
+		return target
+	}), [21, 22, 23, 24])
 })
 
 test('an event after the recorder started is not marked backfilled', () => {

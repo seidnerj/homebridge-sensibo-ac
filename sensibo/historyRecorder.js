@@ -9,6 +9,8 @@ const API_ERROR_SPACING_MILLISECONDS = 60 * 1000
 const SECRET_CONFIG_KEYS = new Set(['apiKey', 'username', 'password'])
 // The key in `last` for records that belong to no pod
 const PLATFORM_KEY = '_platform'
+// How long the targets the plugin wanted are remembered, for events Sensibo lists late (as sensiboEvents.js remembers keys)
+const TARGET_MEMORY_MILLISECONDS = 24 * 60 * 60 * 1000
 
 /**
  * @typedef {import('./history.js').History} History
@@ -20,6 +22,8 @@ const PLATFORM_KEY = '_platform'
  * @property {string} [acState]  the last acState, as JSON without its timestamp
  * @property {string} [smartMode]  the last smartMode, as JSON
  * @property {import('./sensiboEvents.js').EventCursor | null} [eventCursor]  which Sensibo events were recorded
+ * @property {Array<[string, number | null]>} [targets]  when the target the plugin wanted changed, and to what, oldest
+ *   first
  * @property {Record<string, string>} [learned]  the last learned values, as JSON per field
  * @property {Record<string, string>} [config]  (platform only) the config at the last start, as JSON per key
  */
@@ -77,6 +81,71 @@ export class HistoryRecorder {
 		const accessory = this.accessoryOf(podId)
 
 		return accessory?.autoClimateReact?.state?.target ?? accessory?.state?.targetTemperature ?? null
+	}
+
+	/**
+	 * Notes the target the plugin wants now when it changed, so an event fetched later gets the target of its own time.
+	 * Keeps a day of changes, and the last one before it.
+	 * @param   {string}   podId
+	 * @returns {boolean}  whether it changed (the caller saves)
+	 */
+	noteTarget(podId) {
+		const target = this.requestedTarget(podId)
+		const targets = (this.last[podId] ??= {}).targets ??= []
+
+		if (targets.length > 0 && targets[targets.length - 1][1] === target) {
+			return false
+		}
+
+		const now = this.now()
+		const cutoff = now - TARGET_MEMORY_MILLISECONDS
+		let first = 0
+
+		targets.push([new Date(now).toISOString(), target])
+
+		while (first + 1 < targets.length && Date.parse(targets[first + 1][0]) <= cutoff) {
+			first++
+		}
+
+		targets.splice(0, first)
+
+		return true
+	}
+
+	/**
+	 * @param   {string}  podId
+	 * @param   {string}  time  ISO
+	 * @returns {number | null}  the target the plugin wanted at that time, null when it had noted none yet
+	 */
+	targetAt(podId, time) {
+		const at = Date.parse(time)
+		let target = null
+
+		for (const [since, value] of this.last[podId]?.targets ?? []) {
+			if (Date.parse(since) > at) {
+				break
+			}
+
+			target = value
+		}
+
+		return target
+	}
+
+	/**
+	 * A requested target (°C, as the plugin holds it) as record fields in the AC's own unit, so it compares with the
+	 * acState's targetTemperature
+	 * @param   {string}         podId
+	 * @param   {number | null}  target
+	 * @returns {{requestedTargetTemperature: number | null, requestedTargetTemperatureUnit: string}}
+	 */
+	requestedTargetFields(podId, target) {
+		const unit = this.accessoryOf(podId)?.temperatureUnit === 'F' ? 'F' : 'C'
+
+		return {
+			requestedTargetTemperature: target === null || unit === 'C' ? target : Math.round((target * 1.8 + 32) * 10) / 10,
+			requestedTargetTemperatureUnit: unit
+		}
 	}
 
 	/**
@@ -143,8 +212,8 @@ export class HistoryRecorder {
 	 */
 	recordRefresh(accessory, device) {
 		this.guard(`${device.id}'s refresh`, () => {
+			let wrote = this.noteTarget(device.id)
 			const last = this.last[device.id] ??= {}
-			let wrote = false
 			const measurementTime = device.measurements?.time?.time
 
 			if (measurementTime && measurementTime !== last.measurementTime && !isPodOffline(this.platform, device.id)) {
@@ -174,7 +243,7 @@ export class HistoryRecorder {
 						source: 'plugin',
 						type: 'acStateSeen',
 						acState: device.acState,
-						requestedTargetTemperature: this.requestedTarget(device.id)
+						...this.requestedTargetFields(device.id, this.requestedTarget(device.id))
 					})
 				}
 			}
@@ -260,15 +329,13 @@ export class HistoryRecorder {
 				return
 			}
 
-			const requestedTargetTemperature = this.requestedTarget(podId)
-
 			for (const event of fresh) {
 				this.history.append(podId, {
 					time: event.timestamp,
 					source: 'sensibo',
 					type: 'event',
 					event,
-					requestedTargetTemperature,
+					...this.requestedTargetFields(podId, this.targetAt(podId, event.timestamp)),
 					backfilled: Date.parse(event.timestamp) < this.startedAt
 				})
 			}
@@ -358,13 +425,17 @@ export class HistoryRecorder {
 	 */
 	recordHomeKit(podId, prop, from, to) {
 		this.guard(`${podId}'s HomeKit change`, () => {
+			if (this.noteTarget(podId)) {
+				this.save()
+			}
+
 			this.write(podId, {
 				source: 'plugin',
 				type: 'homekit',
 				prop,
 				from,
 				to,
-				requestedTargetTemperature: prop === 'targetTemperature' ? to : this.requestedTarget(podId)
+				...this.requestedTargetFields(podId, prop === 'targetTemperature' ? /** @type {number} */ (to) : this.requestedTarget(podId))
 			})
 		})
 	}
@@ -376,6 +447,10 @@ export class HistoryRecorder {
 	 */
 	recordAuto(podId, event) {
 		this.guard(`${podId}'s AUTO event`, () => {
+			if (this.noteTarget(podId)) {
+				this.save()
+			}
+
 			const {
 				type, ...fields
 			} = event
@@ -426,6 +501,10 @@ export class HistoryRecorder {
 	 */
 	recordSend(podId, send) {
 		this.guard(`${podId}'s send`, () => {
+			if (this.noteTarget(podId)) {
+				this.save()
+			}
+
 			this.write(podId, {
 				source: 'plugin',
 				type: 'send',
