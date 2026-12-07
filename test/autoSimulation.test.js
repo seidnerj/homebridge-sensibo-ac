@@ -2942,8 +2942,10 @@ function sunLine(peaks) {
 	return `peak past the target p90 ${quantile(peaks, 0.9).toFixed(2)} °C, median ${quantile(peaks, 0.5).toFixed(2)} °C, max ${Math.max(...peaks).toFixed(2)} °C over ${peaks.length} pods`
 }
 
-// F2 cells over the bound, by `${restartDrift}/${wallHours}`: todos, numbers in the reason
-const SUN_TODO = new Map([['0/12', 'p90 2.86 °C, median 1.90 °C, max 3.19 °C over 50 pods; the other three cells 2.17-2.36 °C, all 200 pods pooled reported by the test']])
+// F2 cells over the bound, by `${restartDrift}/${wallHours}`: todos, numbers in the reason. None since the room guard
+// arms COOL on a fast rise without the opposite-mode memory's evidence (0/12 was p90 2.86 °C, now 2.33 °C)
+/** @type {Map<string, string>} */
+const SUN_TODO = new Map()
 
 test(`item 79 F2: real sun on winter rooms at target 23, walls ${SUN_WALLS.join('/')} h, restartDrift 0 and 1, 20% 429s, ${SUN_RUNS * 5} pods a cell: the p90 peak past the target is at most 2.5 °C (${SUN_TODO.size} cell(s) todo)`, t => {
 	const failures = []
@@ -2968,6 +2970,9 @@ test(`item 79 F2: real sun on winter rooms at target 23, walls ${SUN_WALLS.join(
 	t.diagnostic(`all cells pooled (reported): ${sunLine(pooled)}`)
 	assert.deepEqual(failures, [])
 })
+
+// Measured with the settings matrix's F2 at the live cell (house rooms, restartDrift 0, 10 runs, 7 Dec)
+test.todo('F2 house rooms: Living Room\'s p90 peak past the target is at most 2.5 °C: measured 3.44 °C over 10 pods (the other four rooms 2.10-2.30 °C, the house pooled 2.48 °C, at the bound; quiet fan 2.54 °C). Living Room (walls 1.05 h, the ducted unit) arms COOL a median 52 min into the sun, by the room guard at 37-58 min or the estimate sustained: the guard stays quiet for 60 min after the morning HEAT run while the room keeps rising. Of its top-30% mean peak 3.11 °C, the late arming accounts for 2.18 °C, the stored HEAT 0.79 °C, the start after arming 0.12 °C')
 
 for (const [cell, numbers] of SUN_TODO) {
 	const [restartDrift, wallHours] = cell.split('/').map(Number)

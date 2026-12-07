@@ -844,8 +844,9 @@ const FAMILIES = [{
 	}
 }]
 // Bounds a cell misses, by `${cellLabel(cell)}/${family}`: todos with the measured numbers (first run, 5 Dec, on
-// 117d743's simulator). The live cell's F2 walls 12 h is autoSimulation.test.js's SUN_TODO 0/12. S's band (24-26.5
-// heating, 23.5-26 cooling) and F2's 2.5 °C were set at overshoot 1; overshoot 2 stops HEAT at target + 2 by design.
+// 117d743's simulator; F2 re-measured 7 Dec once the room guard armed COOL on a fast rise, which met F2 in the live,
+// fast and shared cells at overshoot 1). S's band (24-26.5 heating, 23.5-26 cooling) and F2's 2.5 °C were set at
+// overshoot 1; overshoot 2 stops HEAT at target + 2 by design.
 // Manual low and quiet give the same numbers (both always run low)
 const MATRIX_TODO = new Map([
 	['manual low, drift 1, overshoot 2, shared on, force-off log-only/LS', 'no stop was lost in 3 of 3 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1373 min a pod-day'],
@@ -853,37 +854,30 @@ const MATRIX_TODO = new Map([
 	['manual low, drift 0, overshoot 1, shared off, force-off armed/LS', 'no stop was lost in 10 of 10 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1332 min a pod-day'],
 	['quiet, drift 0, overshoot 1, shared off, force-off armed/LS', 'no stop was lost in 10 of 10 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1332 min a pod-day'],
 	['quiet, drift 0, overshoot 2, shared off, force-off log-only/LS', 'no stop was lost in 3 of 3 seeds: at low fan the base 18 room (walls 2 h) levels off under its stop, AC on about 1389 min a pod-day'],
-	['manual high, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 12: p90 peak past the target 2.86 °C over 50 pods; house: p90 peak past the target 2.78 °C over 50 pods'],
 	['manual high, drift 1, overshoot 1, shared off, force-off armed/S', 'under 90% of pod 0 in band: base 27 walls 5: 1 runs with 0.89-0.89 of pod 0 in band'],
 	['manual low, drift 1, overshoot 2, shared on, force-off log-only/W', '4 COOL starts with sharedOutdoorUnit, over 10% of 4 without'],
 	['manual low, drift 1, overshoot 2, shared on, force-off log-only/S', 'under 90% of pod 0 in band: base 18 walls 5: 3 runs with 0.88-0.89 of pod 0 in band'],
 	['manual low, drift 1, overshoot 2, shared on, force-off log-only/X', '6 of 60 pods (walls 5/12: 4 of 40, house: 2 of 20) stuck past the right mode\'s start line'],
-	['manual low, drift 1, overshoot 2, shared on, force-off log-only/F2', 'walls 5: p90 peak past the target 3.59 °C over 15 pods; house: p90 peak past the target 2.56 °C over 15 pods'],
+	['manual low, drift 1, overshoot 2, shared on, force-off log-only/F2', 'walls 5: p90 peak past the target 3.29 °C over 15 pods; house: p90 peak past the target 2.56 °C over 15 pods'],
 	['quiet, drift 1, overshoot 1, shared on, force-off armed/X', '5 of 60 pods (walls 5/12: 3 of 40, house: 2 of 20) stuck past the right mode\'s start line'],
 	['manual low, drift 0, overshoot 1, shared off, force-off armed/S', 'base 18 walls 2 seed 7: would force start with no loss injected: pod 3 base 19: 3.0m ARMED(HEAT) (user, room rule)'],
 	['manual low, drift 0, overshoot 1, shared off, force-off armed/MG', '11 of 75 pod-days with a COOL start the HEAT-only twin did not need (walls 5/12: 6 of 50, house: 5 of 25)'],
-	['manual low, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.53 °C over 50 pods; walls 12: p90 peak past the target 2.70 °C over 50 pods; house: p90 peak past the target 2.71 °C over 50 pods'],
+	['manual low, drift 0, overshoot 1, shared off, force-off armed/F2', 'house: p90 peak past the target 2.54 °C over 50 pods (walls 5 2.25 °C, walls 12 2.30 °C)'],
 	['manual high, drift 0, overshoot 2, shared off, force-off armed/S', 'under 90% of pod 0 in band: base 18 walls 2: 10 runs with 0.73-0.76 of pod 0 in band, base 18 walls 5: 10 runs with 0.87-0.89 of pod 0 in band, base 27 walls 2: 10 runs with 0.88-0.90 of pod 0 in band'],
 	['manual high, drift 0, overshoot 2, shared off, force-off armed/X', '3 of 150 pods (walls 5/12: 3 of 100, house: 0 of 50) stuck past the right mode\'s start line'],
-	['manual high, drift 0, overshoot 2, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.74 °C over 50 pods; walls 12: p90 peak past the target 3.62 °C over 50 pods; house: p90 peak past the target 3.13 °C over 50 pods'],
+	['manual high, drift 0, overshoot 2, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.74 °C over 50 pods; walls 12: p90 peak past the target 3.18 °C over 50 pods; house: p90 peak past the target 3.11 °C over 50 pods'],
 	['fast, drift 0, overshoot 2, shared on, force-off armed/W', '5 COOL starts with sharedOutdoorUnit, over 10% of 4 without'],
 	['fast, drift 0, overshoot 2, shared on, force-off armed/S', 'under 90% of pod 0 in band: base 18 walls 2: 3 runs with 0.73-0.76 of pod 0 in band, base 18 walls 5: 3 runs with 0.88-0.89 of pod 0 in band, base 27 walls 2: 3 runs with 0.83-0.84 of pod 0 in band, base 27 walls 5: 2 runs with 0.88-0.89 of pod 0 in band'],
 	['fast, drift 0, overshoot 2, shared on, force-off armed/X', '10 of 60 pods (walls 5/12: 6 of 40, house: 4 of 20) stuck past the right mode\'s start line'],
-	['fast, drift 0, overshoot 2, shared on, force-off armed/F2', 'walls 5: p90 peak past the target 2.76 °C over 15 pods; walls 12: p90 peak past the target 3.27 °C over 15 pods; house: p90 peak past the target 3.23 °C over 15 pods'],
+	['fast, drift 0, overshoot 2, shared on, force-off armed/F2', 'walls 5: p90 peak past the target 2.78 °C over 15 pods; walls 12: p90 peak past the target 3.17 °C over 15 pods; house: p90 peak past the target 3.06 °C over 15 pods'],
 	['quiet, drift 0, overshoot 1, shared off, force-off armed/S', 'base 18 walls 2 seed 7: would force start with no loss injected: pod 3 base 19: 3.0m ARMED(HEAT) (user, room rule)'],
 	['quiet, drift 0, overshoot 1, shared off, force-off armed/MG', '11 of 75 pod-days with a COOL start the HEAT-only twin did not need (walls 5/12: 6 of 50, house: 5 of 25)'],
-	['quiet, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.53 °C over 50 pods; walls 12: p90 peak past the target 2.70 °C over 50 pods; house: p90 peak past the target 2.71 °C over 50 pods'],
-	['manual high, drift 0, overshoot 1, shared on, force-off armed/F2', 'walls 12: p90 peak past the target 2.90 °C over 50 pods; house: p90 peak past the target 2.79 °C over 50 pods'],
+	['quiet, drift 0, overshoot 1, shared off, force-off armed/F2', 'house: p90 peak past the target 2.54 °C over 50 pods (walls 5 2.25 °C, walls 12 2.30 °C)'],
 	['manual high, drift 1, overshoot 2, shared off, force-off armed/S', 'under 90% of pod 0 in band: base 18 walls 2: 3 runs with 0.82-0.84 of pod 0 in band'],
 	['fast, drift 1, overshoot 1, shared off, force-off log-only/S', 'under 90% of pod 0 in band: base 27 walls 5: 1 runs with 0.88-0.88 of pod 0 in band'],
 	['fast, drift 0, overshoot 1, shared off, force-off armed/MG', '11 of 75 pod-days with a COOL start the HEAT-only twin did not need (walls 5/12: 6 of 50, house: 5 of 25)'],
-	['fast, drift 0, overshoot 1, shared off, force-off armed/F2', 'walls 5: p90 peak past the target 2.54 °C over 50 pods; walls 12: p90 peak past the target 2.80 °C over 50 pods; house: p90 peak past the target 2.74 °C over 50 pods'],
-	['manual high, drift 0, overshoot 1, shared off, force-off log-only/F2', 'walls 12: p90 peak past the target 2.86 °C over 50 pods; house: p90 peak past the target 2.81 °C over 50 pods'],
 	['quiet, drift 0, overshoot 2, shared off, force-off log-only/S', 'under 90% of pod 0 in band: base 18 walls 5: 3 runs with 0.81-0.82 of pod 0 in band, base 27 walls 2: 3 runs with 0.82-0.83 of pod 0 in band'],
-	['quiet, drift 0, overshoot 2, shared off, force-off log-only/F2', 'walls 5: p90 peak past the target 2.97 °C over 15 pods; walls 12: p90 peak past the target 3.85 °C over 15 pods; house: p90 peak past the target 3.08 °C over 15 pods'],
-	// Since the target became a floor in a HEAT season (2.16 °C before): rooms settling just under 23 now heat to the
-	// stop at 24 before the sun comes
-	['manual high, drift 0, overshoot 1, shared on, force-off log-only/F2', 'walls 12: p90 peak past the target 2.55 °C over 15 pods; house: p90 peak past the target 2.79 °C over 15 pods']
+	['quiet, drift 0, overshoot 2, shared off, force-off log-only/F2', 'walls 5: p90 peak past the target 2.97 °C over 15 pods; walls 12: p90 peak past the target 3.46 °C over 15 pods; house: p90 peak past the target 3.08 °C over 15 pods']
 ])
 
 /**
