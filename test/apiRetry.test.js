@@ -151,7 +151,7 @@ describe('SensiboAPI retries', () => {
 		assert.ok(calls.every(call => {
 			return call.method === 'post' && call.url === '/pods/dev1/acStates'
 		}))
-		assert.deepEqual(platform.logs.info, [`Sensibo API recovered after 1 retry/retries: ${podsURL}/acStates`])
+		assert.deepEqual(platform.logs.info, [`Sensibo API recovered after 1 retry/retries (429): ${podsURL}/acStates`])
 	})
 
 	it('retries a 429 on a PATCH (syncDeviceState) too', async () => {
@@ -268,7 +268,7 @@ describe('SensiboAPI retries', () => {
 		const { error } = await settle(api.resetFilterIndicator('dev1'))
 
 		assert.equal(error, undefined)
-		assert.deepEqual(platform.logs.info, [`Sensibo API recovered after 3 retry/retries: ${podsURL}/cleanFiltersNotification`])
+		assert.deepEqual(platform.logs.info, [`Sensibo API recovered after 3 retry/retries (503, 503, 503): ${podsURL}/cleanFiltersNotification`])
 	})
 
 	it('does not log a recovery when the first attempt succeeds', async () => {
@@ -354,5 +354,12 @@ describe('SensiboAPI retries', () => {
 		assert.ok(platform.logs.easyDebug.some(entry => {
 			return /^Retrying DELETE \/pods\/dev1\/cleanFiltersNotification in \d+ms \(attempt 1 of 3\) after ECONNRESET$/.test(entry)
 		}), platform.logs.easyDebug.join('\n'))
+	})
+
+	it('names each failed attempt by its status or network code in the recovery log', async () => {
+		scriptResponses([{ networkCode: 'ECONNRESET' }, fail(429), ok])
+		await settle(api.resetFilterIndicator('dev1'))
+
+		assert.deepEqual(platform.logs.info, [`Sensibo API recovered after 2 retry/retries (ECONNRESET, 429): ${podsURL}/cleanFiltersNotification`])
 	})
 })

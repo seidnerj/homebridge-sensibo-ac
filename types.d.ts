@@ -274,5 +274,7 @@ declare module 'axios' {
 	interface InternalAxiosRequestConfig {
 		/** Number of automatic retries already performed for this request (see sensibo/SensiboAPI.js) */
 		retryCount?: number
+		/** What each failed attempt got: its HTTP status, or the network error code (see sensibo/SensiboAPI.js) */
+		retryReasons?: (number | string)[]
 	}
 }

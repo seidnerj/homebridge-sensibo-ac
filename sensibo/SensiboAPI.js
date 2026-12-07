@@ -89,6 +89,8 @@ axios.interceptors.response.use(null, async error => {
 	const reason = error.response ? `status code ${error.response.status}` : error.code || error.message
 
 	error.config.retryCount = (error.config.retryCount || 0) + 1
+	// What each failed attempt got, for the recovery log line (a 429 shows there without debug logging)
+	error.config.retryReasons = [...error.config.retryReasons ?? [], error.response?.status ?? error.code ?? error.message]
 	log?.easyDebug(`Retrying ${(error.config.method || 'get').toUpperCase()} ${error.config.url} in ${Math.round(timeToWait)}ms (attempt ${error.config.retryCount} of ${maxRetries}) after ${reason}`)
 
 	await new Promise(resolve => {
@@ -331,7 +333,7 @@ async function apiRequest(method, path, data) {
 				// Only fires when the request actually had to be retried, so it stays silent in normal
 				// operation while making a recovery visible
 				if (response.config?.retryCount) {
-					log.info(`Sensibo API recovered after ${response.config.retryCount} retry/retries: ${baseURL + path}`)
+					log.info(`Sensibo API recovered after ${response.config.retryCount} retry/retries (${(response.config.retryReasons ?? []).join(', ')}): ${baseURL + path}`)
 				}
 
 				if (json.status && json.status == 'success') {
