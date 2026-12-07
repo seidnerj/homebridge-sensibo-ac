@@ -2533,8 +2533,9 @@ test('rev 16 item 55: more than 12 h after a HEAT run, a user transition and the
 		})
 	}, { lastRan: old }), 24.45).memory.direction, 'COOL')
 
-	// Rule 6, both call sites: the room rising 2 °C/h at 27.5 (target 25) with the stretch's lowest mean at 27.4 is not
-	// evidence yet (moved 0.1); once the lowest mean is 26.5 it is (moved 1.0)
+	// Rule 6, both call sites: the room rising 0.8 °C/h at 27.5 (target 25) with the stretch's lowest mean at 27.4 is not
+	// evidence yet (moved 0.1); once the lowest mean is 26.5 it is (moved 1.0). At 1 °C/h or faster the guard needs no
+	// evidence (the next test)
 	/**
 	 * @param {Object} overrides
 	 * @param {number} low
@@ -2555,7 +2556,7 @@ test('rev 16 item 55: more than 12 h after a HEAT run, a user transition and the
 			},
 			lastRan: old,
 			readings: offReadings(19, i => {
-				return 27.5 - 2 * i * READING / HOUR
+				return 27.5 - 0.8 * i * READING / HOUR
 			}),
 			...overrides
 		}), observation(NOW, { room: 27.5 }), settings, NOW)
@@ -2596,7 +2597,7 @@ test('rev 16 item 55: more than 12 h after a HEAT run, a user transition and the
 			},
 			lastRan: old,
 			readings: offReadings(19, i => {
-				return 27.5 - 2 * i * READING / HOUR
+				return 27.5 - 0.8 * i * READING / HOUR
 			}),
 			...phase
 		}), observation(NOW, { room: 27.5 }), settings, NOW)
@@ -2611,6 +2612,88 @@ test('rev 16 item 55: more than 12 h after a HEAT run, a user transition and the
 			}
 		}, 27.4).memory.direction, 'COOL')
 	}
+})
+
+test('the room guard arms the opposite mode without the opposite-mode memory\'s evidence when the room moves at least 1 °C/h that way', () => {
+	/**
+	 * 100 minutes after a run in the mode opposite `side`, the AC off since (too short to read as flat): the room at `room` (target 25), moving
+	 * `slope` °C/h toward `side` over the last 28.5 minutes, and the stretch's closest mean 0.1 °C behind it, so the
+	 * opposite-mode memory alone holds `side`
+	 * @param {'COOL'|'HEAT'} side
+	 * @param {number} room
+	 * @param {number} slope
+	 * @param {Object} phase
+	 * @returns {Object}
+	 */
+	const guard = (side, room, slope, phase) => {
+		const toward = side === 'COOL' ? 1 : -1
+		const closest = room - toward * 0.1
+
+		return step(memoryWith({
+			offSince: NOW - 100 * MINUTE,
+			offStretch: {
+				since: NOW - 100 * MINUTE,
+				bucket: null,
+				low: side === 'COOL' ? closest : room,
+				high: side === 'COOL' ? room : closest,
+				means: offMeans(3, () => {
+					return closest
+				})
+			},
+			lastRan: {
+				COOL: side === 'COOL' ? null : NOW - 100 * MINUTE - READING,
+				HEAT: side === 'COOL' ? NOW - 100 * MINUTE - READING : null
+			},
+			readings: offReadings(19, i => {
+				return room - toward * slope * i * READING / HOUR
+			}),
+			...phase
+		}), observation(NOW, { room }), settings, NOW)
+	}
+	/**
+	 * @param {Object} result
+	 * @returns {boolean}
+	 */
+	const blocked = result => {
+		return result.events.some(event => {
+			return event.type === 'memory'
+		})
+	}
+
+	// After a HEAT run, 2.3 °C above the target (past the reach in REST and in ARMED(HEAT)): the sun rising 1.5 °C/h
+	// arms COOL; rising 1 °C/h (0.82 °C/h once the guard shrinks it for noise) the memory still holds COOL
+	for (const phase of [{
+		phase: 'REST',
+		direction: null
+	}, {
+		phase: 'ARMED',
+		direction: 'HEAT'
+	}]) {
+		const fast = guard('COOL', 27.3, 1.5, phase)
+
+		assert.deepEqual([fast.memory.phase, fast.memory.direction], ['ARMED', 'COOL'], JSON.stringify(fast.events))
+
+		const slow = guard('COOL', 27.3, 1, phase)
+
+		assert.deepEqual([slow.memory.phase, slow.memory.direction], [phase.phase, phase.direction], JSON.stringify(slow.events))
+		assert.ok(blocked(slow))
+	}
+
+	// The HEAT side mirrors it after a COOL run
+	const heat = guard('HEAT', 22.7, 1.5, {
+		phase: 'REST',
+		direction: null
+	})
+
+	assert.deepEqual([heat.memory.phase, heat.memory.direction], ['ARMED', 'HEAT'], JSON.stringify(heat.events))
+
+	const slowHeat = guard('HEAT', 22.7, 1, {
+		phase: 'REST',
+		direction: null
+	})
+
+	assert.equal(slowHeat.memory.phase, 'REST')
+	assert.ok(blocked(slowHeat))
 })
 
 test('rev 16 item 55a: the mode the AC last ran in is remembered until the other mode runs, however long ago', () => {

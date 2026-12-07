@@ -133,6 +133,10 @@ const READING_MAX_AGE_MILLISECONDS = 10 * MINUTE
 // while the room keeps moving the way that run pushed it
 const GUARD_SETTLE_MILLISECONDS = 10 * MINUTE
 const GUARD_AFTER_RUN_MILLISECONDS = 60 * MINUTE
+// The room guard and room rule arm against the mode the AC last ran in without the opposite-mode memory's evidence when
+// the guard's slope moves at least this fast (°C/h) their way: the sun's rise read as a reading-only step there and held
+// COOL 60 to 75 minutes in sunny rooms (F2)
+const GUARD_FAST_SLOPE = 1
 // REST: the estimate may be at most this uncertain, °C, and its decision must hold across this many AC-off stretches
 const REST_MAX_SIGMA = 1
 const REST_STRETCHES = 2
@@ -2080,14 +2084,20 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 	}
 	/**
 	 * Rev 16 item 55d for rule 6, rev 17 item 66c for rule 9's room rule: the room's position arms against the mode the
-	 * AC last ran in only on the room's evidence
+	 * AC last ran in only on the room's evidence, or while the room moves at least GUARD_FAST_SLOPE that way
 	 * @param   {null|Direction}  guard
 	 * @param   {string}          source  'room guard' or 'room rule', for the event
 	 * @returns {boolean}
 	 */
 	const guardMayArm = (guard, source) => {
-		if (!guard || oppositeAllowed(memory, ctx, guard, now)) {
-			return !!guard
+		if (!guard) {
+			return false
+		}
+
+		const slope = guardSlope(memory, now)
+
+		if ((slope !== null && (guard === 'COOL' ? slope : -slope) >= GUARD_FAST_SLOPE) || oppositeAllowed(memory, ctx, guard, now)) {
+			return true
 		}
 
 		events.push({
