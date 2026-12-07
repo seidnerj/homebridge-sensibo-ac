@@ -1,4 +1,5 @@
 import fsCb from 'fs'
+import os from 'os'
 import path from 'path'
 import migrateLegacyPersist from './persistMigration.js'
 
@@ -9,7 +10,20 @@ const fs = fsCb.promises
 // still finds them where it expects; a copy is skipped once it exists, unless the root file is newer (an older release
 // ran after a rollback and kept writing there).
 const NODE_PERSIST_FILE = /^[a-f0-9]{64}$/
-const FAKEGATO_FILE = /^homebridge_.*_persist\.json$/
+
+/**
+ * fakegato names its files `<host>_<accessory name>_persist.json`, host being the hostname up to its first dot
+ * (fakegato-storage.js)
+ * @param   {string}  hostname
+ * @returns {RegExp}
+ */
+export function fakegatoFilePattern(hostname) {
+	const host = hostname.split('.')[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+	return new RegExp(`^${host}_.*_persist\\.json$`)
+}
+
+const FAKEGATO_FILE = fakegatoFilePattern(os.hostname())
 
 /**
  * @param   {string}  file

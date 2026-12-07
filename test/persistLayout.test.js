@@ -8,15 +8,29 @@ import os from 'os'
 import path from 'path'
 import storage from 'node-persist'
 import {
-	migratePersistLayout, openNowStore
+	fakegatoFilePattern, migratePersistLayout, openNowStore
 } from '../sensibo/persistLayout.js'
 
 let dir
 const log = () => {}
 const SHA = 'a'.repeat(64)
 const MD5 = 'b'.repeat(32)
-const EVE = 'homebridge_Study AC_persist.json'
-const EVE_HUMIDITY = 'homebridge_Hall Humidity_persist.json'
+// fakegato names its files after the host's short name
+const HOST = os.hostname().split('.')[0]
+const EVE = `${HOST}_Study AC_persist.json`
+const EVE_HUMIDITY = `${HOST}_Hall Humidity_persist.json`
+
+test('the Eve file pattern uses the host\'s short name, as fakegato does', () => {
+	const onPi = fakegatoFilePattern('homebridge')
+	const dotted = fakegatoFilePattern('my-pi.local')
+
+	assert.ok(onPi.test('homebridge_Study AC_persist.json'))
+	assert.ok(!onPi.test('other_Study AC_persist.json'))
+	assert.ok(dotted.test('my-pi_Study AC_persist.json'))
+	assert.ok(!dotted.test('my-pi.local_Study AC_persist.json'))
+	assert.ok(fakegatoFilePattern('a+b').test('a+b_X_persist.json'))
+	assert.ok(!fakegatoFilePattern('a+b').test('aab_X_persist.json'))
+})
 
 beforeEach(async () => {
 	dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sensibo-layout-'))
