@@ -659,4 +659,47 @@ describe('Climate React as auto while the pod is offline', () => {
 		assert.deepEqual(callsTo(calls, 'getDeviceEvents'), [])
 		assert.equal(ac.lastStateRefresh.getTime(), NOW + 1)
 	})
+
+	test('a Climate React change after the plugin started is not repeated to an offline pod', async () => {
+		const {
+			ac, platform, calls
+		} = makeAirConditioner({ enableRepeatClimateReactAction: true }, {}, { smartMode: { enabled: true } })
+
+		Object.assign(platform, {
+			activeAccessories: [ac],
+			devices: [],
+			syncHomeKitCache: () => {},
+			refreshDelay: 1,
+			pollingInterval: 0
+		})
+		platform.sensiboApi.setEvents([{
+			eventKind: 1000000,
+			timestamp: new Date(NOW).toISOString(),
+			details: {
+				reason: 'Trigger',
+				resultingAcState: {
+					on: true,
+					mode: 'cool',
+					targetTemperature: 20,
+					temperatureUnit: 'C',
+					fanLevel: 'high'
+				}
+			}
+		}])
+		platform.sensiboApi.getAllDevices = async () => {
+			return [offlineDevice({ smartMode: { enabled: true } })]
+		}
+
+		const refreshed = refreshState(platform)
+
+		mock.timers.tick(1)
+		await settle()
+		mock.timers.tick(1)
+		await refreshed
+		mock.timers.tick(60 * 1000)
+		await settle()
+
+		assert.deepEqual(callsTo(calls, 'getDeviceEvents'), [])
+		assert.deepEqual(callsTo(calls, 'setDeviceACState'), [])
+	})
 })

@@ -5,7 +5,6 @@ import {
 } from './podConnection.js'
 
 let log
-const minDate = new Date('0001-01-01T00:00:00Z')
 // With nothing hinting at a Climate React action, a pod's event log is still looked at every this many refreshes
 const SAFETY_LOOK_REFRESHES = 10
 // Event log looks for different pods start at least this far apart
@@ -97,9 +96,8 @@ async function repeatClimateReactAction(platform, airConditioner, device) {
 	const due = eventLookDue(airConditioner, device)
 	const look = airConditioner.eventLook
 
-	// The first refresh only records the time, events from before it are not ours to repeat. An offline pod cannot take
-	// a command, and the state it last had is not repeated once it is back either.
-	if (since === minDate.getTime() || airConditioner.podOffline()) {
+	// An offline pod cannot take a command, and the state it last had is not repeated once it is back either
+	if (airConditioner.podOffline()) {
 		look.refreshesSinceLook = 0
 		look.recheck = false
 

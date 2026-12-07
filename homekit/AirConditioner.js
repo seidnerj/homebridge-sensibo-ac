@@ -84,8 +84,9 @@ class AirConditioner extends SensiboAccessory {
 		this.stateManager = StateManager(this, platform)
 		// Climate React as auto: HomeKit AUTO (and COOL/HEAT) run through Climate React, managed by the plugin
 		this.autoClimateReact = platform.climateReactAsAuto ? new AutoClimateReact(this, platform) : null
-		// when the repeat Climate React action last looked at the AC's events, see refreshState
-		this.lastStateRefresh = new Date('0001-01-01T00:00:00Z')
+		// when the repeat Climate React action last looked at the AC's events, see refreshState. It starts at the plugin's
+		// start: a Climate React change from before it is not ours to repeat, one after it is, even before the first look.
+		this.lastStateRefresh = new Date()
 		// what the last refresh saw, for whether the repeat Climate React action looks at the events, see refreshState
 		this.eventLook = null
 
