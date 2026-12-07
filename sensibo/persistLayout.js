@@ -6,21 +6,24 @@ const fs = fsCb.promises
 // sensibo-persist holds three kinds of files, each in its own directory: now/ (node-persist: the current state, devices,
 // token and AUTO's memory), eve/ (fakegato's history files, Eve's view) and history/ (the plugin's own history). Before
 // alpha.23 the first two sat in sensibo-persist itself. They are copied, not moved, so a rollback to an older release
-// still finds them where it expects; the copies are skipped once they exist.
+// still finds them where it expects; a copy is skipped once it exists, unless the root file is newer (an older release
+// ran after a rollback and kept writing there).
 const NODE_PERSIST_FILE = /^[a-f0-9]{64}$/
 const FAKEGATO_FILE = /^homebridge_.*_persist\.json$/
 
 /**
  * @param   {string}  file
- * @returns {Promise<boolean>}
+ * @returns {Promise<number | null>}  the file's modification time, null when it does not exist
  */
-async function exists(file) {
+async function modifiedAt(file) {
 	try {
-		await fs.access(file)
+		return (await fs.stat(file)).mtimeMs
+	} catch (error) {
+		if (error?.code === 'ENOENT') {
+			return null
+		}
 
-		return true
-	} catch {
-		return false
+		throw error
 	}
 }
 
@@ -49,18 +52,21 @@ export async function migratePersistLayout(persistDir, log) {
 			continue
 		}
 
+		const source = path.join(persistDir, file)
 		const destination = path.join(target, file)
+		const copied = await modifiedAt(destination)
 
-		if (await exists(destination)) {
+		// A root file newer than its copy was written by an older release after a rollback: it holds the latest state
+		if (copied !== null && copied >= (await fs.stat(source)).mtimeMs) {
 			continue
 		}
 
 		// Copied under a temporary name and renamed, so a crash never leaves a half-written file that later starts skip
 		const temp = `${destination}.tmp`
 
-		await fs.copyFile(path.join(persistDir, file), temp)
+		await fs.copyFile(source, temp)
 		await fs.rename(temp, destination)
-		log(`persistLayout - copied ${file} into ${path.basename(target)}/`)
+		log(`persistLayout - copied ${file} into ${path.basename(target)}/${copied === null ? '' : ', replacing an older copy'}`)
 	}
 
 	return dirs

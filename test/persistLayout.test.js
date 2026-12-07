@@ -80,6 +80,34 @@ test('second run is a no-op', async () => {
 	assert.equal(await fs.readFile(path.join(nowDir, SHA), 'utf8'), 'new')
 })
 
+test('a root file newer than its copy (written by an older release after a rollback) is copied again', async () => {
+	await put(SHA, 'before rollback')
+	await put(EVE, 'eve before rollback')
+
+	const {
+		nowDir, eveDir
+	} = await migratePersistLayout(dir, log)
+	const later = new Date(Date.now() + 60 * 1000)
+
+	await put(SHA, 'written by the older release')
+	await put(EVE, 'eve written by the older release')
+	await fs.utimes(path.join(dir, SHA), later, later)
+	await fs.utimes(path.join(dir, EVE), later, later)
+	await migratePersistLayout(dir, log)
+
+	assert.equal(await fs.readFile(path.join(nowDir, SHA), 'utf8'), 'written by the older release')
+	assert.equal(await fs.readFile(path.join(eveDir, EVE), 'utf8'), 'eve written by the older release')
+	await assert.rejects(fs.stat(path.join(nowDir, `${SHA}.tmp`)))
+
+	const evenLater = new Date(later.getTime() + 60 * 1000)
+
+	await fs.writeFile(path.join(nowDir, SHA), 'newer in now/')
+	await fs.utimes(path.join(nowDir, SHA), evenLater, evenLater)
+	await migratePersistLayout(dir, log)
+
+	assert.equal(await fs.readFile(path.join(nowDir, SHA), 'utf8'), 'newer in now/')
+})
+
 test('missing persist dir creates now/ and eve/; history/ is left to the first history write', async () => {
 	const missing = path.join(dir, 'sensibo-persist')
 	const dirs = await migratePersistLayout(missing, log)

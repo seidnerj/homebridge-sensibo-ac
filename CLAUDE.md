@@ -48,7 +48,8 @@ documented in README.md and config.schema.json; this file covers how to work on 
   and never throws: history must not slow or break the refresh, a send or a HomeKit set. The event log is fetched only on a seen change (or reused from the Climate React repeat's fetch).
 - `sensibo/persistLayout.js`: `sensibo-persist/now/` holds node-persist (state, devices, token, AUTO memory, the
   recorder's `historyLast`), `eve/` fakegato's files, `history/` the history. The first start copies the old root
-  files and leaves them, so a rollback still works; delete the root copies in a later release.
+  files and leaves them, so a rollback still works; a root file newer than its copy (an older release ran since) is
+  copied again. Delete the root copies in a later release.
 - `sensibo/podConnection.js`: decides a pod is offline (Sensibo says not alive, or the reading is stale), debounced.
   An offline pod reports nothing to HomeKit (No Response, not frozen values) and AUTO pauses for it; on recovery one
   command is sent.
