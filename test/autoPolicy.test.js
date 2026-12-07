@@ -2696,6 +2696,105 @@ test('the room guard arms the opposite mode without the opposite-mode memory\'s 
 	assert.ok(blocked(slowHeat))
 })
 
+test('within 3 h of a run, an estimate arms the opposite mode only once the room is more than 1.2 °C past the target that way, unless the room was at or past the target that way before the run', () => {
+	/**
+	 * Target 25, `hours` after a run in the mode opposite `side`, the AC off since: the room at `past` °C past the target
+	 * toward `side`, having moved 0.4 °C that way over the stretch's last four means (so the opposite-mode memory allows
+	 * `side`), and an estimate deciding `side`, sustained for 40 minutes. `before`: the room before that run (the
+	 * stretch's preRunLevel), °C past the target toward `side` (negative: short of it), or null for unknown
+	 * @param {'COOL'|'HEAT'} side
+	 * @param {number} past
+	 * @param {number} hours
+	 * @param {Object} phase
+	 * @param {null|number} before
+	 * @returns {Object}
+	 */
+	const at = (side, past, hours, phase, before) => {
+		const toward = side === 'COOL' ? 1 : -1
+		const room = 25 + toward * past
+		const offSince = NOW - hours * HOUR
+		const ran = side === 'COOL' ? 'HEAT' : 'COOL'
+
+		return step(memoryWith({
+			phase: 'ARMED',
+			direction: ran,
+			lastRan: {
+				COOL: null,
+				HEAT: null,
+				[ran]: offSince - READING
+			},
+			offSince,
+			offStretch: {
+				since: offSince,
+				bucket: null,
+				low: side === 'COOL' ? room - 0.4 : room,
+				high: side === 'COOL' ? room : room + 0.4,
+				means: offMeans(4, k => {
+					return room - toward * 0.1 * k
+				}),
+				preRunLevel: before === null ? null : 25 + toward * before
+			},
+			readings: offReadings(6, () => {
+				return room
+			}),
+			estimates: [estimate(25 + toward * 3, 0.3, NOW - 5 * MINUTE)],
+			pending: {
+				decision: side,
+				since: NOW - 40 * MINUTE,
+				last: NOW - READING,
+				stretch: offSince,
+				stretches: 1
+			},
+			lastStep: NOW - READING,
+			...phase
+		}), observation(NOW, { room }), settings, NOW)
+	}
+
+	for (const phase of [{}, {
+		phase: 'REST',
+		direction: null
+	}, {
+		phase: 'UNDECIDED',
+		direction: null
+	}]) {
+		for (const side of /** @type {('COOL'|'HEAT')[]} */ (['COOL', 'HEAT'])) {
+			const ran = side === 'COOL' ? 'HEAT' : 'COOL'
+			const before = phase.phase ? [phase.phase, phase.direction] : ['ARMED', ran]
+			// 1 h after the run, 1 °C past the target: the room still carries the run's heat (or cold), resting peaks
+			// about 1.0-1.4 °C past the target in MG
+			const near = at(side, 1, 1, phase, null)
+
+			assert.deepEqual([near.memory.phase, near.memory.direction], before, `${side} ${JSON.stringify(phase)}: ${JSON.stringify(near.events)}`)
+			assert.ok(near.events.some(event => {
+				return event.type === 'memory'
+			}), JSON.stringify(near.events))
+
+			// 1.3 °C past the target: arms
+			const far = at(side, 1.3, 1, phase, null)
+
+			assert.deepEqual([far.memory.phase, far.memory.direction], ['ARMED', side], `${side} ${JSON.stringify(phase)}: ${JSON.stringify(far.events)}`)
+
+			// 4 h after the run, 1 °C past the target: arms as before
+			const later = at(side, 1, 4, phase, null)
+
+			assert.deepEqual([later.memory.phase, later.memory.direction], ['ARMED', side], `${side} ${JSON.stringify(phase)}: ${JSON.stringify(later.events)}`)
+
+			// The run brought the room from 1 °C short of the target: it waits as without a known level
+			const fromShort = at(side, 1, 1, phase, -1)
+
+			assert.deepEqual([fromShort.memory.phase, fromShort.memory.direction], before, `${side} ${JSON.stringify(phase)}: ${JSON.stringify(fromShort.events)}`)
+
+			// The room was at the target, or 0.3 °C past it that way, before the run (a reading dip started it, item 75's
+			// rampDips): arms at 1 °C past, 1 h after the run
+			for (const level of [0, 0.3]) {
+				const dipRun = at(side, 1, 1, phase, level)
+
+				assert.deepEqual([dipRun.memory.phase, dipRun.memory.direction], ['ARMED', side], `${side} ${level} ${JSON.stringify(phase)}: ${JSON.stringify(dipRun.events)}`)
+			}
+		}
+	}
+})
+
 test('rev 16 item 55a: the mode the AC last ran in is remembered until the other mode runs, however long ago', () => {
 	/**
 	 * Rule 5 at target 22 with the last runs at these times, the room still falling

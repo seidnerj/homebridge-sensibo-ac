@@ -137,6 +137,13 @@ const GUARD_AFTER_RUN_MILLISECONDS = 60 * MINUTE
 // the guard's slope moves at least this fast (°C/h) their way: the sun's rise read as a reading-only step there and held
 // COOL 60 to 75 minutes in sunny rooms (F2)
 const GUARD_FAST_SLOPE = 1
+// Within this long of a run, an estimate arms the opposite mode only once the room is more than AFTER_RUN_PAST °C past
+// the center that way: the room still carries the run's heat (or cold), and in morning sun after a HEAT run (MG) a room
+// left resting peaked 1.04-1.43 °C past the target, where COOL armed at 0.8-1.2 °C started for nothing. Not after a run
+// that began with the room already at or past the target that way (a reading dip started HEAT in a warming room: item
+// 75's rampDips: 17 of 50 pods waited 0.5-2.0 h more for COOL, the median over its bound); see afterRunHolds
+const AFTER_RUN_MILLISECONDS = 3 * HOUR
+const AFTER_RUN_PAST = 1.2
 // REST: the estimate may be at most this uncertain, °C, and its decision must hold across this many AC-off stretches
 const REST_MAX_SIGMA = 1
 const REST_STRETCHES = 2
@@ -1532,6 +1539,35 @@ function ranWithinMemory(memory, mode, now) {
 }
 
 /**
+ * Whether an estimate waits to arm `side` after a run against it: within AFTER_RUN_MILLISECONDS of a run in
+ * opposite(side) the room must be more than AFTER_RUN_PAST °C past the center that way, unless the room was already at
+ * or past the center that way before that run (the current stretch's preRunLevel): such a run started inside a reading
+ * dip (or bump) rather than bringing the room back, and left little of its heat (or cold) behind
+ * @param   {Memory}       memory
+ * @param   {Observation}  observation
+ * @param   {Context}      ctx
+ * @param   {Direction}    side
+ * @param   {number}       now
+ * @returns {boolean}
+ */
+function afterRunHolds(memory, observation, ctx, side, now) {
+	const m = recentMode(memory, now)
+
+	if (m !== opposite(side) || now - memory.lastRan[m] > AFTER_RUN_MILLISECONDS) {
+		return false
+	}
+
+	const toward = side === 'COOL' ? 1 : -1
+	const before = memory.offStretch?.preRunLevel ?? null
+
+	if (before !== null && toward * (before - ctx.center) >= -1e-9) {
+		return false
+	}
+
+	return toward * (observation.room - ctx.center) <= AFTER_RUN_PAST + 1e-9
+}
+
+/**
  * Opposite-mode memory (rev 15 item 46, rev 16 item 55b): after a run in m, an estimate or the room guard may arm
  * opposite(m) only while the room has moved at least 0.2 °C further from the target on that side over the current
  * AC-off stretch (its 10 minute mean against the closest 15 minute mean of the stretch), or it is flat. Within 12 hours
@@ -2066,6 +2102,15 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 			events.push({
 				type: 'memory',
 				reason: `the AC last ran in ${opposite(side)} and the room has not moved toward ${side}: not arming ${side}`
+			})
+
+			return 'stay'
+		}
+
+		if (afterRunHolds(memory, observation, ctx, side, now)) {
+			events.push({
+				type: 'memory',
+				reason: `the AC ran in ${opposite(side)} within 3 h and the room is at most ${AFTER_RUN_PAST} °C past the target toward ${side}: not arming ${side}`
 			})
 
 			return 'stay'
