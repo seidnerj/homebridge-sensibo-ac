@@ -165,7 +165,7 @@ See below the table for additional details on these settings.
 | `autoSwing` |  With `climateReactAsAuto`, `true` points the louver down when heating (`fixedBottom`) and up when cooling (`fixedTop`) in AUTO. An entry in `devices` overrides it for one AC. See below  |          |  `false` |  Boolean  |
 | `sharedOutdoorUnit` |  With `climateReactAsAuto`, for ACs on one outdoor unit: AUTO does not arm one AC for cooling or heating from its room estimate while another AC is armed for the opposite mode (a mode picked by hand is not limited)  |          |  `false` |  Boolean  |
 | `brokenThermostat` |  When set to `true`, always sends the AC its coldest setting in COOL and hottest in HEAT, so the AC never stops on its own. Something else (e.g. Climate React) must turn it off  |          |  `false` |  Boolean  |
-| `enableRepeatClimateReactAction` |  When set to `true`, re-sends the last Climate React action when nothing changed the AC since, in case the AC missed it  |          |  `false` |  Boolean  |
+| `enableRepeatClimateReactAction` |  When set to `true`, re-sends the last Climate React action when nothing changed the AC since, in case the AC missed it. It looks at Sensibo's event log only when the AC's state changed, a look is due again, or every 10th refresh  |          |  `false` |  Boolean  |
 | `commandRepeatCount` |  How many times the repeated Climate React action is sent (1-3)  |          |  `1` |  Integer  |
 | `commandRepeatDelaySeconds` |  Seconds between repeated Climate React commands (1-60)  |          |  `1` |  Integer  |
 | `enableHistoryStorage`     |  When set to `true`, temperature & humidity measurements will be stored over time, viewable as History in the Eve app, and each AC's full history is kept in `sensibo-persist/history` (see History storage)  |          |  `false` |   Boolean |
@@ -344,7 +344,7 @@ For ACs whose own thermostat stops them too early or too late, `"brokenThermosta
 
 #### Repeat Climate React action
 
-Some ACs miss an IR command sent by Climate React while Sensibo still believes it arrived. With `"enableRepeatClimateReactAction": true`, the plugin checks the device's events on each refresh and re-sends the state the last Climate React action produced, as long as nothing else changed the AC since and it is at least 45 seconds old.
+Some ACs miss an IR command sent by Climate React while Sensibo still believes it arrived. With `"enableRepeatClimateReactAction": true`, the plugin checks the device's events and re-sends the state the last Climate React action produced, as long as nothing else changed the AC since and it is at least 45 seconds old. It looks at Sensibo's event log only on a refresh where the AC's state changed (or Sensibo re-posted it), when the last look found a Climate React change too recent to repeat or failed, and otherwise every 10th refresh; each look covers everything since the previous one, and looks for different pods are at least 2 seconds apart.
 
 `commandRepeatCount` (1-3) and `commandRepeatDelaySeconds` (1-60) control how many times it is sent and how far apart. Long delays make it more likely that a repeat overrides a change you made in between.
 

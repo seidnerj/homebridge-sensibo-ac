@@ -24,7 +24,8 @@ documented in README.md and config.schema.json; this file covers how to work on 
 - `sensibo/refreshState.js`: the polling loop. One pod's failure must never reject the loop (never
   `forEach(async ...)`; settle every promise). With Climate React as auto it runs in two passes: first every pod's
   report is applied and sampled, then each pod decides and queues sends, each AC in its own try/catch, so a decision
-  sees every pod's fresh state.
+  sees every pod's fresh state. `repeatClimateReactAction` fetches `/events` only when `lastStateChange` or acState moved
+  (or `lastStateChange` is missing), a recheck is due, or every 10th refresh, through one 2 s spaced queue per platform.
 - `homekit/StateManager.js` maps HomeKit characteristic gets and sets to the device state; `homekit/StateHandler.js`
   turns a state change into Sensibo commands (brokenThermostat extremes, fan level substitution, swing gate).
 - `homekit/AutoClimateReact.js`: the controller for Climate React as auto. It builds an observation from the refresh,
