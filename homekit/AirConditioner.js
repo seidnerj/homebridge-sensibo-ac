@@ -86,6 +86,8 @@ class AirConditioner extends SensiboAccessory {
 		this.autoClimateReact = platform.climateReactAsAuto ? new AutoClimateReact(this, platform) : null
 		// when the repeat Climate React action last looked at the AC's events, see refreshState
 		this.lastStateRefresh = new Date('0001-01-01T00:00:00Z')
+		// what the last refresh saw, for whether the repeat Climate React action looks at the events, see refreshState
+		this.eventLook = null
 
 		const uuidSeed = platform.recreateAccessories.includes(this.id) ? this.id + '_homekit2' : this.id
 

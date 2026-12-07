@@ -2,6 +2,7 @@ import {
 	afterEach, beforeEach, mock, test
 } from 'node:test'
 import assert from 'node:assert/strict'
+import AirConditioner from '../homekit/AirConditioner.js'
 import refreshState from '../sensibo/refreshState.js'
 import {
 	acDevice, callsTo, makeAirConditioner, settle
@@ -300,4 +301,247 @@ test('the events the repeat fetched are recorded in the history, without a secon
 
 	assert.deepEqual(recorded, [['pod1', 1]])
 	assert.equal(callsTo(calls, 'getDeviceEvents').length, 1)
+})
+
+// The event log is looked at only when something hints at a Climate React action (see repeatClimateReactAction)
+
+const EARLIER = NOW - 3600 * SECOND
+
+/**
+ * A device refresh with Climate React enabled and Sensibo's lastStateChange
+ * @param {number | null} lastStateChange  null: Sensibo did not send one
+ * @param {Object}        [acState]        acState fields to override
+ */
+function trackedDevice(lastStateChange, acState) {
+	return acDevice(acState ?? {}, {
+		location: { id: 'loc1' },
+		smartMode: { enabled: true },
+		...lastStateChange === null ? {} : { lastStateChange: { time: new Date(lastStateChange).toISOString() } }
+	})
+}
+
+/** Refreshes 90s apart, the first one now; each entry is the device that refresh reports */
+async function refreshSeries(platform, devices) {
+	for (const [index, device] of devices.entries()) {
+		if (index > 0) {
+			mock.timers.tick(85 * SECOND)
+		}
+
+		await refreshOnce(platform, [device])
+	}
+}
+
+test('a refresh whose lastStateChange and acState did not move does not look at the event log', async () => {
+	const {
+		ac, platform, calls
+	} = makeAc({})
+
+	await refreshSeries(platform, [trackedDevice(EARLIER), trackedDevice(EARLIER), trackedDevice(EARLIER)])
+
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 0)
+	// the next look still goes back to the first refresh
+	assert.equal(ac.lastStateRefresh.getTime(), NOW + 5 * SECOND)
+})
+
+test('a refresh whose lastStateChange moved looks at the event log', async () => {
+	const {
+		platform, calls
+	} = makeAc({})
+
+	await refreshSeries(platform, [
+		trackedDevice(EARLIER),
+		trackedDevice(EARLIER),
+		trackedDevice(NOW + 100 * SECOND, { targetTemperature: 22 })
+	])
+
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 1)
+})
+
+test('a same-state re-post (lastStateChange moved, acState the same) looks at the event log', async () => {
+	const {
+		platform, calls
+	} = makeAc({})
+
+	await refreshSeries(platform, [trackedDevice(EARLIER), trackedDevice(NOW + 50 * SECOND)])
+
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 1)
+})
+
+test('a changed acState with the same lastStateChange looks at the event log', async () => {
+	const {
+		platform, calls
+	} = makeAc({})
+
+	await refreshSeries(platform, [trackedDevice(EARLIER), trackedDevice(EARLIER, { targetTemperature: 22 })])
+
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 1)
+})
+
+test('without lastStateChange every refresh looks at the event log', async () => {
+	const {
+		platform, calls
+	} = makeAc({})
+
+	await refreshSeries(platform, [trackedDevice(null), trackedDevice(null), trackedDevice(null), trackedDevice(null)])
+
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 3)
+})
+
+test('a Climate React change too recent to repeat is looked at again on the next refresh, and repeated then', async () => {
+	const {
+		platform, calls
+	} = makeAc({})
+	// 15s before the second refresh (at NOW + 95s)
+	const changedAt = NOW + 80 * SECOND
+
+	platform.sensiboApi.setEvents([acEvent(changedAt, 'Trigger', climateReactResult)])
+	await refreshSeries(platform, [trackedDevice(EARLIER), trackedDevice(changedAt)])
+	await runFor(3)
+
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 1)
+	assert.equal(callsTo(calls, 'setDeviceACState').length, 0)
+
+	mock.timers.tick(82 * SECOND)
+	await refreshOnce(platform, [trackedDevice(changedAt)])
+	await runFor(3)
+
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 2)
+	assert.equal(callsTo(calls, 'setDeviceACState').length, 1)
+})
+
+test('a failed look is tried again on the next refresh', async () => {
+	const {
+		platform, calls
+	} = makeAc({})
+	const getDeviceEvents = platform.sensiboApi.getDeviceEvents
+
+	await refreshOnce(platform, [trackedDevice(EARLIER)])
+	platform.sensiboApi.getDeviceEvents = async id => {
+		calls.push(['getDeviceEvents', id])
+		throw {
+			message: 'Request failed with status code 429',
+			status: 429
+		}
+	}
+	mock.timers.tick(85 * SECOND)
+	await refreshOnce(platform, [trackedDevice(NOW + 50 * SECOND)])
+	platform.sensiboApi.getDeviceEvents = getDeviceEvents
+	mock.timers.tick(85 * SECOND)
+	await refreshOnce(platform, [trackedDevice(NOW + 50 * SECOND)])
+
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 2)
+})
+
+test('the event log is looked at every 10th refresh even when nothing moved', async () => {
+	const {
+		platform, calls
+	} = makeAc({})
+
+	await refreshSeries(platform, Array.from({ length: 10 }, () => {
+		return trackedDevice(EARLIER)
+	}))
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 0)
+
+	mock.timers.tick(85 * SECOND)
+	await refreshOnce(platform, [trackedDevice(EARLIER)])
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 1)
+
+	for (let index = 0; index < 10; index++) {
+		mock.timers.tick(85 * SECOND)
+		await refreshOnce(platform, [trackedDevice(EARLIER)])
+	}
+
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 2)
+})
+
+test('a Climate React action between refreshes that did not look is found by the next look and repeated once', async () => {
+	const {
+		platform, calls
+	} = makeAc({})
+
+	// Between the first and the second refresh, with nothing in the refreshes hinting at it
+	platform.sensiboApi.setEvents([acEvent(NOW + 50 * SECOND, 'Trigger', climateReactResult)])
+	await refreshSeries(platform, Array.from({ length: 11 }, () => {
+		return trackedDevice(EARLIER)
+	}))
+	await runFor(3)
+
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 1)
+	assert.equal(callsTo(calls, 'setDeviceACState').length, 1)
+
+	for (let index = 0; index < 10; index++) {
+		mock.timers.tick(85 * SECOND)
+		await refreshOnce(platform, [trackedDevice(EARLIER)])
+	}
+
+	await runFor(3)
+	assert.equal(callsTo(calls, 'getDeviceEvents').length, 2)
+	assert.equal(callsTo(calls, 'setDeviceACState').length, 1)
+})
+
+test('a refresh that does not look records no events, and one that does records them', async () => {
+	const { platform } = makeAc({})
+	const recorded = []
+
+	platform.historyRecorder = {
+		recordRefresh: () => {},
+		recordEvents: (id, events) => {
+			recorded.push([id, events.length])
+		},
+		fetchChangedEvents: async () => {}
+	}
+	platform.sensiboApi.setEvents([acEvent(NOW + 50 * SECOND, 'UserAPI', climateReactResult)])
+	await refreshSeries(platform, [trackedDevice(EARLIER), trackedDevice(EARLIER), trackedDevice(NOW + 50 * SECOND)])
+
+	assert.deepEqual(recorded, [['pod1', 1]])
+})
+
+test('two pods looking at their event logs on one refresh look at least 2s apart, after both are updated', async () => {
+	const {
+		ac, platform, calls
+	} = makeAc({})
+	const second = new AirConditioner({
+		...trackedDevice(null),
+		id: 'pod2'
+	}, platform)
+	const fetchedAt = []
+	const getDeviceEvents = platform.sensiboApi.getDeviceEvents
+
+	platform.activeAccessories.push(second)
+	await refreshOnce(platform, [trackedDevice(null), {
+		...trackedDevice(null),
+		id: 'pod2'
+	}])
+	platform.sensiboApi.getDeviceEvents = async id => {
+		fetchedAt.push(Date.now())
+
+		return getDeviceEvents(id)
+	}
+	mock.timers.tick(85 * SECOND)
+	platform.sensiboApi.getAllDevices = async () => {
+		return [trackedDevice(null, { targetTemperature: 21 }), {
+			...trackedDevice(null, { targetTemperature: 22 }),
+			id: 'pod2'
+		}]
+	}
+
+	const done = refreshState(platform)
+
+	mock.timers.tick(platform.refreshDelay)
+	await settle()
+
+	assert.equal(fetchedAt.length, 1)
+	assert.equal(ac.state.targetTemperature, 21)
+	assert.equal(second.state.targetTemperature, 22)
+
+	mock.timers.tick(2 * SECOND)
+	await settle()
+	Object.assign(platform, { refreshStateProcessing: false })
+	await done
+
+	assert.equal(fetchedAt.length, 2)
+	assert.ok(fetchedAt[1] - fetchedAt[0] >= 2 * SECOND, String(fetchedAt))
+	assert.deepEqual(callsTo(calls, 'getDeviceEvents').map(call => {
+		return call[0]
+	}), ['pod1', 'pod2'])
 })

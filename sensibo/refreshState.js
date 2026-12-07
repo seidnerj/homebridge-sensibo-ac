@@ -6,11 +6,75 @@ import {
 
 let log
 const minDate = new Date('0001-01-01T00:00:00Z')
+// With nothing hinting at a Climate React action, a pod's event log is still looked at every this many refreshes
+const SAFETY_LOOK_REFRESHES = 10
+// Event log looks for different pods start at least this far apart
+const EVENT_LOOK_SPACING_MILLISECONDS = 2000
+
+/**
+ * Whether this refresh should look at the pod's event log: Sensibo's lastStateChange moved (a same-state re-post moves
+ * it too) or is missing, the acState changed, the previous look asked for another one, or SAFETY_LOOK_REFRESHES
+ * refreshes went by without a look. Records what this refresh saw for the next one.
+ * @param   {Object}   airConditioner  the AirConditioner accessory, which keeps `eventLook`
+ * @param   {Object}   device          the device from the Sensibo response
+ * @returns {boolean}
+ */
+function eventLookDue(airConditioner, device) {
+	const look = airConditioner.eventLook ??= {
+		lastStateChange: undefined,
+		acState: undefined,
+		recheck: false,
+		refreshesSinceLook: 0
+	}
+	const lastStateChange = device.lastStateChange?.time ?? null
+	// The timestamp is Sensibo's response time, not a change (CLAUDE.md)
+	const acState = JSON.stringify({
+		...device.acState,
+		timestamp: undefined
+	})
+	const moved = lastStateChange === null || lastStateChange !== look.lastStateChange || acState !== look.acState
+
+	look.lastStateChange = lastStateChange
+	look.acState = acState
+	look.refreshesSinceLook++
+
+	return moved || look.recheck || look.refreshesSinceLook >= SAFETY_LOOK_REFRESHES
+}
+
+/**
+ * Runs `request` after every earlier one queued here, and at least EVENT_LOOK_SPACING_MILLISECONDS after the last one
+ * started, so the pods' event log fetches never go out in a burst
+ * @template T
+ * @param   {Object}             platform  keeps the queue
+ * @param   {() => Promise<T>}   request
+ * @returns {Promise<T>}
+ */
+function spacedEventLook(platform, request) {
+	const result = (platform.eventLookQueue ?? Promise.resolve())
+		.then(() => {
+			const wait = (platform.lastEventLookAt ?? -Infinity) + EVENT_LOOK_SPACING_MILLISECONDS - Date.now()
+
+			return wait > 0 && new Promise(resolve => {
+				setTimeout(resolve, wait)
+			})
+		})
+		.then(() => {
+			platform.lastEventLookAt = Date.now()
+
+			return request()
+		})
+
+	platform.eventLookQueue = result.catch(() => {})
+
+	return result
+}
 
 /**
  * Some ACs miss an IR command that Climate React sent, while Sensibo believes it arrived. To make such a mismatch less
  * likely to last, re-send the state that the last Climate React action produced, as long as nothing else changed the
  * AC since. It is repeated commandRepeatCount times, commandRepeatDelayMilliseconds apart.
+ * The event log is looked at only when eventLookDue says so; a refresh that does not look leaves lastStateRefresh
+ * alone, so the next look still covers everything since the last one.
  * @param   {Object}         platform
  * @param   {Object}         airConditioner  the AirConditioner accessory
  * @param   {Object}         device          the device from the Sensibo response
@@ -23,19 +87,45 @@ async function repeatClimateReactAction(platform, airConditioner, device) {
 
 	if (!(airConditioner.state.smartMode?.enabled ?? false)) {
 		log.easyDebug(`Repeat Climate React Action for ${airConditioner.name}: Climate React is disabled, skipping.`)
+		// Once Climate React is back on, the first refresh looks
+		airConditioner.eventLook = null
 
 		return
 	}
 
 	const since = airConditioner.lastStateRefresh.getTime()
+	const due = eventLookDue(airConditioner, device)
+	const look = airConditioner.eventLook
 
 	// The first refresh only records the time, events from before it are not ours to repeat. An offline pod cannot take
 	// a command, and the state it last had is not repeated once it is back either.
 	if (since === minDate.getTime() || airConditioner.podOffline()) {
+		look.refreshesSinceLook = 0
+		look.recheck = false
+
 		return new Date()
 	}
 
-	const events = await platform.sensiboApi.getDeviceEvents(device.id)
+	if (!due) {
+		log.easyDebug(`Repeat Climate React Action for ${airConditioner.name}: nothing changed since the last refresh, not looking at the events.`)
+
+		return
+	}
+
+	look.refreshesSinceLook = 0
+	look.recheck = false
+
+	let lookedAt = new Date()
+	const events = await spacedEventLook(platform, () => {
+		lookedAt = new Date()
+
+		return platform.sensiboApi.getDeviceEvents(device.id)
+	}).catch(error => {
+		// The next refresh tries again
+		look.recheck = true
+
+		throw error
+	})
 
 	// The history copies Sensibo's event log; this fetch counts as the pod's log fetch for this refresh
 	try {
@@ -58,7 +148,7 @@ async function repeatClimateReactAction(platform, airConditioner, device) {
 	if (!lastClimateReactChange) {
 		log.easyDebug(`Repeat Climate React Action for ${airConditioner.name}: no Climate React change since the last refresh, skipping.`)
 
-		return now
+		return lookedAt
 	}
 
 	const lastClimateReactChangeTime = Date.parse(lastClimateReactChange.timestamp)
@@ -69,12 +159,13 @@ async function repeatClimateReactAction(platform, airConditioner, device) {
 	if (newerChanges.length > 0) {
 		log.easyDebug(`Repeat Climate React Action for ${airConditioner.name}: the AC was changed since, skipping.`)
 
-		return now
+		return lookedAt
 	}
 
 	// Too recent: the AC may still be acting on it. Look at it again on the next refresh.
 	if (now.getTime() - lastClimateReactChangeTime < platform.repeatClimateReactActionMinGapMilliseconds) {
 		log.easyDebug(`Repeat Climate React Action for ${airConditioner.name}: the Climate React change is too recent, will look again next refresh.`)
+		look.recheck = true
 
 		return new Date(lastClimateReactChangeTime)
 	}
@@ -108,7 +199,7 @@ async function repeatClimateReactAction(platform, airConditioner, device) {
 		}, platform.commandRepeatDelayMilliseconds * i)
 	}
 
-	return now
+	return lookedAt
 }
 
 function getAllDevicesAndUpdatePlatform(platform) {
