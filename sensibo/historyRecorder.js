@@ -347,7 +347,7 @@ export class HistoryRecorder {
 
 	/**
 	 * Fetches Sensibo's event log for each pod whose state changed and whose log no fetch covered since, spaced apart;
-	 * a pod is skipped while a command is being sent and when a fetch fails, and stays for the next call. One fetch runs
+	 * a pod is skipped while a command is being sent (also from AUTO's queue) and when a fetch fails, and stays for the next call. One fetch runs
 	 * at a time: a call during one runs once after it, for the pods still waiting.
 	 * @returns {Promise<void>}
 	 */
@@ -396,7 +396,9 @@ export class HistoryRecorder {
 		let first = true
 
 		for (const id of ids) {
-			if (this.platform.setProcessing || !this.changed.has(id)) {
+			// A pod whose command is being sent (HomeKit's, or AUTO's queue) waits for the next call: the log fetched after
+			// it holds its event, and the fetch does not compete with the send for Sensibo's rate limit
+			if (this.platform.setProcessing || this.accessoryOf(id)?.autoClimateReact?.inFlight > 0 || !this.changed.has(id)) {
 				continue
 			}
 

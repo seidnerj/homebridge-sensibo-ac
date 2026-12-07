@@ -588,6 +588,25 @@ test('no fetch while a command is being sent; it waits for the next call', async
 	assert.equal(platform.sensiboApi.calls.length, 1)
 })
 
+test('no fetch for a pod while AUTO has a send in its queue; it waits for the next call', async () => {
+	const r = recorder()
+	const auto = {
+		state: { target: 23 },
+		inFlight: 1
+	}
+
+	accessory.autoClimateReact = auto
+	r.recordRefresh(accessory, device())
+	await r.fetchChangedEvents()
+
+	assert.equal(platform.sensiboApi.calls.length, 0)
+
+	auto.inFlight = 0
+	await r.fetchChangedEvents()
+
+	assert.deepEqual(platform.sensiboApi.calls, [['getDeviceEvents', 'pod1']])
+})
+
 test('backfill fetches each AC pod once', async () => {
 	await recorder().backfill()
 
