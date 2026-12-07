@@ -138,10 +138,11 @@ export function createHistory({
 
 	/**
 	 * @param   {string}  pod
-	 * @param   {{time: string}}  record
+	 * @param   {string}  recordMonth  the month the record's time falls in
+	 * @param   {string}  line         the record as one JSON line
 	 * @returns {Promise<void>}
 	 */
-	async function write(pod, record) {
+	async function write(pod, recordMonth, line) {
 		const podDir = path.join(dir, pod)
 
 		await fs.mkdir(podDir, { recursive: true })
@@ -154,21 +155,33 @@ export function createHistory({
 			}
 		}
 
-		const recordMonth = monthOf(record.time)
 		const known = newestMonths.get(pod)
 		const month = known !== undefined && known > recordMonth ? known : recordMonth
 
 		newestMonths.set(pod, month)
-		await fs.appendFile(path.join(podDir, `${month}.jsonl`), JSON.stringify(record) + '\n')
+		await fs.appendFile(path.join(podDir, `${month}.jsonl`), line)
 		await gzipIfDue(pod, podDir, month)
 	}
 
 	return {
 		append(podId, record) {
 			const pod = podId ?? PLATFORM
+			let line
+			let recordMonth
+
+			// Serialized now, so the line is the record as it was when appended, whatever later changes the objects it holds
+			try {
+				line = JSON.stringify(record) + '\n'
+				recordMonth = monthOf(record.time)
+			} catch (error) {
+				log.warn(`History - a record for ${pod} could not be serialized and was dropped: ${error?.message ?? error}`)
+
+				return
+			}
+
 			const run = (queues.get(pod) ?? Promise.resolve())
 				.then(() => {
-					return write(pod, record)
+					return write(pod, recordMonth, line)
 				})
 				.then(() => {
 					failing.delete(pod)

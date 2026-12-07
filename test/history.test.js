@@ -68,6 +68,49 @@ test('appends one JSON line per record to <dir>/<podId>/<YYYY-MM>.jsonl', async 
 	assert.deepEqual(await lines(path.join(dir, 'pod1', '2026-12.jsonl')), [record('2026-12-06T10:00:00Z', 1), record('2026-12-06T10:01:00Z', 2)])
 })
 
+test('a record is written as it was when appended, not as a later change left it', async () => {
+	const history = createHistory({
+		dir,
+		log
+	})
+	const live = {
+		...record('2026-12-06T10:00:00Z', 1),
+		smartMode: { enabled: true }
+	}
+
+	history.append('pod1', live)
+	live.smartMode.enabled = false
+	live.n = 2
+	await history.flush()
+
+	assert.deepEqual(await lines(path.join(dir, 'pod1', '2026-12.jsonl')), [{
+		...record('2026-12-06T10:00:00Z', 1),
+		smartMode: { enabled: true }
+	}])
+})
+
+test('a record that cannot be serialized warns and never throws', async () => {
+	const history = createHistory({
+		dir,
+		log
+	})
+	const circular = record('2026-12-06T10:00:00Z', 1)
+
+	circular.self = circular
+
+	assert.doesNotThrow(() => {
+		history.append('pod1', circular)
+		history.append('pod1', record('not a time', 2))
+	})
+	history.append('pod1', record('2026-12-06T10:01:00Z', 3))
+	await history.flush()
+
+	assert.deepEqual((await lines(path.join(dir, 'pod1', '2026-12.jsonl'))).map(line => {
+		return line.n
+	}), [3])
+	assert.equal(warnings.length, 2)
+})
+
 test('null pod writes to _platform', async () => {
 	const history = createHistory({
 		dir,
