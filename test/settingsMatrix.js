@@ -861,7 +861,6 @@ const MATRIX_TODO = new Map([
 	['manual low, drift 1, overshoot 2, shared on, force-off log-only/F2', 'walls 5: p90 peak past the target 3.29 °C over 15 pods; house: p90 peak past the target 2.56 °C over 15 pods'],
 	['quiet, drift 1, overshoot 1, shared on, force-off armed/X', '5 of 60 pods (walls 5/12: 3 of 40, house: 2 of 20) stuck past the right mode\'s start line'],
 	['manual low, drift 0, overshoot 1, shared off, force-off armed/S', 'base 18 walls 2 seed 7: would force start with no loss injected: pod 3 base 19: 3.0m ARMED(HEAT) (user, room rule)'],
-	['manual low, drift 0, overshoot 1, shared off, force-off armed/MG', '11 of 75 pod-days with a COOL start the HEAT-only twin did not need (walls 5/12: 6 of 50, house: 5 of 25)'],
 	['manual low, drift 0, overshoot 1, shared off, force-off armed/F2', 'house: p90 peak past the target 2.54 °C over 50 pods (walls 5 2.25 °C, walls 12 2.30 °C)'],
 	['manual high, drift 0, overshoot 2, shared off, force-off armed/S', 'under 90% of pod 0 in band: base 18 walls 2: 10 runs with 0.73-0.76 of pod 0 in band, base 18 walls 5: 10 runs with 0.87-0.89 of pod 0 in band, base 27 walls 2: 10 runs with 0.88-0.90 of pod 0 in band'],
 	['manual high, drift 0, overshoot 2, shared off, force-off armed/X', '3 of 150 pods (walls 5/12: 3 of 100, house: 0 of 50) stuck past the right mode\'s start line'],
@@ -871,11 +870,9 @@ const MATRIX_TODO = new Map([
 	['fast, drift 0, overshoot 2, shared on, force-off armed/X', '10 of 60 pods (walls 5/12: 6 of 40, house: 4 of 20) stuck past the right mode\'s start line'],
 	['fast, drift 0, overshoot 2, shared on, force-off armed/F2', 'walls 5: p90 peak past the target 2.78 °C over 15 pods; walls 12: p90 peak past the target 3.17 °C over 15 pods; house: p90 peak past the target 3.06 °C over 15 pods'],
 	['quiet, drift 0, overshoot 1, shared off, force-off armed/S', 'base 18 walls 2 seed 7: would force start with no loss injected: pod 3 base 19: 3.0m ARMED(HEAT) (user, room rule)'],
-	['quiet, drift 0, overshoot 1, shared off, force-off armed/MG', '11 of 75 pod-days with a COOL start the HEAT-only twin did not need (walls 5/12: 6 of 50, house: 5 of 25)'],
 	['quiet, drift 0, overshoot 1, shared off, force-off armed/F2', 'house: p90 peak past the target 2.54 °C over 50 pods (walls 5 2.25 °C, walls 12 2.30 °C)'],
 	['manual high, drift 1, overshoot 2, shared off, force-off armed/S', 'under 90% of pod 0 in band: base 18 walls 2: 3 runs with 0.82-0.84 of pod 0 in band'],
 	['fast, drift 1, overshoot 1, shared off, force-off log-only/S', 'under 90% of pod 0 in band: base 27 walls 5: 1 runs with 0.88-0.88 of pod 0 in band'],
-	['fast, drift 0, overshoot 1, shared off, force-off armed/MG', '11 of 75 pod-days with a COOL start the HEAT-only twin did not need (walls 5/12: 6 of 50, house: 5 of 25)'],
 	['quiet, drift 0, overshoot 2, shared off, force-off log-only/S', 'under 90% of pod 0 in band: base 18 walls 5: 3 runs with 0.81-0.82 of pod 0 in band, base 27 walls 2: 3 runs with 0.82-0.83 of pod 0 in band'],
 	['quiet, drift 0, overshoot 2, shared off, force-off log-only/F2', 'walls 5: p90 peak past the target 2.97 °C over 15 pods; walls 12: p90 peak past the target 3.46 °C over 15 pods; house: p90 peak past the target 3.08 °C over 15 pods']
 ])
