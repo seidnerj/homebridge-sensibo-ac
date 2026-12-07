@@ -80,13 +80,16 @@ test('second run is a no-op', async () => {
 	assert.equal(await fs.readFile(path.join(nowDir, SHA), 'utf8'), 'new')
 })
 
-test('missing persist dir creates the three dirs', async () => {
+test('missing persist dir creates now/ and eve/; history/ is left to the first history write', async () => {
 	const missing = path.join(dir, 'sensibo-persist')
 	const dirs = await migratePersistLayout(missing, log)
 
-	for (const sub of [dirs.nowDir, dirs.eveDir, dirs.historyDir]) {
+	for (const sub of [dirs.nowDir, dirs.eveDir]) {
 		assert.ok((await fs.stat(sub)).isDirectory())
 	}
+
+	assert.equal(dirs.historyDir, path.join(missing, 'history'))
+	await assert.rejects(fs.stat(dirs.historyDir))
 })
 
 test('storage lives in now/ and legacy MD5 keys still migrate', async () => {

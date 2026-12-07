@@ -25,7 +25,7 @@ async function exists(file) {
 }
 
 /**
- * Creates now/, eve/ and history/ under the persist directory and copies the files written before they existed
+ * Creates now/ and eve/ under the persist directory and copies the files written before they existed
  * @param   {string}    persistDir
  * @param   {Function}  log  debug logger
  * @returns {Promise<{nowDir: string, eveDir: string, historyDir: string}>}
@@ -37,7 +37,8 @@ export async function migratePersistLayout(persistDir, log) {
 		historyDir: path.join(persistDir, 'history')
 	}
 
-	for (const dir of Object.values(dirs)) {
+	// history/ is created by the history's first write, so it exists only when enableHistoryStorage is on
+	for (const dir of [dirs.nowDir, dirs.eveDir]) {
 		await fs.mkdir(dir, { recursive: true })
 	}
 

@@ -111,6 +111,20 @@ test('a record that cannot be serialized warns and never throws', async () => {
 	assert.equal(warnings.length, 2)
 })
 
+test('the history directory is created by the first write', async () => {
+	const missing = path.join(dir, 'history')
+	const history = createHistory({
+		dir: missing,
+		log
+	})
+
+	history.append('pod1', record('2026-12-06T10:00:00Z', 1))
+	await history.flush()
+
+	assert.deepEqual(await lines(path.join(missing, 'pod1', '2026-12.jsonl')), [record('2026-12-06T10:00:00Z', 1)])
+	assert.deepEqual(warnings, [])
+})
+
 test('null pod writes to _platform', async () => {
 	const history = createHistory({
 		dir,
