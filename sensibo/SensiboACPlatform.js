@@ -355,9 +355,10 @@ class SensiboACPlatform {
 			}
 		})
 
-		// Homebridge exits a few seconds after shutdown: enough to write the queued history lines and then their cursor
+		// Homebridge does not wait for a shutdown listener's promise, so the queued history lines and then their cursor
+		// are written synchronously here; writes already running finish on their own in the seconds before it exits
 		this.api.on('shutdown', () => {
-			this.historyRecorder?.flush()
+			this.historyRecorder?.flushSync()
 		})
 	}
 

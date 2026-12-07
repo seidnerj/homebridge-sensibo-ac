@@ -92,7 +92,7 @@ test('defaults when only an apiKey is configured', () => {
 	}), ['didFinishLaunching', 'shutdown'])
 })
 
-test('shutdown flushes the history\'s queued lines and cursor', () => {
+test('shutdown writes the history\'s queued lines and cursor synchronously, as Homebridge does not wait for a promise', () => {
 	const {
 		platform, listeners
 	} = construct({ apiKey: 'k' })
@@ -102,7 +102,7 @@ test('shutdown flushes the history\'s queued lines and cursor', () => {
 	let flushed = 0
 
 	platform.historyRecorder = {
-		flush: async () => {
+		flushSync: () => {
 			flushed++
 		}
 	}

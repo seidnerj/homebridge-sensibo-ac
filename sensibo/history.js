@@ -1,6 +1,6 @@
 import fs from 'fs/promises'
 import {
-	createReadStream, createWriteStream
+	appendFileSync, createReadStream, createWriteStream, mkdirSync, readdirSync
 } from 'fs'
 import path from 'path'
 import { pipeline } from 'stream/promises'
@@ -11,6 +11,9 @@ import { createGzip } from 'zlib'
  * @property {(podId: string | null, record: {time: string, [key: string]: any}) => void} append  queues one JSON line for the pod (null: the
  *   platform), in the month file the record's time falls in; never throws
  * @property {() => Promise<void>} flush  resolves when every queued write is done
+ * @property {() => boolean} flushSync  writes every queued line not yet taken by the async writer, synchronously (for
+ *   shutdown, which is not awaited); true when every appended line is on disk, false when one is still being written
+ *   asynchronously or a write failed; never throws
  */
 
 const PLATFORM = '_platform'
@@ -29,13 +32,13 @@ const GZIP_RETRY_MILLISECONDS = 60 * 60 * 1000
 
 /**
  * The newest month a pod's directory has a file for, or null
- * @param   {string}  podDir
- * @returns {Promise<string | null>}
+ * @param   {string[]}  files  the pod directory's file names
+ * @returns {string | null}
  */
-async function newestMonthOnDisk(podDir) {
+function newestMonthOf(files) {
 	let newest = null
 
-	for (const file of await fs.readdir(podDir)) {
+	for (const file of files) {
 		const month = /^(\d{4}-\d{2})\.jsonl(\.gz)?$/.exec(file)?.[1]
 
 		if (month && (newest === null || month > newest)) {
@@ -97,6 +100,11 @@ export function createHistory({
 }) {
 	/** @type {Map<string, Promise<void>>} */
 	const queues = new Map()
+	/** @type {Map<string, Array<{recordMonth: string, line: string}>>} lines appended and not yet taken by a writer, per
+	 *  pod: the async writer and flushSync both take from here, so each line is written exactly once */
+	const pending = new Map()
+	/** @type {Set<string>} pods whose async writer has taken a line that may not be on disk yet */
+	const inFlight = new Set()
 	/** @type {Map<string, string>} the newest month written per pod */
 	const newestMonths = new Map()
 	/** @type {Map<string, string>} the newest month whose past months were gzipped, per pod */
@@ -137,29 +145,54 @@ export function createHistory({
 	}
 
 	/**
+	 * The month file a record goes to: its own month, or the newest month written when that is later
 	 * @param   {string}  pod
 	 * @param   {string}  recordMonth  the month the record's time falls in
-	 * @param   {string}  line         the record as one JSON line
-	 * @returns {Promise<void>}
+	 * @returns {string}
 	 */
-	async function write(pod, recordMonth, line) {
-		const podDir = path.join(dir, pod)
-
-		await fs.mkdir(podDir, { recursive: true })
-
-		if (!newestMonths.has(pod)) {
-			const onDisk = await newestMonthOnDisk(podDir)
-
-			if (onDisk) {
-				newestMonths.set(pod, onDisk)
-			}
-		}
-
+	function monthFor(pod, recordMonth) {
 		const known = newestMonths.get(pod)
 		const month = known !== undefined && known > recordMonth ? known : recordMonth
 
 		newestMonths.set(pod, month)
-		await fs.appendFile(path.join(podDir, `${month}.jsonl`), line)
+
+		return month
+	}
+
+	/**
+	 * Writes the pod's oldest pending line, if flushSync has not taken it
+	 * @param   {string}  pod
+	 * @returns {Promise<void>}
+	 */
+	async function writeNext(pod) {
+		const item = pending.get(pod)?.shift()
+
+		if (!item) {
+			return
+		}
+
+		const podDir = path.join(dir, pod)
+		let month
+
+		inFlight.add(pod)
+
+		try {
+			await fs.mkdir(podDir, { recursive: true })
+
+			if (!newestMonths.has(pod)) {
+				const onDisk = newestMonthOf(await fs.readdir(podDir))
+
+				if (onDisk) {
+					newestMonths.set(pod, onDisk)
+				}
+			}
+
+			month = monthFor(pod, item.recordMonth)
+			await fs.appendFile(path.join(podDir, `${month}.jsonl`), item.line)
+		} finally {
+			inFlight.delete(pod)
+		}
+
 		await gzipIfDue(pod, podDir, month)
 	}
 
@@ -179,9 +212,18 @@ export function createHistory({
 				return
 			}
 
+			if (!pending.has(pod)) {
+				pending.set(pod, [])
+			}
+
+			pending.get(pod).push({
+				recordMonth,
+				line
+			})
+
 			const run = (queues.get(pod) ?? Promise.resolve())
 				.then(() => {
-					return write(pod, recordMonth, line)
+					return writeNext(pod)
 				})
 				.then(() => {
 					failing.delete(pod)
@@ -199,6 +241,58 @@ export function createHistory({
 
 		async flush() {
 			await Promise.all(queues.values())
+		},
+
+		flushSync() {
+			let complete = inFlight.size === 0
+
+			for (const [pod, items] of pending) {
+				const taken = items.splice(0)
+
+				if (taken.length === 0) {
+					continue
+				}
+
+				try {
+					const podDir = path.join(dir, pod)
+
+					mkdirSync(podDir, { recursive: true })
+
+					if (!newestMonths.has(pod)) {
+						const onDisk = newestMonthOf(readdirSync(podDir))
+
+						if (onDisk) {
+							newestMonths.set(pod, onDisk)
+						}
+					}
+
+					// monthFor never goes back a month, so consecutive lines of one month go in one write
+					/** @type {Array<[string, string]>} */
+					const byMonth = []
+
+					for (const {
+						recordMonth, line
+					} of taken) {
+						const month = monthFor(pod, recordMonth)
+						const lastGroup = byMonth[byMonth.length - 1]
+
+						if (lastGroup?.[0] === month) {
+							lastGroup[1] += line
+						} else {
+							byMonth.push([month, line])
+						}
+					}
+
+					for (const [month, text] of byMonth) {
+						appendFileSync(path.join(podDir, `${month}.jsonl`), text)
+					}
+				} catch (error) {
+					complete = false
+					log.easyDebug(`History - writing ${pod}'s queued history at shutdown failed: ${error?.message ?? error}`)
+				}
+			}
+
+			return complete
 		}
 	}
 }

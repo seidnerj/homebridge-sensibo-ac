@@ -2,6 +2,15 @@ import {
 	beforeEach, test
 } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'crypto'
+import fs from 'fs/promises'
+import {
+	existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
+} from 'fs'
+import os from 'os'
+import path from 'path'
+import nodePersist from 'node-persist'
+import { createHistory } from '../sensibo/history.js'
 import { HistoryRecorder } from '../sensibo/historyRecorder.js'
 import { updatePodConnections } from '../sensibo/podConnection.js'
 import {
@@ -823,4 +832,109 @@ test('a pod the backfill skips while a command is sent is fetched by the next ch
 	await r.fetchChangedEvents()
 
 	assert.deepEqual(platform.sensiboApi.calls, [['getDeviceEvents', 'pod1']])
+})
+
+/**
+ * A recorder over a real history in a temporary persist directory, its now/ where the platform keeps node-persist
+ * @returns {{r: HistoryRecorder, persistDir: string, cursorFile: string, order: Array<[string, boolean]>}}
+ */
+function recorderOnDisk() {
+	const persistDir = mkdtempSync(path.join(os.tmpdir(), 'recorder-'))
+	const real = createHistory({
+		dir: path.join(persistDir, 'history'),
+		log: platform.log
+	})
+	const cursorFile = path.join(persistDir, 'now', createHash('sha256').update('historyLast').digest('hex'))
+	const order = []
+
+	mkdirSync(path.join(persistDir, 'now'))
+	platform.nowPath = path.join(persistDir, 'now')
+	history = {
+		append: real.append,
+		flush: real.flush,
+		flushSync() {
+			order.push(['lines', existsSync(cursorFile)])
+
+			return real.flushSync()
+		}
+	}
+
+	return {
+		r: recorder(),
+		persistDir,
+		cursorFile,
+		order
+	}
+}
+
+test('flushSync writes the queued lines, then historyLast in a file node-persist reads back', async () => {
+	const {
+		r, persistDir, cursorFile, order
+	} = recorderOnDisk()
+
+	try {
+		r.recordRefresh(accessory, device())
+		r.flushSync()
+
+		assert.deepEqual(order, [['lines', false]])
+		assert.equal(existsSync(cursorFile), true)
+		assert.deepEqual(readdirSync(path.join(persistDir, 'now')), [path.basename(cursorFile)])
+		assert.deepEqual(readFileSync(path.join(persistDir, 'history', 'pod1', '2026-12.jsonl'), 'utf8').trim().split('\n').map(line => {
+			return JSON.parse(line).type
+		}), ['measurements', 'acStateSeen', 'smartMode'])
+		assert.deepEqual(await nodePersist.create({ dir: path.join(persistDir, 'now') }).getItem('historyLast'), r.last)
+		await r.flush()
+	} finally {
+		await fs.rm(persistDir, {
+			recursive: true,
+			force: true
+		})
+	}
+})
+
+test('flushSync leaves historyLast to the async save while a line may not be on disk', async () => {
+	const {
+		r, persistDir, cursorFile
+	} = recorderOnDisk()
+
+	try {
+		history.flushSync = () => {
+			return false
+		}
+		r.recordRefresh(accessory, device())
+		r.flushSync()
+
+		assert.equal(existsSync(cursorFile), false)
+		await r.flush()
+	} finally {
+		await fs.rm(persistDir, {
+			recursive: true,
+			force: true
+		})
+	}
+})
+
+test('flushSync never throws, and logs at debug', () => {
+	const debug = []
+
+	platform.log.easyDebug = message => {
+		debug.push(message)
+	}
+	platform.nowPath = path.join(os.tmpdir(), 'no-such-dir-for-recorder', 'now')
+	history.flushSync = () => {
+		return true
+	}
+
+	const r = recorder()
+
+	assert.doesNotThrow(() => {
+		r.flushSync()
+	})
+	history.flushSync = () => {
+		throw new Error('disk gone')
+	}
+	assert.doesNotThrow(() => {
+		r.flushSync()
+	})
+	assert.equal(debug.length, 2)
 })

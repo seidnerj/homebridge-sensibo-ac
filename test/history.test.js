@@ -3,6 +3,7 @@ import {
 } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'fs/promises'
+import { readFileSync } from 'fs'
 import os from 'os'
 import path from 'path'
 import zlib from 'zlib'
@@ -298,4 +299,114 @@ test('a gzip that fails does not stop appends, and warns once', async () => {
 		return line.n
 	}), [1, 2])
 	assert.equal(warnings.length, 1)
+})
+
+/**
+ * The numbers in a pod's plain month file, read synchronously
+ * @param   {string}  pod
+ * @param   {string}  month
+ * @returns {number[]}
+ */
+function readNumbersSync(pod, month) {
+	return readFileSync(path.join(dir, pod, `${month}.jsonl`), 'utf8').trim().split('\n').filter(Boolean).map(line => {
+		return JSON.parse(line).n
+	})
+}
+
+test('flushSync writes every queued line at once, in order, and the async writer does not write them again', async () => {
+	const history = createHistory({
+		dir,
+		log
+	})
+
+	history.append('pod1', record('2026-12-06T10:00:00Z', 1))
+	history.append('pod1', record('2026-12-06T10:01:00Z', 2))
+	history.append(null, record('2026-12-06T10:02:00Z', 3))
+
+	assert.equal(history.flushSync(), true)
+	assert.deepEqual(readNumbersSync('pod1', '2026-12'), [1, 2])
+	assert.deepEqual(readNumbersSync('_platform', '2026-12'), [3])
+
+	await history.flush()
+
+	assert.deepEqual(readNumbersSync('pod1', '2026-12'), [1, 2])
+	assert.deepEqual(readNumbersSync('_platform', '2026-12'), [3])
+})
+
+test('flushSync with an async write in flight writes each line exactly once, and says whether all are on disk', async () => {
+	for (let yields = 0; yields < 12; yields++) {
+		const pod = `pod${yields}`
+		const history = createHistory({
+			dir,
+			log
+		})
+
+		for (let n = 0; n < 20; n++) {
+			history.append(pod, record('2026-12-06T10:00:00Z', n))
+		}
+
+		for (let i = 0; i < yields; i++) {
+			await new Promise(resolve => {
+				setImmediate(resolve)
+			})
+		}
+
+		const complete = history.flushSync()
+
+		// true promises every line is on disk now, before anything else runs
+		if (complete) {
+			assert.equal(readNumbersSync(pod, '2026-12').length, 20, `after ${yields} yields`)
+		}
+
+		await history.flush()
+
+		assert.deepEqual(await allNumbers(pod), Array.from({ length: 20 }, (_, i) => {
+			return i
+		}), `after ${yields} yields`)
+	}
+})
+
+test('flushSync keeps the month rules: a late record goes to the newest month, also one found on disk', async () => {
+	await fs.mkdir(path.join(dir, 'pod2'))
+	await fs.writeFile(path.join(dir, 'pod2', '2026-12.jsonl'), JSON.stringify(record('2026-12-01T00:00:00Z', 0)) + '\n')
+
+	const history = createHistory({
+		dir,
+		log
+	})
+
+	history.append('pod1', record('2026-11-30T23:58:00Z', 1))
+	history.append('pod1', record('2026-12-01T00:00:10Z', 2))
+	history.append('pod1', record('2026-11-30T23:59:55Z', 3))
+	history.append('pod2', record('2026-11-30T23:59:00Z', 4))
+
+	assert.equal(history.flushSync(), true)
+	assert.deepEqual(readNumbersSync('pod1', '2026-11'), [1])
+	assert.deepEqual(readNumbersSync('pod1', '2026-12'), [2, 3])
+	assert.deepEqual(readNumbersSync('pod2', '2026-12'), [0, 4])
+	await history.flush()
+})
+
+test('flushSync never throws: a failed write is logged at debug and reported as incomplete', async () => {
+	const file = path.join(dir, 'not-a-dir')
+	const debug = []
+
+	await fs.writeFile(file, '')
+
+	const history = createHistory({
+		dir: file,
+		log: {
+			warn: log.warn,
+			easyDebug: (...args) => {
+				debug.push(args.join(' '))
+			}
+		}
+	})
+
+	history.append('pod1', record('2026-12-06T10:00:00Z', 1))
+
+	assert.equal(history.flushSync(), false)
+	assert.equal(debug.length, 1)
+	assert.equal(history.flushSync(), true)
+	await history.flush()
 })

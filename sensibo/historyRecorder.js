@@ -1,3 +1,8 @@
+import { createHash } from 'crypto'
+import {
+	renameSync, writeFileSync
+} from 'fs'
+import path from 'path'
 import { isPodOffline } from './podConnection.js'
 import { selectNewEvents } from './sensiboEvents.js'
 
@@ -201,6 +206,34 @@ export class HistoryRecorder {
 			await this.history.flush()
 		} catch (error) {
 			this.platform.log.easyDebug(`History - flushing failed: ${error?.message ?? error}`)
+		}
+	}
+
+	/**
+	 * Writes every queued line and then historyLast synchronously, for Homebridge's shutdown, which does not wait for a
+	 * promise. historyLast is written only when the history says every line is on disk, so the saved state never runs
+	 * ahead of the lines (one still being written asynchronously leaves it to the async save, a step behind at worst).
+	 * The file is node-persist 4's own: named by the key's sha256 in the now store's directory, holding {key, value}
+	 * (no ttl, as the store is opened without one). Never throws.
+	 */
+	flushSync() {
+		try {
+			if (!this.history.flushSync()) {
+				this.platform.log.easyDebug('History - a line was still being written at shutdown, historyLast is left to the async save')
+
+				return
+			}
+
+			const file = path.join(this.platform.nowPath, createHash('sha256').update('historyLast').digest('hex'))
+			const temp = `${file}.tmp`
+
+			writeFileSync(temp, JSON.stringify({
+				key: 'historyLast',
+				value: this.last
+			}), 'utf8')
+			renameSync(temp, file)
+		} catch (error) {
+			this.platform.log.easyDebug(`History - writing the history at shutdown failed: ${error?.message ?? error}`)
 		}
 	}
 
