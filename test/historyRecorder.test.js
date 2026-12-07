@@ -207,12 +207,66 @@ test('humidity is left out of Eve when the AC does not log it', () => {
 test('connection lines carry the state and reason', () => {
 	const r = recorder()
 
-	r.recordConnection('pod1', false, 'not alive')
-	r.recordConnection('pod1', true, null)
+	r.recordConnection('pod1', false, 'not alive', {})
+	r.recordConnection('pod1', true, null, {})
 
 	assert.deepEqual(written('connection').map(record => {
 		return [record.online, record.reason]
 	}), [[false, 'not alive'], [true, null]])
+})
+
+test('an offline connection line carries Sensibo\'s last seen time and dead reasons, only when given', () => {
+	const r = recorder()
+
+	r.recordConnection('pod1', false, 'not alive', {
+		lastSeen: '2026-12-07T06:57:28Z',
+		deadReasons: ['staleConnection', 'disconnected:unexpectedDisconnection']
+	})
+	r.recordConnection('pod1', false, 'not alive', { deadReasons: [] })
+	r.recordConnection('pod1', true, null, {})
+
+	const records = written('connection').map(record => {
+		const copy = { ...record }
+
+		delete copy.time
+
+		return copy
+	})
+
+	assert.deepEqual(records, [
+		{
+			source: 'plugin',
+			type: 'connection',
+			online: false,
+			reason: 'not alive',
+			lastSeen: '2026-12-07T06:57:28Z',
+			deadReasons: ['staleConnection', 'disconnected:unexpectedDisconnection']
+		},
+		{
+			source: 'plugin',
+			type: 'connection',
+			online: false,
+			reason: 'not alive',
+			deadReasons: []
+		},
+		{
+			source: 'plugin',
+			type: 'connection',
+			online: true,
+			reason: null
+		}
+	])
+})
+
+test('a connection line with missing Sensibo details does not throw', () => {
+	const r = recorder()
+
+	assert.doesNotThrow(() => {
+		r.recordConnection('pod1', false, 'stale', null)
+		r.recordConnection('pod1', false, 'stale', undefined)
+	})
+	assert.equal(written('connection').length, 2)
+	assert.deepEqual(Object.keys(written('connection')[0]).sort(), ['online', 'reason', 'source', 'time', 'type'])
 })
 
 test('the last recorded values are saved to the now store', async () => {
@@ -250,7 +304,7 @@ test('a recorder failure never throws', () => {
 
 	assert.doesNotThrow(() => {
 		r.recordRefresh(accessory, device())
-		r.recordConnection('pod1', false, 'stale')
+		r.recordConnection('pod1', false, 'stale', {})
 	})
 })
 
@@ -561,7 +615,7 @@ test('coverage: every row of the design\'s coverage table has a record type the 
 	}
 	r.recordRefresh(accessory, device())
 	await r.fetchChangedEvents()
-	r.recordConnection('pod1', false, 'stale')
+	r.recordConnection('pod1', false, 'stale', {})
 	r.recordAuto('pod1', { type: 'phase' })
 	r.recordLearned('pod1', { lastMode: 'HEAT' })
 	r.recordHomeKit('pod1', 'mode', 'COOL', 'HEAT')

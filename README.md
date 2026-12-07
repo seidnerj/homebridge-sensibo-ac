@@ -435,7 +435,7 @@ For each AC it also keeps a full history of its own, for analysis, in `sensibo-p
 
 - every reading the pod sends (temperature, humidity), as Sensibo returns it; the Eve graph is fed from these same readings, so it only gets fresh ones
 - Sensibo's event log for the pod, copied as is: every AC state change with its reason (Climate React, the Sensibo app, the plugin, a schedule), Climate React triggers and connection events, each with the target the plugin wanted (with `brokenThermostat` the AC is sent 30 or 16)
-- what the plugin itself saw and did: AC state and Climate React changes it noticed, the pod going offline and back, HomeKit changes, AUTO's decisions with the estimate behind them, what AUTO learned about the room, every command it sent and how it ended, Sensibo API errors, and each start with the plugin version and the config keys that changed (never the API key, username or password)
+- what the plugin itself saw and did: AC state and Climate React changes it noticed, the pod going offline (with Sensibo's last seen time and dead reasons, which Sensibo reports only while the pod is offline) and back, HomeKit changes, AUTO's decisions with the estimate behind them, what AUTO learned about the room, every command it sent and how it ended, Sensibo API errors, and each start with the plugin version and the config keys that changed (never the API key, username or password)
 
 The event log is fetched only when a pod's state changed (or reused from the repeat Climate React action's fetch), and once per pod at startup. About 1 MB a day for five pods before gzip. Copied events include the Sensibo account's name and email; the files stay on the Homebridge host.
 

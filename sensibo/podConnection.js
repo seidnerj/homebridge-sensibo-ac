@@ -49,6 +49,36 @@ export function podOfflineReason(device, now) {
 }
 
 /**
+ * What Sensibo itself says about a pod's connection: when it last heard from it and, only while the pod is dead, why.
+ * Sensibo stops reporting the reasons once the pod is back, so they are kept when it goes offline. Each field is left
+ * out when Sensibo did not give it in the expected shape.
+ * @param   {import("../types.js").Device}  device  the device from the Sensibo response
+ * @returns {import("../types.js").SensiboConnectionDetails}
+ */
+export function sensiboConnectionDetails(device) {
+	const lastSeen = device.connectionStatus?.lastSeen?.time
+	const deadReasons = device.connectionStatus?.deadReasons
+
+	return {
+		...(typeof lastSeen === 'string' ? { lastSeen } : {}),
+		...(Array.isArray(deadReasons) ? { deadReasons } : {})
+	}
+}
+
+/**
+ * The offline warning's reason with Sensibo's own details appended
+ * @param   {string}                                             reason
+ * @param   {import("../types.js").SensiboConnectionDetails}  details
+ * @returns {string}
+ */
+function describeOffline(reason, details) {
+	const lastSeen = details.lastSeen === undefined ? '' : `, last seen ${details.lastSeen}`
+	const deadReasons = details.deadReasons?.length ? `, dead reasons: ${details.deadReasons.join(', ')}` : ''
+
+	return `${reason}${lastSeen}${deadReasons}`
+}
+
+/**
  * Whether an offline pod counts as offline from this fetch alone: its reading is stale, which already means a long
  * outage, or Sensibo has not heard from it for a while
  * @param   {import("../types.js").Device}  device  the device from the Sensibo response
@@ -87,7 +117,7 @@ export function updatePodConnections(platform, devices, now) {
 			if (wasOffline) {
 				platform.offlinePods.delete(device.id)
 				platform.log.info(`${name} - the Sensibo pod is back online, its readings are shown again`)
-				platform.historyRecorder?.recordConnection(device.id, true, null)
+				platform.historyRecorder?.recordConnection(device.id, true, null, {})
 			}
 
 			continue
@@ -102,9 +132,11 @@ export function updatePodConnections(platform, devices, now) {
 				continue
 			}
 
+			const details = sensiboConnectionDetails(device)
+
 			platform.offlinePodSuspects.delete(device.id)
-			platform.log.warn(`${name} - the Sensibo pod is offline (${reason}), HomeKit shows its readings as No Response until it is back`)
-			platform.historyRecorder?.recordConnection(device.id, false, reason)
+			platform.log.warn(`${name} - the Sensibo pod is offline (${describeOffline(reason, details)}), HomeKit shows its readings as No Response until it is back`)
+			platform.historyRecorder?.recordConnection(device.id, false, reason, details)
 		}
 
 		platform.offlinePods.set(device.id, reason)

@@ -179,6 +179,114 @@ describe('logging', () => {
 	})
 })
 
+describe('Sensibo last seen and dead reasons', () => {
+	const LAST_SEEN = '2026-12-07T06:57:28Z'
+	const DEAD_REASONS = ['staleConnection', 'disconnected:unexpectedDisconnection']
+
+	/**
+	 * A platform whose history recorder keeps its recordConnection calls
+	 * @returns {{platform: Object, log: {warnings: string[], infos: string[]}, calls: Array[]}}
+	 */
+	function recordingPlatform() {
+		const platform = fakePlatform({})
+		const calls = []
+
+		platform.historyRecorder = {
+			recordConnection(...args) {
+				calls.push(args)
+			}
+		}
+
+		return {
+			platform,
+			log: captureLog(platform),
+			calls
+		}
+	}
+
+	/**
+	 * @param   {Object}  connectionStatus
+	 * @returns {Object}
+	 */
+	function deadDevice(connectionStatus) {
+		return offlineDevice({ connectionStatus })
+	}
+
+	test('the offline record and warning carry Sensibo\'s last seen time and dead reasons; online carries neither', () => {
+		const {
+			platform, log, calls
+		} = recordingPlatform()
+
+		updatePodConnections(platform, [deadDevice({
+			isAlive: false,
+			lastSeen: {
+				time: LAST_SEEN,
+				secondsAgo: 9237
+			},
+			deadReasons: DEAD_REASONS
+		})], Date.now())
+		updatePodConnections(platform, [freshDevice(22)], Date.now())
+
+		assert.deepEqual(calls, [
+			['pod1', false, 'Sensibo reports it is not connected, reading 528 min old', {
+				lastSeen: LAST_SEEN,
+				deadReasons: DEAD_REASONS
+			}],
+			['pod1', true, null, {}]
+		])
+		assert.equal(log.warnings.length, 1)
+		assert.match(log.warnings[0], /offline \(Sensibo reports it is not connected, reading 528 min old, last seen 2026-12-07T06:57:28Z, dead reasons: staleConnection, disconnected:unexpectedDisconnection\), HomeKit/)
+	})
+
+	test('changed dead reasons while the pod stays offline write no new record or warning', () => {
+		const {
+			platform, log, calls
+		} = recordingPlatform()
+
+		for (const deadReasons of [['staleConnection'], DEAD_REASONS, ['disconnected']]) {
+			updatePodConnections(platform, [deadDevice({
+				isAlive: false,
+				lastSeen: { secondsAgo: 9237 },
+				deadReasons
+			})], Date.now())
+		}
+
+		assert.equal(calls.length, 1)
+		assert.deepEqual(calls[0][3], { deadReasons: ['staleConnection'] })
+		assert.equal(log.warnings.length, 1)
+	})
+
+	test('absent or malformed fields are left out and do not throw', () => {
+		for (const connectionStatus of [
+			{
+				isAlive: false,
+				lastSeen: { secondsAgo: 31500 }
+			},
+			{
+				isAlive: false,
+				lastSeen: { time: 5 },
+				deadReasons: 'staleConnection'
+			},
+			{
+				isAlive: false,
+				lastSeen: null,
+				deadReasons: null
+			},
+			undefined
+		]) {
+			const {
+				platform, log, calls
+			} = recordingPlatform()
+
+			assert.doesNotThrow(() => {
+				updatePodConnections(platform, [deadDevice(connectionStatus)], Date.now())
+			})
+			assert.deepEqual(calls[0][3], {})
+			assert.doesNotMatch(log.warnings[0], /last seen|dead reasons/)
+		}
+	})
+})
+
 describe('debounce', () => {
 	/**
 	 * Sensibo calling a pod not alive that it heard from `secondsAgo` seconds ago, with a fresh reading

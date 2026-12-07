@@ -43,9 +43,9 @@ documented in README.md and config.schema.json; this file covers how to work on 
 - History (`enableHistoryStorage`): `sensibo/history.js` appends JSON lines per pod per month under
   `sensibo-persist/history/` and gzips past months; `sensibo/historyRecorder.js` decides what to write (each refresh's
   measurements, which also feed Eve; acState and smartMode changes; Sensibo's `/events` copied as is with the requested
-  target, deduped by `sensibo/sensiboEvents.js`; connection, HomeKit, AUTO, learned, send, apiError and start records).
-  Every recorder entry point is synchronous and never throws: history must not slow or break the refresh, a send or a
-  HomeKit set. The event log is fetched only on a seen change (or reused from the Climate React repeat's fetch).
+  target, deduped by `sensibo/sensiboEvents.js`; connection (offline ones keep Sensibo's `lastSeen` and
+  `deadReasons`), HomeKit, AUTO, learned, send, apiError and start records). Every recorder entry point is synchronous
+  and never throws: history must not slow or break the refresh, a send or a HomeKit set. The event log is fetched only on a seen change (or reused from the Climate React repeat's fetch).
 - `sensibo/persistLayout.js`: `sensibo-persist/now/` holds node-persist (state, devices, token, AUTO memory, the
   recorder's `historyLast`), `eve/` fakegato's files, `history/` the history. The first start copies the old root
   files and leaves them, so a rollback still works; delete the root copies in a later release.

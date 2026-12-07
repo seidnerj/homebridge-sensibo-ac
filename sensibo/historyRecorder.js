@@ -198,14 +198,18 @@ export class HistoryRecorder {
 	 * @param {string}         podId
 	 * @param {boolean}        online
 	 * @param {string | null}  reason  why it is offline
+	 * @param {import("../types.js").SensiboConnectionDetails | null | undefined}  details  Sensibo's last seen time
+	 *   and dead reasons, written only when present
 	 */
-	recordConnection(podId, online, reason) {
+	recordConnection(podId, online, reason, details) {
 		this.guard(`${podId}'s connection`, () => {
 			this.write(podId, {
 				source: 'plugin',
 				type: 'connection',
 				online,
-				reason
+				reason,
+				...(details?.lastSeen === undefined ? {} : { lastSeen: details.lastSeen }),
+				...(details?.deadReasons === undefined ? {} : { deadReasons: details.deadReasons })
 			})
 		})
 	}

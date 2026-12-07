@@ -119,7 +119,15 @@ export declare type RemoteCapabilities = {
 /** Whether Sensibo can reach the pod; it keeps returning an offline pod with its last readings */
 export declare type ConnectionStatus = {
 	isAlive: boolean,
-	lastSeen?: Timestamp
+	lastSeen?: Timestamp,
+	/** Only while the pod is dead, e.g. staleConnection, disconnected:unexpectedDisconnection */
+	deadReasons?: string[]
+}
+
+/** What the offline connection history record keeps of Sensibo's connectionStatus */
+export declare type SensiboConnectionDetails = {
+	lastSeen?: string,
+	deadReasons?: string[]
 }
 
 /** A device (pod) as getAllDevices returns it */
