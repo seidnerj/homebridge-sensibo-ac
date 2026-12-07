@@ -360,6 +360,7 @@ async function apiRequest(method, path, data) {
 					log.error(`SensiboAPI.js apiRequest - Non-success message: ${error.reason} - "${error.message}"`)
 					log.warn(json)
 
+					historyPlatform?.historyRecorder?.recordApiError?.(path, response.status ?? null, error.reason ? `${error.reason}: ${error.message}` : error.message)
 					reject(error)
 				}
 			}).catch(error => {

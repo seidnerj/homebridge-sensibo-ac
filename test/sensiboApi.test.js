@@ -325,3 +325,27 @@ test('a failed request is recorded in the history with its path and status', asy
 	await assert.rejects(api.setDeviceACState('pod1', {}))
 	assert.deepEqual(recorded, [['/pods/pod1/acStates', 400, 'Request failed with status code 400']])
 })
+
+test('a non-success answer is recorded in the history like a failed request', async () => {
+	const platform = apiPlatform({})
+	const recorded = []
+
+	platform.historyRecorder = {
+		recordApiError: (path, status, message) => {
+			recorded.push([path, status, message])
+		}
+	}
+
+	const api = await SensiboApi(platform)
+
+	response = {
+		status: 'failure',
+		reason: 'bad',
+		message: 'nope'
+	}
+
+	await assert.rejects(api.setDeviceACState('pod1', {}))
+	response = 'not json'
+	await assert.rejects(api.getDeviceEvents('pod1'))
+	assert.deepEqual(recorded, [['/pods/pod1/acStates', 200, 'bad: nope'], ['/pods/pod1/events', 200, 'not json']])
+})
