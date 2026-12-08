@@ -3050,7 +3050,7 @@ test('rev 16 item 55e, rev 17 item 66a: migration with no stored memory counts t
 	assert.equal(result.memory.direction, 'HEAT', JSON.stringify(result.events))
 })
 
-test('rev 15 item 46: within 12 h of a HEAT run, a user transition never arms COOL', () => {
+test('rev 15 item 46: within 12 h of a HEAT run, a user transition arms COOL only far past the target and on the room\'s evidence', () => {
 	/**
 	 * @param {Object} memory
 	 * @returns {Object}
@@ -3093,7 +3093,8 @@ test('rev 15 item 46: within 12 h of a HEAT run, a user transition never arms CO
 
 	assert.equal(unsure.memory.phase, 'REST', JSON.stringify(unsure.events))
 
-	// From the room's position: the room guard's reversal (2 °C/h up, 2.5 °C above the target) is held too
+	// From the room's position: the room guard's reversal (2 °C/h up, 2.5 °C above the target) is held too: the stretch
+	// fell from 25.4 to 24.4 and the room is back only 0.1 °C over its low
 	const rising = {
 		estimates: [],
 		readings: offReadings(19, i => {
@@ -3110,6 +3111,122 @@ test('rev 15 item 46: within 12 h of a HEAT run, a user transition never arms CO
 			HEAT: null
 		}
 	})).memory.direction, 'COOL')
+})
+
+/**
+ * After a run in `ran` 6.5 hours ago, REST, the AC off since: the stretch's 15 minute means fell from `from` to `low`
+ * and the room is at `room` now, flat over the last 9 minutes, an estimate on the other side; the user sets `target`
+ * @param {'COOL'|'HEAT'} ran
+ * @param {{from: number, low: number, room: number, target: number}} shape
+ * @returns {Object}
+ */
+function userAfterRun(ran, shape) {
+	const offSince = NOW - 6.4 * HOUR
+	const down = ran === 'COOL'
+	const values = Array.from({ length: 12 }, (_, index) => {
+		// The first four means fall from `from` to `low`, the rest climb back to `room`
+		return index < 4
+			? shape.from + (shape.low - shape.from) * index / 3
+			: shape.low + (shape.room - shape.low) * (index - 3) / 8
+	})
+
+	return step(memoryWith({
+		phase: 'REST',
+		direction: null,
+		lastRan: {
+			COOL: ran === 'COOL' ? offSince - READING : null,
+			HEAT: ran === 'HEAT' ? offSince - READING : null
+		},
+		offSince,
+		offStretch: {
+			since: offSince,
+			bucket: null,
+			low: Math.min(...values),
+			high: Math.max(...values),
+			highAtLow: down ? shape.from : null,
+			lowAtHigh: down ? null : shape.from,
+			preRunLevel: null,
+			means: offMeans(12, k => {
+				return values[12 - k]
+			})
+		},
+		readings: offReadings(6, () => {
+			return shape.room
+		}),
+		estimates: [estimate(down ? shape.target - 3.5 : shape.target + 3.5, 0.5, NOW - 5 * MINUTE)],
+		lastStep: NOW - READING
+	}), observation(NOW, {
+		target: shape.target,
+		room: shape.room,
+		userTransition: true
+	}), settings, NOW)
+}
+
+test('8 Dec: within 12 h of a COOL run, a user transition arms HEAT with the room more than the guard\'s reach under the new target and the stretch\'s evidence that it is not coming back', () => {
+	// The Living Room at 15:04: the stretch fell from 23.7 to 21.3 after the COOL run and the room has climbed back to
+	// 22.75; the target is raised to 26 (3.25 °C under it, 1 °C under the stretch's first mean)
+	const living = userAfterRun('COOL', {
+		from: 23.7,
+		low: 21.3,
+		room: 22.75,
+		target: 26
+	})
+
+	assert.deepEqual([living.memory.phase, living.memory.direction], ['ARMED', 'HEAT'], JSON.stringify(living.events))
+	assert.ok(living.events.some(event => {
+		return event.type === 'memory' && event.reason.includes('arming HEAT')
+	}), JSON.stringify(living.events))
+	// Within the reach (band + 1 unit = 1.5 °C) of the target: waits, as before
+	assert.equal(userAfterRun('COOL', {
+		from: 23.7,
+		low: 21.3,
+		room: 22.75,
+		target: 24
+	}).memory.phase, 'REST')
+	// Far under the target but no evidence: the room is back where the stretch began (no move away, not flat)
+	assert.equal(userAfterRun('COOL', {
+		from: 22.75,
+		low: 21.3,
+		room: 22.75,
+		target: 26
+	}).memory.phase, 'REST')
+	// The summer mirror: after a HEAT run, the target lowered to 21 with the room 3.25 °C over it and further over than
+	// where the stretch began
+	assert.equal(userAfterRun('HEAT', {
+		from: 23.25,
+		low: 25.7,
+		room: 24.25,
+		target: 21
+	}).memory.direction, 'COOL')
+})
+
+test('item 55 with the 8 Dec exception: a target lowered 4 °C under a room drifting back toward it after a HEAT run does not arm COOL; a room flat there for 2 h does', () => {
+	/**
+	 * ARMED(HEAT) three hours after a HEAT run, a COOL estimate; the user lowers the target to 21 with the room at 25
+	 * @param {{low: number, high: number}} stretch
+	 * @returns {Object}
+	 */
+	const user = stretch => {
+		return step(afterHeat(25, stretch, {}), observation(NOW, {
+			target: 21,
+			room: 25,
+			userTransition: true
+		}), settings, NOW)
+	}
+	// Falling from 26 to 25 since the run: coming back toward the target
+	const falling = user({
+		low: 25,
+		high: 26
+	})
+
+	assert.deepEqual([falling.memory.phase, falling.memory.direction], ['ARMED', 'HEAT'], JSON.stringify(falling.events))
+	// Within 0.2 °C for the whole 3 h stretch: flat far past the target
+	const flat = user({
+		low: 24.95,
+		high: 25.1
+	})
+
+	assert.deepEqual([flat.memory.phase, flat.memory.direction], ['ARMED', 'COOL'], JSON.stringify(flat.events))
 })
 
 test('rev 15 item 47: the room guard does not read 0.1 °C noise as moving, and needs 8 readings over 12 minutes', () => {

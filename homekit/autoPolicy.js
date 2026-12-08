@@ -1721,6 +1721,27 @@ function oppositeAllowed(memory, ctx, side, now) {
 }
 
 /**
+ * Within 12 hours of a run in m, whether a user transition (a target change, AUTO turned on) may still arm
+ * opposite(m) = side (8 Dec: a wrong COOL left the Living Room 3.3 °C under a raised target, and AUTO refused HEAT): the
+ * room further than the room guard's reach in REST (band + 1 unit) from the center that way, and the room's own evidence
+ * that it is not coming back on its own (oppositeAllowed: moved further that way over the AC-off stretch, flat, or its
+ * learned settling curve ending past the center that way). A room a target change left far past the new target while
+ * it drifts back toward it (item 55, item 62) does not arm.
+ * @param   {Memory}       memory
+ * @param   {Observation}  observation
+ * @param   {Context}      ctx
+ * @param   {Direction}    side  the direction about to be armed
+ * @param   {number}       now
+ * @returns {boolean}
+ */
+function userOppositeAllowed(memory, observation, ctx, side, now) {
+	// +1 toward the side being armed
+	const toward = side === 'COOL' ? 1 : -1
+
+	return toward * (observation.room - ctx.center) > ctx.band + ctx.unit + 1e-9 && oppositeAllowed(memory, ctx, side, now)
+}
+
+/**
  * The group rule (rev 15 item 49, sharedOutdoorUnit): another pod reports Climate React armed for the opposite of
  * `direction`, or AUTO armed it so earlier in this pass
  * @param   {Observation}  observation
@@ -2025,15 +2046,25 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 		}
 
 		const m = recentMode(memory, now)
-
-		// Rev 15 item 46, rev 16 item 55c: within 12 hours of a run in m, a user transition never arms opposite(m), not
-		// from the estimate, its lean or the room's position; after 12 hours only on the room's evidence (oppositeAllowed).
+		// Rev 15 item 46, rev 16 item 55c: within 12 hours of a run in m, a user transition arms opposite(m), from the
+		// estimate, its lean or the room's position, only with the room far short of the target that way and not coming
+		// back on its own (userOppositeAllowed, 8 Dec); after 12 hours only on the room's evidence (oppositeAllowed).
 		// ARMED(m) keeps m, anything else rests.
-		if (next?.phase === 'ARMED' && m !== null && next.direction === opposite(m) && !(keeps && d === next.direction)
-			&& (ranWithinMemory(memory, m, now) || !oppositeAllowed(memory, ctx, next.direction, now))) {
+		const against = next?.phase === 'ARMED' && m !== null && next.direction === opposite(m) && !(keeps && d === next.direction)
+		const within = against && ranWithinMemory(memory, m, now)
+		const allowed = against && (within ? userOppositeAllowed(memory, observation, ctx, opposite(m), now) : oppositeAllowed(memory, ctx, opposite(m), now))
+
+		if (within && allowed) {
 			events.push({
 				type: 'memory',
-				reason: ranWithinMemory(memory, m, now)
+				reason: `the AC ran in ${m} within 12 hours, but the room is far short of the target and not coming back: arming ${opposite(m)}`
+			})
+		}
+
+		if (against && !allowed) {
+			events.push({
+				type: 'memory',
+				reason: within
 					? `the AC ran in ${m} within 12 hours: not arming ${opposite(m)}`
 					: `the AC last ran in ${m} and the room shows no sign of needing ${opposite(m)}: not arming it`
 			})
