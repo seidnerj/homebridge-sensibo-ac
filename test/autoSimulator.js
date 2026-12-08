@@ -907,7 +907,7 @@ export function simulate(options) {
 
 		if (outage && options.settleWindow && !outage.resumed) {
 			outage.resumed = true
-			pod.memory = resumeAfterOutage(pod.memory)
+			pod.memory = resumeAfterOutage(pod.memory, now)
 		}
 
 		const userTransition = pod.pendingUserTransition && pod.active && pod.auto

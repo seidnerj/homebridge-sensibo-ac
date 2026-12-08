@@ -4402,8 +4402,9 @@ test('resumeAfterOutage starts AUTO afresh, undecided, without reading-derived m
 		}
 	})
 	const before = structuredClone(memory)
-	const resumed = resumeAfterOutage(memory)
+	const resumed = resumeAfterOutage(memory, NOW)
 
+	assert.equal(resumed.resumedAt, NOW)
 	assert.deepEqual(resumed.readings, [])
 	assert.deepEqual(resumed.segment, [])
 	assert.equal(resumed.segmentStart, null)
@@ -4422,6 +4423,7 @@ test('resumeAfterOutage starts AUTO afresh, undecided, without reading-derived m
 		heldUntil: memory.heldUntil,
 		run: memory.run,
 		lastStop: memory.lastStop,
+		resumedAt: memory.resumedAt,
 		readings: memory.readings,
 		segment: memory.segment,
 		segmentStart: memory.segmentStart,
@@ -4431,6 +4433,64 @@ test('resumeAfterOutage starts AUTO afresh, undecided, without reading-derived m
 	}, memory)
 	assert.deepEqual(memory, before)
 	assert.notEqual(resumed.tauFits, memory.tauFits)
+})
+
+test('the room rule reads no drift for 30 minutes after resumeAfterOutage: a reconnected pod\'s readings climbing back do not arm COOL; where the room sits still counts', () => {
+	// The AC has been off for hours and never ran in either mode, so the opposite-mode memory holds nothing
+	const before = memoryWith({ offSince: NOW - 3 * HOUR })
+	/**
+	 * When the room rule first armed (either of its paths), and which way
+	 * @param {Object} result
+	 * @returns {undefined|{time: number, direction: string}}
+	 */
+	const ruleArm = result => {
+		const entry = result.history.find(item => {
+			return item.events.some(event => {
+				return event.type === 'phase' && event.reason.endsWith('room rule')
+			})
+		})
+
+		return entry && {
+			time: entry.time,
+			direction: entry.memory.direction
+		}
+	}
+	// Readings climbing back at 1.5 °C/h, near the target (as Living Room's on 8 Dec), for the first 14 minutes: no
+	// estimate is formed yet, so only the room rule could arm
+	const climb = ramp(24.4, 1.5, NOW)
+	const climbing = memory => {
+		return run(memory, NOW, NOW + 14 * MINUTE, time => {
+			return { room: Math.round(climb(time) * 10) / 10 }
+		}, settings)
+	}
+	// Without the hold the rule's slope reads the climb as drift and arms COOL within minutes
+	const unheld = ruleArm(climbing({
+		...resumeAfterOutage(before, NOW),
+		resumedAt: null
+	}))
+
+	assert.equal(unheld?.direction, 'COOL')
+	assert.ok(unheld.time < NOW + 10 * MINUTE)
+
+	const held = climbing(resumeAfterOutage(before, NOW))
+
+	assert.equal(ruleArm(held), undefined)
+	assert.equal(held.memory.phase, 'UNDECIDED')
+
+	// A room more than a unit under the target arms HEAT at once, with the user's transition or without
+	for (const userTransition of [false, true]) {
+		const low = step(resumeAfterOutage(before, NOW), observation(NOW, {
+			room: 23.5,
+			userTransition
+		}), settings, NOW).memory
+
+		assert.equal(low.phase, 'ARMED')
+		assert.equal(low.direction, 'HEAT')
+	}
+
+	// It survives a restart
+	assert.equal(migrateMemory(JSON.parse(JSON.stringify(held.memory)), null, null, NOW).resumedAt, NOW)
+	assert.equal(migrateMemory(JSON.parse(JSON.stringify(before)), null, null, NOW).resumedAt, null)
 })
 
 test('no estimate arms within an hour of a run no refresh saw, on the AC-off stretch it began; a run a refresh saw holds nothing', () => {

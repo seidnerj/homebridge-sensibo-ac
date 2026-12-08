@@ -130,6 +130,11 @@ const STEP_GAP_MILLISECONDS = 5 * MINUTE
 // whole stretch is too long: a winter room the run left warm then waits for the room rule while it cools (measured in
 // autoPodOutage.test.js)
 const UNSEEN_RUN_MILLISECONDS = 60 * MINUTE
+// The room rule reads no drift for this long after resumeAfterOutage: a reconnected pod's readings can still be climbing
+// back from low (or falling back from high) when the settle window ends, and the rule's slope reads that as drift
+// (Living Room, 8 Dec: COOL armed 4 minutes after the 60 minute window, on the tail of the climb). Where the room sits
+// still counts at once.
+const RESUME_HOLD_MILLISECONDS = 30 * MINUTE
 // Rev 16 item 56: a refresh gap this long or longer restarts the sustain clock (a shorter one only pauses it)
 const SUSTAIN_RESET_MILLISECONDS = 15 * MINUTE
 // A reading older than this (or not a number) is not acted on
@@ -304,6 +309,8 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|number}                      unseenRunEnd    a run no refresh saw (it ran during a gap in the
  *   refreshes: an outage, a settle window, a restart) ended then, by Sensibo's report; the AC-off stretch from it starts
  *   with that run's tail
+ * @property {null|number}                      resumedAt       resumeAfterOutage last resumed AUTO after the pod was
+ *   offline
  * @property {Sample[]}                         segment         the current AC-off stretch past settling, last 30 min
  * @property {null|number}                      segmentStart
  * @property {BaseEstimate[]}                   estimates
@@ -405,6 +412,7 @@ export function initialMemory(direction) {
 		readings: [],
 		offSince: null,
 		unseenRunEnd: null,
+		resumedAt: null,
 		segment: [],
 		segmentStart: null,
 		estimates: [],
@@ -588,6 +596,7 @@ export function migrateMemory(stored, legacyDirection, lastMode, now) {
 		readings: list(saved.readings),
 		offSince: timer(saved.offSince),
 		unseenRunEnd: timer(saved.unseenRunEnd),
+		resumedAt: timer(saved.resumedAt),
 		segment: list(saved.segment),
 		segmentStart: timer(saved.segmentStart),
 		estimates: list(saved.estimates),
@@ -1777,7 +1786,8 @@ function runClimateReact(r, observation, settings, ctx) {
 
 /**
  * The alpha.14 room rule with no direction: a room drifting with the AC off goes the way it drifts, a steady one by
- * where it sits (more than one unit from the target)
+ * where it sits (more than one unit from the target). The drift is not read for RESUME_HOLD_MILLISECONDS after
+ * resumeAfterOutage.
  * @param   {Memory}       memory
  * @param   {Observation}  observation
  * @param   {Context}      ctx
@@ -1785,9 +1795,11 @@ function runClimateReact(r, observation, settings, ctx) {
  * @returns {null|Direction}
  */
 function roomRule(memory, observation, ctx, now) {
-	// As alpha.14: the whole 30 minute window must fall after the settling time
+	// As alpha.14: the whole 30 minute window must fall after the settling time, and no drift is read in the first 30
+	// minutes after resumeAfterOutage
 	const windowStart = now - DRIFT_MILLISECONDS
 	const slope = memory.offSince === null || windowStart < memory.offSince + DRIFT_SETTLE_MILLISECONDS
+		|| (memory.resumedAt !== null && now < memory.resumedAt + RESUME_HOLD_MILLISECONDS)
 		? null
 		: slopeOf(memory.readings.filter(reading => {
 				return reading.time >= windowStart
@@ -2682,13 +2694,15 @@ function readingValid(observation, now) {
  * RUN) and the last stop (its temperature is a reading; the gap reads lastRunEnd, not it). What is real AC history or
  * learned over days is kept: when the AC went off (offSince) and the run Sensibo reports (acRun, whose reading-based
  * timing track restarts after the gap in the refreshes), time constant fits, when each mode last ran, run gaps,
- * cooldowns.
+ * cooldowns. The room rule then reads no drift for RESUME_HOLD_MILLISECONDS (resumedAt).
  * @param   {Memory}  memory  not modified
+ * @param   {number}  now
  * @returns {Memory}  a copy
  */
-export function resumeAfterOutage(memory) {
+export function resumeAfterOutage(memory, now) {
 	return {
 		...structuredClone(memory),
+		resumedAt: now,
 		phase: 'UNDECIDED',
 		direction: null,
 		heldUntil: null,

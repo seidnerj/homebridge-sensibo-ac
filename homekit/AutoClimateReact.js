@@ -1133,7 +1133,7 @@ export default class AutoClimateReact {
 		}
 
 		this.offlineSince = null
-		this.memory = resumeAfterOutage(this.memory)
+		this.memory = resumeAfterOutage(this.memory, now)
 		this.state.memory = persistedMemory(this.memory, now)
 		this.save()
 	}
