@@ -283,7 +283,7 @@ class SensiboACPlatform {
 
 		this.api.on('didFinishLaunching', async () => {
 			this.log.info('Loading API and devices...')
-			const dirs = await openNowStore(this.persistPath, this.storage, this.log.easyDebug)
+			const dirs = await openNowStore(this.persistPath, this.storage, this.log)
 
 			// Accessories add their Eve history after this point (syncHomeKitCache), so a fallback to the flat directory reaches them
 			this.nowPath = dirs.nowDir

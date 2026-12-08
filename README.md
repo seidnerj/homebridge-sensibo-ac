@@ -440,7 +440,7 @@ For each AC it also keeps a full history of its own, for analysis, in `sensibo-p
 
 The event log is fetched only when a pod's state changed (or reused from the repeat Climate React action's fetch), and once per pod at startup. About 1 MB a day for five pods before gzip. Copied events include the Sensibo account's name and email; the files stay on the Homebridge host.
 
-The plugin's current state (AUTO's memory, the cached state, the device list, the login token) lives in `sensibo-persist/now/`, and Eve's history files in `sensibo-persist/eve/`. Versions before 3.0.2-alpha.23 kept both in `sensibo-persist/` itself; the first start copies them over and leaves the originals, so going back to an older version still works; coming forward again copies whatever the older version changed since.
+The plugin's current state (AUTO's memory, the cached state, the device list, the login token) lives in `sensibo-persist/now/`, and Eve's history files in `sensibo-persist/eve/`. Versions before 3.0.2-alpha.23 kept both in `sensibo-persist/` itself; a start copies them over and then deletes the originals, so going back to a version before 3.0.2-alpha.23 starts without them.
 
 To enable the **History storage** feature, add `"enableHistoryStorage": true` to your config.
 

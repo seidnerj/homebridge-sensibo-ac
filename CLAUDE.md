@@ -49,9 +49,8 @@ documented in README.md and config.schema.json; this file covers how to work on 
   shutdown, so `flushSync` writes the queued lines and then `historyLast` synchronously (node-persist's own file
   format), the cursor only when every line is on disk. The event log is fetched only on a seen change (or reused from the Climate React repeat's fetch).
 - `sensibo/persistLayout.js`: `sensibo-persist/now/` holds node-persist (state, devices, token, AUTO memory, the
-  recorder's `historyLast`), `eve/` fakegato's files, `history/` the history. The first start copies the old root
-  files and leaves them, so a rollback still works; a root file newer than its copy (an older release ran since) is
-  copied again. Delete the root copies in a later release.
+  recorder's `historyLast`), `eve/` fakegato's files, `history/` the history. A start copies the pre-alpha.23 root
+  files (again when a root file is newer than its copy), then `removeRootCopies` deletes each one whose copy is not older.
 - `sensibo/podConnection.js`: decides a pod is offline (Sensibo says not alive, or the reading is stale), debounced.
   An offline pod reports nothing to HomeKit (No Response, not frozen values) and AUTO pauses for it; on recovery one
   command is sent. A reconnected pod stays hidden the same way for `SETTLE_MILLISECONDS` (30 min, saved in

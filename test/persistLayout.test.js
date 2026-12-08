@@ -1,9 +1,10 @@
 import {
-	afterEach, beforeEach, test
+	afterEach, beforeEach, mock, test
 } from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'crypto'
 import fs from 'fs/promises'
+import fsCb from 'fs'
 import os from 'os'
 import path from 'path'
 import storage from 'node-persist'
@@ -13,6 +14,11 @@ import {
 
 let dir
 const log = () => {}
+const quiet = {
+	easyDebug: log,
+	info: log,
+	warn: log
+}
 const SHA = 'a'.repeat(64)
 const MD5 = 'b'.repeat(32)
 // fakegato names its files after the host's short name
@@ -73,7 +79,7 @@ test('copies every fakegato file into eve/', async () => {
 	assert.equal(await fs.readFile(path.join(eveDir, EVE_HUMIDITY), 'utf8'), 'eve-humidity')
 })
 
-test('originals are left in place', async () => {
+test('copying alone leaves the originals in place', async () => {
 	await put(SHA, 'state')
 	await put(EVE, 'eve')
 
@@ -94,9 +100,9 @@ test('second run is a no-op', async () => {
 	assert.equal(await fs.readFile(path.join(nowDir, SHA), 'utf8'), 'new')
 })
 
-test('a root file newer than its copy (written by an older release after a rollback) is copied again', async () => {
-	await put(SHA, 'before rollback')
-	await put(EVE, 'eve before rollback')
+test('a root file newer than its copy (written by an older release) is copied again', async () => {
+	await put(SHA, 'before')
+	await put(EVE, 'eve before')
 
 	const {
 		nowDir, eveDir
@@ -144,7 +150,7 @@ test('storage lives in now/ and legacy MD5 keys still migrate', async () => {
 
 	const store = storage.create()
 
-	await openNowStore(dir, store, log)
+	await openNowStore(dir, store, quiet)
 
 	assert.deepEqual(await store.getItem('state'), { devices: { x: 1 } })
 
@@ -155,14 +161,16 @@ test('storage lives in now/ and legacy MD5 keys still migrate', async () => {
 
 test('a layout that cannot be created falls back to the old flat directory, and the plugin still starts', async () => {
 	await fs.writeFile(path.join(dir, 'now'), 'not a directory')
+	await put(SHA, '{"key":"flat","value":1}')
 
 	const store = storage.create()
-	const dirs = await openNowStore(dir, store, log)
+	const dirs = await openNowStore(dir, store, quiet)
 
 	assert.equal(dirs.nowDir, dir)
 	assert.equal(dirs.eveDir, dir)
 	await store.setItem('state', { ok: true })
 	assert.deepEqual(await store.getItem('state'), { ok: true })
+	assert.equal(await fs.readFile(path.join(dir, SHA), 'utf8'), '{"key":"flat","value":1}')
 })
 
 test('a copy cut short by a crash is redone, never kept half-written', async () => {
@@ -174,4 +182,122 @@ test('a copy cut short by a crash is redone, never kept half-written', async () 
 
 	assert.equal(await fs.readFile(path.join(nowDir, SHA), 'utf8'), 'full state')
 	await assert.rejects(fs.stat(path.join(nowDir, `${SHA}.tmp`)))
+})
+
+/**
+ * A logger that records what start logs at info and warn level
+ * @returns {{easyDebug: Function, info: Function, warn: Function, infos: string[], warnings: string[]}}
+ */
+function recordingLog() {
+	const infos = []
+	const warnings = []
+
+	return {
+		easyDebug: () => {},
+		info: message => {
+			infos.push(message)
+		},
+		warn: message => {
+			warnings.push(message)
+		},
+		infos,
+		warnings
+	}
+}
+
+test('a normal start deletes the root copies once they are in now/ and eve/, and says how many', async () => {
+	await put(SHA, 'state')
+	await put(EVE, 'eve-ac')
+	await put(EVE_HUMIDITY, 'eve-humidity')
+
+	const logger = recordingLog()
+	const {
+		nowDir, eveDir
+	} = await openNowStore(dir, storage.create(), logger)
+
+	assert.equal(await fs.readFile(path.join(nowDir, SHA), 'utf8'), 'state')
+	assert.equal(await fs.readFile(path.join(eveDir, EVE), 'utf8'), 'eve-ac')
+	assert.equal(await fs.readFile(path.join(eveDir, EVE_HUMIDITY), 'utf8'), 'eve-humidity')
+
+	for (const file of [SHA, EVE, EVE_HUMIDITY]) {
+		await assert.rejects(fs.stat(path.join(dir, file)))
+	}
+
+	assert.equal(logger.infos.length, 1)
+	assert.match(logger.infos[0], /Removed 3 /)
+	assert.deepEqual(logger.warnings, [])
+})
+
+test('a root file an older release wrote after the copy is copied again, then deleted', async () => {
+	await fs.mkdir(path.join(dir, 'now'))
+	await fs.writeFile(path.join(dir, 'now', SHA), 'old copy')
+
+	const earlier = new Date(Date.now() - 60 * 1000)
+
+	await fs.utimes(path.join(dir, 'now', SHA), earlier, earlier)
+	await put(SHA, 'before')
+
+	const { nowDir } = await openNowStore(dir, storage.create(), quiet)
+
+	assert.equal(await fs.readFile(path.join(nowDir, SHA), 'utf8'), 'before')
+	await assert.rejects(fs.stat(path.join(dir, SHA)))
+})
+
+test('files the layout does not recognize and the now/, eve/ and history/ directories stay', async () => {
+	const otherHost = `not${HOST}_Study AC_persist.json`
+
+	await put(SHA, 'state')
+	await put('notes.txt', 'mine')
+	await put(otherHost, 'another host')
+	await fs.mkdir(path.join(dir, 'history'))
+
+	await openNowStore(dir, storage.create(), quiet)
+
+	assert.deepEqual((await fs.readdir(dir)).sort(), ['eve', 'history', 'notes.txt', 'now', otherHost].sort())
+})
+
+test('a root copy that cannot be deleted is logged as a warning and start goes on', async () => {
+	await put(SHA, 'state')
+	await put(EVE, 'eve-ac')
+
+	const unlink = fsCb.promises.unlink
+	const failing = mock.method(fsCb.promises, 'unlink', async file => {
+		if (path.basename(String(file)) === SHA) {
+			throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' })
+		}
+
+		return unlink(file)
+	})
+	const logger = recordingLog()
+	const store = storage.create()
+
+	try {
+		await openNowStore(dir, store, logger)
+	} finally {
+		failing.mock.restore()
+	}
+
+	assert.equal(logger.warnings.length, 1)
+	assert.match(logger.warnings[0], new RegExp(SHA))
+	assert.equal(await fs.readFile(path.join(dir, SHA), 'utf8'), 'state')
+	await assert.rejects(fs.stat(path.join(dir, EVE)))
+	assert.equal(logger.infos.length, 1)
+	assert.match(logger.infos[0], /Removed 1 /)
+	await store.setItem('state', { ok: true })
+	assert.deepEqual(await store.getItem('state'), { ok: true })
+})
+
+test('a second start finds nothing to delete and logs nothing', async () => {
+	await put(SHA, 'state')
+	await put(EVE, 'eve-ac')
+	await openNowStore(dir, storage.create(), quiet)
+
+	const logger = recordingLog()
+
+	await openNowStore(dir, storage.create(), logger)
+
+	assert.deepEqual(logger.infos, [])
+	assert.deepEqual(logger.warnings, [])
+	assert.equal(await fs.readFile(path.join(dir, 'now', SHA), 'utf8'), 'state')
+	assert.equal(await fs.readFile(path.join(dir, 'eve', EVE), 'utf8'), 'eve-ac')
 })
