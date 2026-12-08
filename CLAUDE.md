@@ -54,7 +54,9 @@ documented in README.md and config.schema.json; this file covers how to work on 
   copied again. Delete the root copies in a later release.
 - `sensibo/podConnection.js`: decides a pod is offline (Sensibo says not alive, or the reading is stale), debounced.
   An offline pod reports nothing to HomeKit (No Response, not frozen values) and AUTO pauses for it; on recovery one
-  command is sent.
+  command is sent. A reconnected pod stays hidden the same way for `SETTLE_MILLISECONDS` (30 min, saved in
+  `cachedState.settleUntil` so a restart keeps it; `podOffline()` covers both), and when it ends AUTO's memory goes
+  through `resumeAfterOutage`.
 - `sensibo/fanSwing.js`: what AUTO picks for fan and vertical swing, and `gateSwingFields`, which every outgoing
   command passes so no command carries a swing position the config says that AC lacks.
 - `sensibo/temperatureRanges.js`: per-mode range lists in interval notation; overlapping or invalid ranges stop the

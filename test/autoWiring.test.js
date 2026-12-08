@@ -8,6 +8,7 @@ import AutoClimateReact, {
 	climateReactSetupFrom, parseArmForces
 } from '../homekit/AutoClimateReact.js'
 import SensiboApi from '../sensibo/SensiboAPI.js'
+import { updatePodConnections } from '../sensibo/podConnection.js'
 import {
 	acDevice, callsTo, fakePlatform, homeKitGet, homeKitSet, makeAirConditioner, pressMode, settle
 } from './helpers.js'
@@ -1314,5 +1315,186 @@ describe('AUTO wiring: settings and reading Sensibo', () => {
 		mock.timers.tick(1.5 * MINUTE)
 		await ac.refresh()
 		assert.equal(ac.auto.reported.changedAt, NOW + 1.5 * MINUTE)
+	})
+})
+
+describe('AUTO wiring: a reconnected pod\'s settle window', () => {
+	/**
+	 * Refreshes every 90 s for `minutes` with the pod's connection judged as refreshState does it: offline (not alive for
+	 * 10 minutes) or online
+	 * @param {Object}   ac
+	 * @param {number}   minutes
+	 * @param {boolean}  alive
+	 */
+	async function connected(ac, minutes, alive) {
+		for (let minute = 0; minute < minutes; minute += 1.5) {
+			mock.timers.tick(1.5 * MINUTE)
+
+			const raw = ac.device()
+
+			if (!alive) {
+				raw.connectionStatus = {
+					isAlive: false,
+					lastSeen: { secondsAgo: 600 }
+				}
+			}
+
+			updatePodConnections(ac.platform, [raw], Date.now())
+			await ac.refresh()
+		}
+	}
+
+	/**
+	 * An AC off in HEAT in AUTO with the room at the target, refreshed for 6 minutes, then offline for 80 minutes, then
+	 * back with the room at `roomAfter` for `settleMinutes`
+	 * @param   {number}  roomAfter
+	 * @param   {number}  settleMinutes
+	 * @returns {Promise<{ac: Object, back: number, sends: number}>}
+	 */
+	async function outage(roomAfter, settleMinutes) {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'heat',
+			room: 24
+		})
+
+		ac.auto.setTarget(24)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await connected(ac, 6, true)
+
+		const sends = ac.acSends().length + ac.climateReactSends().length
+
+		await connected(ac, 80, false)
+		ac.sensibo.room = roomAfter
+
+		const back = Date.now() + 1.5 * MINUTE
+
+		await connected(ac, settleMinutes, true)
+
+		return {
+			ac,
+			back,
+			sends
+		}
+	}
+
+	test('AUTO sends nothing while the pod settles, then decides from its readings once settled', async () => {
+		const {
+			ac, back, sends
+		} = await outage(20, 28.5)
+		const lastStep = ac.auto.memory.lastStep
+
+		assert.equal(Date.now(), back + 27 * MINUTE)
+		assert.equal(ac.acSends().length + ac.climateReactSends().length, sends)
+		assert.ok(lastStep < back, 'not stepped during the outage or the window')
+
+		await connected(ac, 3, true)
+
+		assert.equal(ac.auto.memory.lastStep, Date.now())
+		assert.equal(ac.acSends().at(-1).on, true)
+		assert.equal(ac.acSends().at(-1).mode, 'heat')
+	})
+
+	test('after the window AUTO decides from fresh readings only, and keeps what it learned', async () => {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'heat',
+			room: 24
+		})
+		const tauFits = [{
+			tau: 1.5,
+			width: 0.3,
+			time: NOW - 24 * 60 * MINUTE,
+			since: NOW - 30 * 60 * MINUTE
+		}]
+
+		ac.auto.setTarget(24)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await connected(ac, 6, true)
+		ac.auto.memory.tauFits = structuredClone(tauFits)
+		// what AUTO estimated before the outage: the room settles at the target
+		ac.auto.memory.estimates = [{
+			base: 24,
+			sigma: 0.3,
+			statVariance: 0.09,
+			tauTerm: 0,
+			slope: 0,
+			time: Date.now(),
+			paused: 0,
+			source: 'level',
+			segmentStart: Date.now() - 30 * MINUTE
+		}]
+
+		await connected(ac, 80, false)
+		ac.sensibo.room = 22
+
+		const settled = Date.now() + 1.5 * MINUTE + 30 * MINUTE
+
+		await connected(ac, 31.5, true)
+
+		const memory = ac.auto.state.memory
+
+		assert.deepEqual(memory.estimates.filter(estimate => {
+			return estimate.time < settled
+		}), [])
+		assert.deepEqual(memory.readings.map(reading => {
+			return reading.value
+		}), [22])
+		// the off stretch the first step after the window opened holds only that step's reading
+		assert.deepEqual(memory.offStretch.means, [])
+		assert.deepEqual(memory.offStretch.bucket, {
+			start: Date.now(),
+			sum: 22,
+			count: 1
+		})
+		assert.deepEqual(memory.tauFits, tauFits)
+	})
+
+	test('reset happens once per window', async () => {
+		const { ac } = await outage(22, 31.5)
+
+		assert.equal(ac.auto.memory.readings.length, 1)
+
+		await connected(ac, 4.5, true)
+
+		assert.equal(ac.auto.memory.readings.length, 4)
+	})
+
+	test('a HEAT run Climate React started and stopped during the window counts as a run AUTO did not see', async () => {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'heat',
+			room: 24
+		})
+
+		ac.auto.setTarget(24)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await connected(ac, 6, true)
+		await connected(ac, 80, false)
+		ac.sensibo.room = 20
+		await connected(ac, 3, true)
+
+		// Climate React heats on the low settling readings, then stops: the AC is off in HEAT again, as before the outage
+		Object.assign(ac.sensibo, {
+			on: true,
+			changed: Date.now()
+		})
+		await connected(ac, 15, true)
+
+		const stopped = Date.now()
+
+		Object.assign(ac.sensibo, {
+			on: false,
+			changed: stopped,
+			room: 24.3
+		})
+		await connected(ac, 15, true)
+
+		const memory = ac.auto.memory
+
+		assert.equal(ac.auto.reported.changedAt, stopped)
+		assert.equal(memory.unseenRunEnd, stopped)
+		assert.equal(memory.offSince, stopped)
+		assert.equal(memory.lastRunEnd.HEAT, stopped)
 	})
 })

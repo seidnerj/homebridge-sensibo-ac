@@ -1,5 +1,5 @@
 import {
-	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, persistedMemory, step
+	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, persistedMemory, resumeAfterOutage, step
 } from './autoPolicy.js'
 import {
 	climateReactThresholds, targetFromThresholds, thresholdSettings
@@ -806,7 +806,9 @@ export default class AutoClimateReact {
 		const previous = this.state.reportedBefore
 		let changedAt = Number.isFinite(previous?.changedAt) ? previous.changedAt : null
 
-		if (!previous || previous.on !== on || previous.mode !== mode) {
+		// The first report after the pod was offline or settling: nothing saw what the AC did meanwhile (Climate React may
+		// have run it and stopped it again), so Sensibo's last change counts even when on and mode are as before
+		if (!previous || this.offlineSince !== null || previous.on !== on || previous.mode !== mode) {
 			const parsed = Date.parse(raw.lastStateChange?.time ?? '')
 
 			changedAt = Number.isNaN(parsed) ? null : parsed
@@ -1111,7 +1113,8 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * The pod is back: the time it was offline does not count towards the re-send clocks
+	 * The pod is back and its readings have settled: the time it was offline does not count towards the re-send clocks,
+	 * and AUTO starts afresh from the readings from now on (resumeAfterOutage), keeping what it learned
 	 * @param {number} now
 	 */
 	resumeAfterOffline(now) {
@@ -1130,6 +1133,9 @@ export default class AutoClimateReact {
 		}
 
 		this.offlineSince = null
+		this.memory = resumeAfterOutage(this.memory)
+		this.state.memory = persistedMemory(this.memory, now)
+		this.save()
 	}
 
 	/**
