@@ -77,9 +77,10 @@ function podOutages() {
  * @param {Object} condition
  * @param {number} seed
  * @param {null|boolean} settleWindow  null: no outages
+ * @param {boolean} settlePause  Climate React paused for the window (autoSimulator.js settlePause)
  * @returns {Object}
  */
-function run(condition, seed, settleWindow) {
+function run(condition, seed, settleWindow, settlePause) {
 	return simulate({
 		bases: condition.bases,
 		target: condition.target,
@@ -117,6 +118,7 @@ function run(condition, seed, settleWindow) {
 		outages: [],
 		podOutages: settleWindow === null ? [] : podOutages(),
 		settleWindow: !!settleWindow,
+		settlePause,
 		actions: [],
 		repeatClimateReactAction: 0,
 		coupling: null,
@@ -159,9 +161,10 @@ function short(condition, air, target) {
 /**
  * @param {Object} condition
  * @param {null|boolean} settleWindow
+ * @param {boolean} settlePause
  * @returns {Object}
  */
-function measure(condition, settleWindow) {
+function measure(condition, settleWindow, settlePause) {
 	const other = opposite(condition.mode)
 	const result = {
 		outages: 0,
@@ -178,7 +181,7 @@ function measure(condition, settleWindow) {
 	}
 
 	for (const seed of SEEDS) {
-		const sim = run(condition, seed, settleWindow)
+		const sim = run(condition, seed, settleWindow, settlePause)
 
 		try {
 			assertPlugin(sim)
@@ -252,9 +255,11 @@ test(`after a pod outage, AUTO makes no wrong-mode decision while readings settl
 		return [condition.name, {
 			// The incident's shape moves the base in the measured hours anyway: its rooms without outages show what AUTO
 			// does there regardless
-			none: condition.ramp ? measure(condition, null) : null,
-			off: measure(condition, false),
-			on: measure(condition, true)
+			none: condition.ramp ? measure(condition, null, false) : null,
+			off: measure(condition, false, false),
+			on: measure(condition, true, false),
+			// Reported: the plugin also pauses Climate React for the window (not shipped, see the todo below)
+			paused: measure(condition, true, true)
 		}]
 	}))
 
@@ -269,6 +274,7 @@ test(`after a pod outage, AUTO makes no wrong-mode decision while readings settl
 
 		t.diagnostic(`${condition.name}, steps at once: ${line(off)}`)
 		t.diagnostic(`${condition.name}, settle window: ${line(on)}`)
+		t.diagnostic(`${condition.name}, settle window, Climate React paused: ${line(results.get(condition.name).paused)}`)
 	}
 
 	for (const condition of CONDITIONS) {
@@ -292,3 +298,10 @@ test(`after a pod outage, AUTO makes no wrong-mode decision while readings settl
 // 25; at the same hours with no outage (the moving base alone) 36 in 6 and 58 in 7. The cold winter and hot summer
 // rooms show 0 in every variant.
 test.todo('after a pod outage with the settle window, AUTO never rests or holds the other mode with the room more than 1 °C on the uncomfortable side of the target in the hour after the return: measured winter night 52 refreshes in 3 of 30 returns, summer day 51 in 6 of 30 (fresh start alone 52 in 3 and 191 in 19; phase kept 148 in 9 and 480 in 24; stepping at once 315 in 12 and 933 in 25; no outage 36 in 6 and 58 in 7)')
+
+// Climate React paused for the window (autoSimulator.js settlePause): the plugin disables it once it sees the pod back
+// and AUTO's sender sets it up again at the window's end. Measured on this build (2 seeds, 30 returns a condition):
+// summer day idle 34 refreshes in 2 returns (51 in 6 without the pause), winter night 52 in 3 (unchanged), but the
+// summer day's comfort p90 2.55 °C against 2.05 °C stepping at once (1.97 °C without the pause), over the 0.05 °C
+// bound: with Climate React off nothing cools the room for the window's 30 minutes. Not shipped.
+test.todo('Climate React paused for the settle window keeps comfort p90 within 0.05 °C of stepping at once: measured summer day 2.55 °C against 2.05 °C (idle 34 refreshes in 2 of 30 returns, against 51 in 6 without the pause)')

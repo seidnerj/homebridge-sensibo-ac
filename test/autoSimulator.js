@@ -193,6 +193,9 @@ export function prng(seed) {
  *   a reading taken after the return
  * @property {boolean}   [settleWindow]  the plugin leaves a pod back from an outage alone for SETTLE_WINDOW, then resumes
  *   it with resumeAfterOutage's memory; off: it steps at once with the memory from before the outage
+ * @property {boolean}   [settlePause]  with settleWindow: once the plugin sees the pod back it disables the pod's Climate
+ *   React for the window (a send that can fail and is tried again after 3 minutes, like the others); at the window's end
+ *   AUTO's own sender sets it up as AUTO wants
  * @property {boolean}   [rejectStopOnly]  Sensibo rejects a Climate React write whose start side is null (rev 16 item
  *   57): the write fails and Sensibo keeps what it held, and the sender tells the next step (rev 17 item 69)
  * @property {Object[]}  [readingOffsets]  {pod, from, to, size}: the pod's readings (not the room) move by size, °C
@@ -844,6 +847,42 @@ export function simulate(options) {
 		}
 	}
 	/**
+	 * settlePause: once a reading taken after the pod's return is visible (seen 2 minutes late, without a draw, so the
+	 * readings and lags stay those of the other variants), the plugin disables the pod's Climate React until Sensibo
+	 * reports it off
+	 * @param {Object} pod
+	 * @param {Object} outage
+	 * @param {number} now
+	 */
+	const pauseClimateReact = (pod, outage, now) => {
+		const back = pod.readings.some(reading => {
+			return reading.time >= outage.to && reading.time <= now - (MIN_LAG + MAX_LAG) / 2
+		})
+
+		if (!back || !pod.sensibo.climateReact?.enabled || !due(pod, 'climateReact', 'settle pause', now)) {
+			return
+		}
+
+		const ok = !fails(pod, 'climateReact', now)
+
+		pod.sends.push({
+			time: now,
+			what: 'climateReact off (settle)',
+			ok,
+			latched: false
+		})
+
+		if (ok) {
+			pod.sensibo = {
+				...pod.sensibo,
+				climateReact: {
+					...pod.sensibo.climateReact,
+					enabled: false
+				}
+			}
+		}
+	}
+	/**
 	 * One plugin refresh for a pod: observe, step, send
 	 * @param {Object} pod
 	 * @param {number} now
@@ -1122,6 +1161,10 @@ export function simulate(options) {
 			})
 			const podOutage = lastOutage(pod, now)
 			const away = podOutage !== undefined && now < podOutage.to + (options.settleWindow ? SETTLE_WINDOW : 0)
+
+			if (!outage && away && options.settlePause && now >= podOutage.to) {
+				pauseClimateReact(pod, podOutage, now)
+			}
 
 			if (!outage && !away && now >= pod.skipUntil) {
 				refresh(pod, now)
