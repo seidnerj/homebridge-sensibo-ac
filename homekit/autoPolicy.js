@@ -2622,6 +2622,26 @@ function readingValid(observation, now) {
 }
 
 /**
+ * The memory to resume with once a pod that was offline reads true again: everything AUTO derived from the room's
+ * readings before or during the outage (the readings, the AC-off segment and stretch, the base estimates, the decision
+ * being sustained) is dropped, so AUTO decides from fresh readings only, as after a fresh start. What it learned over
+ * days (time constant fits, when each mode last ran, run gaps, cooldowns) is kept.
+ * @param   {Memory}  memory  not modified
+ * @returns {Memory}  a copy
+ */
+export function resumeAfterOutage(memory) {
+	return {
+		...structuredClone(memory),
+		readings: [],
+		segment: [],
+		segmentStart: null,
+		offStretch: null,
+		estimates: [],
+		pending: null
+	}
+}
+
+/**
  * One AUTO decision, after every refresh
  * @param   {Memory}       memory       as returned by the previous step (or migrateMemory); not modified
  * @param   {Observation}  observation

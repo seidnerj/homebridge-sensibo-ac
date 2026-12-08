@@ -10,7 +10,8 @@
  */
 
 import {
-	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, opposite, persistedMemory, startAllowed, step
+	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, opposite, persistedMemory, resumeAfterOutage, startAllowed,
+	step
 } from '../homekit/autoPolicy.js'
 import { climateReactThresholds } from '../homekit/climateReactThresholds.js'
 import { autoFanLevel } from '../sensibo/fanSwing.js'
@@ -133,6 +134,12 @@ const OFFSET_IN = 3 * MINUTE
 const OFFSET_BACK = 5 * MINUTE
 // repeatClimateReactAction looks at a Climate React change only once it is this old
 const REPEAT_MIN_GAP = 45 * 1000
+// A pod back from an outage reads this far low at first, and the error shrinks linearly to 0 over OUTAGE_SETTLE (the
+// house's December reconnects: 2-5 °C low, true again within 20-30 minutes)
+const OUTAGE_BIAS = -4
+const OUTAGE_SETTLE = 25 * MINUTE
+// settleWindow: the plugin leaves a pod back from an outage alone this long
+const SETTLE_WINDOW = 30 * MINUTE
 
 /**
  * Mulberry32, a small seeded PRNG
@@ -180,6 +187,12 @@ export function prng(seed) {
  * @property {Object[]}  outages   {from, to}: the plugin can neither refresh nor send
  * @property {Object[]}  [silences]  {pod, from, to}: the pod takes no readings (offline); Sensibo's Climate React, which
  *   acts on them, does nothing meanwhile
+ * @property {Object[]}  [podOutages]  {pod, from, to}: the pod is offline: it takes no readings (Climate React does
+ *   nothing) and the plugin neither refreshes nor steps it, while it runs on for the others. Back, its readings start
+ *   OUTAGE_BIAS low and come true over OUTAGE_SETTLE; Climate React acts on them. The plugin steps it again once it sees
+ *   a reading taken after the return
+ * @property {boolean}   [settleWindow]  the plugin leaves a pod back from an outage alone for SETTLE_WINDOW, then resumes
+ *   it with resumeAfterOutage's memory; off: it steps at once with the memory from before the outage
  * @property {boolean}   [rejectStopOnly]  Sensibo rejects a Climate React write whose start side is null (rev 16 item
  *   57): the write fails and Sensibo keeps what it held, and the sender tells the next step (rev 17 item 69)
  * @property {Object[]}  [readingOffsets]  {pod, from, to, size}: the pod's readings (not the room) move by size, °C
@@ -347,6 +360,23 @@ export function simulate(options) {
 	const missed = options.missed.map(entry => {
 		return { ...entry }
 	})
+	const podOutages = (options.podOutages ?? []).map(entry => {
+		return {
+			...entry,
+			resumed: false
+		}
+	})
+	/**
+	 * The outage the pod is in now, or the last one it came back from, or undefined
+	 * @param {Object} pod
+	 * @param {number} now
+	 * @returns {undefined|Object}
+	 */
+	const lastOutage = (pod, now) => {
+		return podOutages.filter(entry => {
+			return entry.pod === pod.index && now >= entry.from
+		}).pop()
+	}
 	const actions = options.actions.map(entry => {
 		return {
 			...entry,
@@ -823,9 +853,16 @@ export function simulate(options) {
 		const reading = pod.readings.filter(seen => {
 			return seen.time <= now - lag
 		}).pop()
+		const outage = lastOutage(pod, now)
 
-		if (!reading) {
+		// Back from an outage, the pod counts as online at its first reading taken after it
+		if (!reading || (outage && reading.time < outage.to)) {
 			return
+		}
+
+		if (outage && options.settleWindow && !outage.resumed) {
+			outage.resumed = true
+			pod.memory = resumeAfterOutage(pod.memory)
 		}
 
 		const userTransition = pod.pendingUserTransition && pod.active && pod.auto
@@ -919,6 +956,9 @@ export function simulate(options) {
 
 		pod.wantedLog.push({
 			time: now,
+			// The room itself and the reading the step saw
+			air: pod.air,
+			room: reading.value,
 			wanted: result.wanted,
 			userTransition,
 			phase: pod.memory.phase,
@@ -1040,6 +1080,12 @@ export function simulate(options) {
 				continue
 			}
 
+			const outage = lastOutage(pod, now)
+
+			if (outage && now < outage.to) {
+				continue
+			}
+
 			if ((options.silences ?? []).some(entry => {
 				return entry.pod === pod.index && now >= entry.from && now < entry.to
 			})) {
@@ -1047,7 +1093,8 @@ export function simulate(options) {
 			}
 
 			const jitter = (random() * 2 - 1) * 0.1
-			const value = Math.round((pod.air + jitter + readingOffset(pod, now)) * 10) / 10
+			const settling = outage ? OUTAGE_BIAS * Math.max(0, 1 - (now - outage.to) / OUTAGE_SETTLE) : 0
+			const value = Math.round((pod.air + jitter + readingOffset(pod, now) + settling) * 10) / 10
 			const previous = pod.readings[pod.readings.length - 1]?.value
 
 			pod.readings.push({
@@ -1073,8 +1120,10 @@ export function simulate(options) {
 			const outage = options.outages.some(entry => {
 				return now >= entry.from && now < entry.to
 			})
+			const podOutage = lastOutage(pod, now)
+			const away = podOutage !== undefined && now < podOutage.to + (options.settleWindow ? SETTLE_WINDOW : 0)
 
-			if (!outage && now >= pod.skipUntil) {
+			if (!outage && !away && now >= pod.skipUntil) {
 				refresh(pod, now)
 			}
 		}

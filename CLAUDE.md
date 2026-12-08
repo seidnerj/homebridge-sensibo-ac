@@ -60,7 +60,8 @@ documented in README.md and config.schema.json; this file covers how to work on 
 - `sensibo/temperatureRanges.js`: per-mode range lists in interval notation; overlapping or invalid ranges stop the
   plugin at startup; HomeKit gets the longest continuous range, the rest is logged.
 - `test/autoSimulator.js`: closed-loop simulation of five rooms on one shared outdoor unit (2-node thermal model,
-  quantized and jittered pod readings, late refreshes, failed sends, restarts) with `autoPolicy.step` in the loop.
+  quantized and jittered pod readings, late refreshes, failed sends, restarts, pod outages whose readings come back low
+  and settle) with `autoPolicy.step` in the loop; `test/autoPodOutage.test.js` measures the settle window on them.
   Rooms are either abstract (`wallHours`) or `HOUSE_ROOMS`, the house's five rooms fitted to its Eve history
   (`test/houseRooms.test.js` holds them to it); the MG, X, F2 and F4 matrix families run both.
   The AC's power scales with its fan level (low 0.6, medium 0.8, high 1.0 of full power, an assumption), and AUTO's

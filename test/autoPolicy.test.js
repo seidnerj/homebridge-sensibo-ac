@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
 	climateReactMatches, climateReactStates, currentEstimate, initialMemory, lastMode, legacyDirection, migrateMemory, persistedMemory,
-	startAllowed, step
+	resumeAfterOutage, startAllowed, step
 } from '../homekit/autoPolicy.js'
 import { climateReactThresholds } from '../homekit/climateReactThresholds.js'
 
@@ -4204,4 +4204,78 @@ test('persistedMemory leaves out the estimates that are no longer fresh, keeps p
 	}, memory)
 	// what a restart reads back decides the same
 	assert.deepEqual(currentEstimate(migrateMemory(JSON.parse(JSON.stringify(persisted)), null, null, NOW), ctx, NOW), currentEstimate(memory, ctx, NOW))
+})
+
+test('resumeAfterOutage drops reading-derived memory and keeps learning', () => {
+	const memory = memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		readings: [{
+			time: NOW - 2 * HOUR,
+			value: 24,
+			on: false
+		}],
+		segment: [{
+			time: NOW - 2 * HOUR,
+			value: 24
+		}],
+		segmentStart: NOW - 3 * HOUR,
+		offStretch: {
+			since: NOW - 4 * HOUR,
+			bucket: null,
+			low: 23.8,
+			high: 24.2,
+			highAtLow: null,
+			lowAtHigh: null,
+			preRunLevel: null,
+			means: [],
+			tauMeans: []
+		},
+		estimates: [estimate(24, 0.3, NOW - 2 * HOUR)],
+		pending: {
+			decision: 'REST',
+			since: NOW - 2 * HOUR,
+			last: NOW - 2 * HOUR,
+			stretch: NOW - 4 * HOUR,
+			stretches: 1
+		},
+		tauFits: [{
+			tau: 1.5,
+			width: 0.3,
+			time: NOW - 24 * HOUR,
+			since: NOW - 30 * HOUR
+		}],
+		lastRan: {
+			COOL: null,
+			HEAT: NOW - 5 * HOUR
+		},
+		lastRunEnd: {
+			COOL: null,
+			HEAT: NOW - 5 * HOUR
+		},
+		cooldownUntil: {
+			COOL: NOW + HOUR,
+			HEAT: null
+		}
+	})
+	const before = structuredClone(memory)
+	const resumed = resumeAfterOutage(memory)
+
+	assert.deepEqual(resumed.readings, [])
+	assert.deepEqual(resumed.segment, [])
+	assert.equal(resumed.segmentStart, null)
+	assert.equal(resumed.offStretch, null)
+	assert.deepEqual(resumed.estimates, [])
+	assert.equal(resumed.pending, null)
+	assert.deepEqual({
+		...resumed,
+		readings: memory.readings,
+		segment: memory.segment,
+		segmentStart: memory.segmentStart,
+		offStretch: memory.offStretch,
+		estimates: memory.estimates,
+		pending: memory.pending
+	}, memory)
+	assert.deepEqual(memory, before)
+	assert.notEqual(resumed.tauFits, memory.tauFits)
 })
