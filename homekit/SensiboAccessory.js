@@ -1,5 +1,5 @@
 import fakegato from 'fakegato-history'
-import { isPodOffline } from '../sensibo/podConnection.js'
+import { podReadingsHidden } from '../sensibo/podConnection.js'
 
 /**
  * What every accessory of the plugin shares: finding or registering its PlatformAccessory, the information service and
@@ -58,12 +58,12 @@ class SensiboAccessory {
 	}
 
 	/**
-	 * Whether the Sensibo pod behind this accessory was offline at the last refresh: its readings are frozen, so they
-	 * are neither shown nor logged (see podConnection.js)
+	 * Whether the Sensibo pod behind this accessory was offline at the last refresh, or back but with its readings still
+	 * settling: its readings are frozen or off, so they are neither shown nor acted on (see podConnection.js)
 	 * @returns {boolean}
 	 */
 	podOffline() {
-		return isPodOffline(this.platform, this.id)
+		return podReadingsHidden(this.platform, this.id)
 	}
 
 	/**

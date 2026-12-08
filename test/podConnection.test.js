@@ -9,7 +9,7 @@ import HumiditySensor from '../homekit/HumiditySensor.js'
 import refreshState from '../sensibo/refreshState.js'
 import { HistoryRecorder } from '../sensibo/historyRecorder.js'
 import {
-	isPodOffline, podOfflineReason, updatePodConnections
+	SETTLE_MILLISECONDS, isPodOffline, isPodSettling, podOfflineReason, updatePodConnections
 } from '../sensibo/podConnection.js'
 import {
 	acDevice, callsTo, fakePlatform, makeAirConditioner, settle
@@ -107,6 +107,30 @@ function captureLog(platform) {
 	}
 
 	return lines
+}
+
+/**
+ * Moves the end of every settle window to now, so the next fetch ends it
+ * @param {Object} platform
+ */
+function endSettleWindow(platform) {
+	for (const id of Object.keys(platform.cachedState.settleUntil ?? {})) {
+		platform.cachedState.settleUntil[id] = Date.now()
+	}
+}
+
+/**
+ * A pod that went offline at `now` and is back with a fresh reading at `now + backAfter`
+ * @param   {Object}  platform
+ * @param   {number}  now
+ * @param   {number}  backAfter  milliseconds
+ * @returns {number}             when it was back
+ */
+function offlineThenBack(platform, now, backAfter) {
+	updatePodConnections(platform, [offlineDevice({})], now)
+	updatePodConnections(platform, [freshDevice(19.2)], now + backAfter)
+
+	return now + backAfter
 }
 
 describe('podOfflineReason', () => {
@@ -232,7 +256,7 @@ describe('Sensibo last seen and dead reasons', () => {
 				lastSeen: LAST_SEEN,
 				deadReasons: DEAD_REASONS
 			}],
-			['pod1', true, null, {}]
+			['pod1', true, 'settling', {}]
 		])
 		assert.equal(log.warnings.length, 1)
 		assert.match(log.warnings[0], /offline \(Sensibo reports it is not connected, reading 528 min old, last seen 2026-12-07T06:57:28Z, dead reasons: staleConnection, disconnected:unexpectedDisconnection\), HomeKit/)
@@ -357,59 +381,59 @@ describe('debounce', () => {
 	})
 })
 
-describe('HomeKit while the pod is offline', () => {
-	/** An AC (with a humidity sensor and FakeGato recorded) refreshed through refreshState from `getDevice()` */
-	function refreshedAc() {
-		const {
-			ac, platform
-		} = makeAirConditioner({}, {})
-		const humiditySensor = new HumiditySensor(ac, platform)
-		const fakeGato = []
-		let device = acDevice({})
+/** An AC (with a humidity sensor and FakeGato recorded) refreshed through refreshState from `getDevice()` */
+function refreshedAc() {
+	const {
+		ac, platform
+	} = makeAirConditioner({}, {})
+	const humiditySensor = new HumiditySensor(ac, platform)
+	const fakeGato = []
+	let device = acDevice({})
 
-		ac.loggingService = humiditySensor.loggingService = {
-			addEntry: entry => {
-				fakeGato.push(entry)
-			}
+	ac.loggingService = humiditySensor.loggingService = {
+		addEntry: entry => {
+			fakeGato.push(entry)
 		}
-		Object.assign(platform, {
-			activeAccessories: [ac, humiditySensor],
-			devices: [],
-			syncHomeKitCache: () => {},
-			refreshDelay: 1,
-			pollingInterval: 0
-		})
-		// The AC's Eve entries come from the history recorder, one per fresh measurement
-		platform.historyRecorder = new HistoryRecorder(platform, {
-			append: () => {},
-			flush: async () => {}
-		}, Date.now, {})
-		platform.sensiboApi.getAllDevices = async () => {
-			return [device]
-		}
+	}
+	Object.assign(platform, {
+		activeAccessories: [ac, humiditySensor],
+		devices: [],
+		syncHomeKitCache: () => {},
+		refreshDelay: 1,
+		pollingInterval: 0
+	})
+	// The AC's Eve entries come from the history recorder, one per fresh measurement
+	platform.historyRecorder = new HistoryRecorder(platform, {
+		append: () => {},
+		flush: async () => {}
+	}, Date.now, {})
+	platform.sensiboApi.getAllDevices = async () => {
+		return [device]
+	}
 
-		return {
-			ac,
-			humiditySensor,
-			platform,
-			fakeGato,
-			log: captureLog(platform),
-			refresh: async next => {
-				device = next
-				await refreshState(platform)
+	return {
+		ac,
+		humiditySensor,
+		platform,
+		fakeGato,
+		log: captureLog(platform),
+		refresh: async next => {
+			device = next
+			await refreshState(platform)
 
-				while (platform.refreshStateProcessing) {
-					await new Promise(resolve => {
-						setTimeout(resolve, 1)
-					})
-				}
+			while (platform.refreshStateProcessing) {
+				await new Promise(resolve => {
+					setTimeout(resolve, 1)
+				})
 			}
 		}
 	}
+}
 
-	test('readings answer No Response, keep the cached values and are not pushed or logged; they resume when it is back', async () => {
+describe('HomeKit while the pod is offline', () => {
+	test('readings answer No Response, keep the cached values and are not pushed or logged; they resume once settled', async () => {
 		const {
-			ac, humiditySensor, fakeGato, log, refresh
+			ac, humiditySensor, platform, fakeGato, log, refresh
 		} = refreshedAc()
 		const heaterCooler = ac.HeaterCoolerService
 		const humidity = humiditySensor.HumiditySensorService
@@ -431,6 +455,12 @@ describe('HomeKit while the pod is offline', () => {
 		await refresh(offlineDevice({}))
 		assert.equal(log.warnings.length, 1)
 
+		// back online: the readings stay hidden while they settle (see 'settle window after reconnect')
+		await refresh(freshDevice(22))
+		assertNoResponse(await read(ac, 'CurrentTemperature'))
+		assert.equal(heaterCooler.getCharacteristic(CurrentTemperature).value, 26.5)
+
+		endSettleWindow(platform)
 		await refresh(freshDevice(22))
 
 		assert.deepEqual(await read(ac, 'CurrentTemperature'), {
@@ -440,9 +470,9 @@ describe('HomeKit while the pod is offline', () => {
 		assert.equal((await read(humiditySensor, 'CurrentRelativeHumidity')).value, 45)
 		assert.equal(heaterCooler.getCharacteristic(CurrentTemperature).value, 22)
 		assert.equal(humidity.getCharacteristic(CurrentRelativeHumidity).value, 45)
-		assert.equal(fakeGato.length, 2)
+		assert.ok(fakeGato.length >= 2)
 		assert.equal(log.warnings.length, 1)
-		assert.equal(log.infos.length, 1)
+		assert.equal(log.infos.length, 2)
 	})
 
 	test('refreshes through offline, online and offline again write one connection record per change, and readings only while online', async () => {
@@ -583,6 +613,221 @@ describe('HomeKit while the pod is offline', () => {
 		assertNoResponse(await read(airQuality, 'CarbonDioxideDetected'))
 		assertNoResponse(await read(airQuality, 'AirQuality'))
 		assertNoResponse(await read(airQuality, 'VOCDensity'))
+		assert.equal(airQuality.state.carbonDioxideLevel, 600)
+	})
+})
+
+describe('settle window after reconnect', () => {
+	const T0 = Date.parse('2026-12-08T05:17:00Z')
+
+	test('a reconnected pod settles for 30 minutes and is not offline meanwhile', () => {
+		const platform = fakePlatform({})
+		const back = offlineThenBack(platform, T0, 80 * MINUTE)
+
+		assert.equal(SETTLE_MILLISECONDS, 30 * MINUTE)
+		assert.equal(isPodSettling(platform, 'pod1'), true)
+		assert.equal(isPodOffline(platform, 'pod1'), false)
+
+		updatePodConnections(platform, [freshDevice(20)], back + 29 * MINUTE)
+		assert.equal(isPodSettling(platform, 'pod1'), true)
+		assert.equal(isPodOffline(platform, 'pod1'), false)
+
+		updatePodConnections(platform, [freshDevice(22)], back + 30 * MINUTE)
+		assert.equal(isPodSettling(platform, 'pod1'), false)
+		assert.equal(isPodOffline(platform, 'pod1'), false)
+	})
+
+	test('one info line at reconnect and one when the readings have settled, however many fetches', () => {
+		const platform = fakePlatform({})
+		const log = captureLog(platform)
+		const back = offlineThenBack(platform, T0, 80 * MINUTE)
+
+		for (let minutes = 1; minutes <= 40; minutes++) {
+			updatePodConnections(platform, [freshDevice(20)], back + minutes * MINUTE)
+		}
+
+		assert.deepEqual(log.infos, [
+			'Study - the Sensibo pod is back online, its readings are shown again in 30 min',
+			'Study - the Sensibo pod\'s readings have settled and are shown again'
+		])
+	})
+
+	test('history records the connection at reconnect as settling and again when it ends', () => {
+		const platform = fakePlatform({})
+		const calls = []
+
+		platform.historyRecorder = {
+			recordConnection(...args) {
+				calls.push(args)
+			}
+		}
+
+		const back = offlineThenBack(platform, T0, 80 * MINUTE)
+
+		updatePodConnections(platform, [freshDevice(20)], back + 10 * MINUTE)
+		updatePodConnections(platform, [freshDevice(22)], back + 30 * MINUTE)
+		updatePodConnections(platform, [freshDevice(22)], back + 31 * MINUTE)
+
+		assert.deepEqual(calls.slice(1), [
+			['pod1', true, 'settling', {}],
+			['pod1', true, null, {}]
+		])
+	})
+
+	test('offline again while settling: the window restarts from the next reconnect and never ends early', () => {
+		const platform = fakePlatform({})
+		const back = offlineThenBack(platform, T0, 80 * MINUTE)
+
+		updatePodConnections(platform, [offlineDevice({})], back + 10 * MINUTE)
+		assert.equal(isPodOffline(platform, 'pod1'), true)
+		assert.equal(isPodSettling(platform, 'pod1'), false)
+
+		updatePodConnections(platform, [freshDevice(19)], back + 20 * MINUTE)
+		// past the first window's end, inside the second's
+		updatePodConnections(platform, [freshDevice(21)], back + 40 * MINUTE)
+		assert.equal(isPodSettling(platform, 'pod1'), true)
+
+		updatePodConnections(platform, [freshDevice(22)], back + 50 * MINUTE)
+		assert.equal(isPodSettling(platform, 'pod1'), false)
+	})
+
+	test('the settle window survives a restart', () => {
+		const before = fakePlatform({})
+		const back = offlineThenBack(before, T0, 80 * MINUTE)
+		// Homebridge restarts 10 minutes later with the saved state
+		const after = fakePlatform({})
+		const log = captureLog(after)
+
+		after.cachedState = JSON.parse(JSON.stringify(before.cachedState))
+
+		assert.equal(isPodSettling(after, 'pod1'), true)
+
+		updatePodConnections(after, [freshDevice(20)], back + 10 * MINUTE)
+		assert.equal(isPodSettling(after, 'pod1'), true)
+		assert.deepEqual(log.infos, [])
+
+		updatePodConnections(after, [freshDevice(22)], back + 30 * MINUTE)
+		assert.equal(isPodSettling(after, 'pod1'), false)
+		assert.deepEqual(log.infos, ['Study - the Sensibo pod\'s readings have settled and are shown again'])
+	})
+
+	test('a blip below the debounce opens no window', () => {
+		const platform = fakePlatform({})
+		const log = captureLog(platform)
+
+		updatePodConnections(platform, [acDevice({}, {
+			connectionStatus: {
+				isAlive: false,
+				lastSeen: { secondsAgo: 30 }
+			}
+		})], T0)
+		updatePodConnections(platform, [freshDevice(22)], T0 + MINUTE)
+
+		assert.equal(isPodSettling(platform, 'pod1'), false)
+		assert.deepEqual(log.infos, [])
+	})
+
+	test('HomeKit shows No Response while settling, the reading once settled', async () => {
+		const {
+			ac, platform, refresh
+		} = refreshedAc()
+		const heaterCooler = ac.HeaterCoolerService
+
+		await refresh(offlineDevice({}))
+		await refresh(freshDevice(19.2))
+
+		assertNoResponse(await read(ac, 'CurrentTemperature'))
+		assert.equal(ac.state.currentTemperature, 26.5)
+		assert.equal(heaterCooler.getCharacteristic(CurrentTemperature).value, 26.5)
+
+		endSettleWindow(platform)
+		await refresh(freshDevice(23.5))
+
+		assert.deepEqual(await read(ac, 'CurrentTemperature'), {
+			error: null,
+			value: 23.5
+		})
+		assert.equal(heaterCooler.getCharacteristic(CurrentTemperature).value, 23.5)
+	})
+
+	test('settling readings are recorded, not shown', async () => {
+		const {
+			ac, platform, refresh
+		} = refreshedAc()
+		const lines = []
+
+		platform.historyRecorder.history = {
+			append: (podId, record) => {
+				lines.push(record)
+			},
+			flush: async () => {}
+		}
+
+		await refresh(offlineDevice({}))
+		await refresh(acDevice({}, {
+			measurements: {
+				time: {
+					time: new Date(Date.now() - 2 * MINUTE).toISOString(),
+					secondsAgo: 120
+				},
+				temperature: 19.2,
+				humidity: 45
+			}
+		}))
+		await refresh(freshDevice(20.4))
+
+		assertNoResponse(await read(ac, 'CurrentTemperature'))
+
+		const kinds = lines.filter(record => {
+			return record.type === 'connection' || record.type === 'measurements'
+		}).map(record => {
+			return record.type === 'connection' ? `${record.online ? 'online' : 'offline'} ${record.reason}` : `reading ${record.measurements.temperature}`
+		})
+
+		assert.deepEqual(kinds, ['offline Sensibo reports it is not connected, reading 528 min old', 'online settling', 'reading 19.2', 'reading 20.4'])
+	})
+
+	test('the air quality sensor answers No Response while settling', async () => {
+		const platform = fakePlatform({})
+		const measurements = {
+			time: { secondsAgo: 30 },
+			temperature: 24,
+			humidity: 50,
+			co2: 600,
+			tvoc: 100,
+			iaq: 20
+		}
+		const airQuality = new AirQualitySensor(acDevice({}, { measurements }), platform)
+		let device = offlineDevice({})
+
+		Object.assign(platform, {
+			activeAccessories: [airQuality],
+			devices: [],
+			syncHomeKitCache: () => {},
+			refreshDelay: 1,
+			pollingInterval: 0
+		})
+		platform.sensiboApi.getAllDevices = async () => {
+			return [device]
+		}
+
+		await refreshState(platform)
+
+		while (platform.refreshStateProcessing) {
+			await new Promise(resolve => {
+				setTimeout(resolve, 1)
+			})
+		}
+
+		device = acDevice({}, {
+			measurements: {
+				...measurements,
+				co2: 2500
+			}
+		})
+		await refreshState(platform)
+
+		assertNoResponse(await read(airQuality, 'CarbonDioxideLevel'))
 		assert.equal(airQuality.state.carbonDioxideLevel, 600)
 	})
 })
