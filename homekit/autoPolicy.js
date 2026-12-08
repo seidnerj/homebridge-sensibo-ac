@@ -2622,22 +2622,30 @@ function readingValid(observation, now) {
 }
 
 /**
- * The memory to resume with once a pod that was offline reads true again: everything AUTO derived from the room's
- * readings before or during the outage (the readings, the AC-off segment and stretch, the base estimates, the decision
- * being sustained) is dropped, so AUTO decides from fresh readings only, as after a fresh start. What it learned over
- * days (time constant fits, when each mode last ran, run gaps, cooldowns) is kept.
+ * The memory to resume with once a pod that was offline reads true again: AUTO starts afresh, UNDECIDED. Everything it
+ * derived from the room's readings before or during the outage is dropped: the readings, the AC-off segment and
+ * stretch, the base estimates, the decision being sustained, the phase those decided (with its HELD timer and open
+ * RUN) and the last stop (its temperature is a reading; the gap reads lastRunEnd, not it). What is real AC history or
+ * learned over days is kept: when the AC went off (offSince) and the run Sensibo reports (acRun, whose reading-based
+ * timing track restarts after the gap in the refreshes), time constant fits, when each mode last ran, run gaps,
+ * cooldowns.
  * @param   {Memory}  memory  not modified
  * @returns {Memory}  a copy
  */
 export function resumeAfterOutage(memory) {
 	return {
 		...structuredClone(memory),
+		phase: 'UNDECIDED',
+		direction: null,
+		heldUntil: null,
+		run: null,
 		readings: [],
 		segment: [],
 		segmentStart: null,
 		offStretch: null,
 		estimates: [],
-		pending: null
+		pending: null,
+		lastStop: null
 	}
 }
 

@@ -4206,10 +4206,36 @@ test('persistedMemory leaves out the estimates that are no longer fresh, keeps p
 	assert.deepEqual(currentEstimate(migrateMemory(JSON.parse(JSON.stringify(persisted)), null, null, NOW), ctx, NOW), currentEstimate(memory, ctx, NOW))
 })
 
-test('resumeAfterOutage drops reading-derived memory and keeps learning', () => {
+test('resumeAfterOutage starts AUTO afresh, undecided, without reading-derived memory, and keeps AC history and learning', () => {
 	const memory = memoryWith({
-		phase: 'ARMED',
+		phase: 'RUN',
 		direction: 'HEAT',
+		heldUntil: NOW + HOUR,
+		run: {
+			direction: 'COOL',
+			start: NOW - 2 * HOUR,
+			preSlope: 0,
+			landedAt: null,
+			acStart: null,
+			acStartTemperature: null,
+			resent: false
+		},
+		lastStop: {
+			mode: 'HEAT',
+			time: NOW - 3 * HOUR,
+			temperature: 24.5
+		},
+		offSince: NOW - 3 * HOUR,
+		acRun: {
+			mode: 'COOL',
+			started: NOW - 2 * HOUR,
+			since: NOW - 2 * HOUR,
+			startTemperature: 24,
+			low: 23.5,
+			high: 24,
+			nextCheck: NOW - HOUR,
+			starvedSeen: false
+		},
 		readings: [{
 			time: NOW - 2 * HOUR,
 			value: 24,
@@ -4267,8 +4293,18 @@ test('resumeAfterOutage drops reading-derived memory and keeps learning', () => 
 	assert.equal(resumed.offStretch, null)
 	assert.deepEqual(resumed.estimates, [])
 	assert.equal(resumed.pending, null)
+	assert.equal(resumed.phase, 'UNDECIDED')
+	assert.equal(resumed.direction, null)
+	assert.equal(resumed.heldUntil, null)
+	assert.equal(resumed.run, null)
+	assert.equal(resumed.lastStop, null)
 	assert.deepEqual({
 		...resumed,
+		phase: memory.phase,
+		direction: memory.direction,
+		heldUntil: memory.heldUntil,
+		run: memory.run,
+		lastStop: memory.lastStop,
 		readings: memory.readings,
 		segment: memory.segment,
 		segmentStart: memory.segmentStart,
