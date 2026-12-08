@@ -6,9 +6,10 @@ export const STALE_READING_MILLISECONDS = 15 * 60 * 1000
 const NOT_ALIVE_AT_ONCE_SECONDS = 180
 const OFFLINE_FETCHES = 2
 
-// A pod's first readings after it reconnects are 2 to 5 degrees off and settle over 20 to 30 minutes: they are hidden
-// from HomeKit and AUTO for this long after every reconnect
-export const SETTLE_MILLISECONDS = 30 * 60 * 1000
+// A pod's first readings after it reconnects are 2 to 5 degrees off and settle over 20 to 75 minutes (8 Dec: 0.8 °C low
+// after 30 minutes, 0.3 °C after 50): they are hidden from HomeKit and AUTO for this long after every reconnect. With 30
+// minutes, AUTO read the rest of the climb as the room warming and armed COOL (test/autoPodOutage.test.js)
+export const SETTLE_MILLISECONDS = 60 * 60 * 1000
 
 /**
  * How old the pod's latest reading is, or null when it has none

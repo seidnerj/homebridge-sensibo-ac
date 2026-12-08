@@ -53,7 +53,7 @@ documented in README.md and config.schema.json; this file covers how to work on 
   files (again when a root file is newer than its copy), then `removeRootCopies` deletes each one whose copy is not older.
 - `sensibo/podConnection.js`: decides a pod is offline (Sensibo says not alive, or the reading is stale), debounced.
   An offline pod reports nothing to HomeKit (No Response, not frozen values) and AUTO pauses for it; on recovery one
-  command is sent. A reconnected pod stays hidden the same way for `SETTLE_MILLISECONDS` (30 min, saved in
+  command is sent. A reconnected pod stays hidden the same way for `SETTLE_MILLISECONDS` (60 min, saved in
   `cachedState.settleUntil` so a restart keeps it; `podOffline()` covers both), and when it ends AUTO's memory goes
   through `resumeAfterOutage`.
 - `sensibo/fanSwing.js`: what AUTO picks for fan and vertical swing, and `gateSwingFields`, which every outgoing

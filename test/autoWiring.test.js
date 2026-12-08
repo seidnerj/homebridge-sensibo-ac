@@ -1381,10 +1381,10 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 	test('AUTO sends nothing while the pod settles, then decides from its readings once settled', async () => {
 		const {
 			ac, back, sends
-		} = await outage(20, 28.5)
+		} = await outage(20, 58.5)
 		const lastStep = ac.auto.memory.lastStep
 
-		assert.equal(Date.now(), back + 27 * MINUTE)
+		assert.equal(Date.now(), back + 57 * MINUTE)
 		assert.equal(ac.acSends().length + ac.climateReactSends().length, sends)
 		assert.ok(lastStep < back, 'not stepped during the outage or the window')
 
@@ -1428,9 +1428,9 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 		await connected(ac, 80, false)
 		ac.sensibo.room = 22
 
-		const settled = Date.now() + 1.5 * MINUTE + 30 * MINUTE
+		const settled = Date.now() + 1.5 * MINUTE + 60 * MINUTE
 
-		await connected(ac, 31.5, true)
+		await connected(ac, 61.5, true)
 
 		const memory = ac.auto.state.memory
 
@@ -1451,7 +1451,7 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 	})
 
 	test('reset happens once per window', async () => {
-		const { ac } = await outage(22, 31.5)
+		const { ac } = await outage(22, 61.5)
 
 		assert.equal(ac.auto.memory.readings.length, 1)
 
@@ -1488,7 +1488,7 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 			changed: stopped,
 			room: 24.3
 		})
-		await connected(ac, 15, true)
+		await connected(ac, 45, true)
 
 		const memory = ac.auto.memory
 

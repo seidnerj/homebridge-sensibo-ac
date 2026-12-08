@@ -138,8 +138,12 @@ const REPEAT_MIN_GAP = 45 * 1000
 // house's December reconnects: 2-5 °C low, true again within 20-30 minutes)
 const OUTAGE_BIAS = -4
 const OUTAGE_SETTLE = 25 * MINUTE
-// settleWindow: the plugin leaves a pod back from an outage alone this long
-const SETTLE_WINDOW = 30 * MINUTE
+// outageTau: the Living Room's 8 Dec reconnect instead, whose error shrank exponentially: about 4.8 °C low at first,
+// 0.8 °C after 30 minutes, 0.3 °C after 50, true within about 75 (a time constant of 13-20 minutes, 15 used)
+const SLOW_OUTAGE_BIAS = -4.8
+// settleWindow: the plugin leaves a pod back from an outage alone this long (sensibo/podConnection.js
+// SETTLE_MILLISECONDS)
+const SETTLE_WINDOW = 60 * MINUTE
 
 /**
  * Mulberry32, a small seeded PRNG
@@ -191,6 +195,8 @@ export function prng(seed) {
  *   nothing) and the plugin neither refreshes nor steps it, while it runs on for the others. Back, its readings start
  *   OUTAGE_BIAS low and come true over OUTAGE_SETTLE; Climate React acts on them. The plugin steps it again once it sees
  *   a reading taken after the return
+ * @property {number}    [outageTau]  a pod back from an outage reads SLOW_OUTAGE_BIAS low, the error shrinking with
+ *   this time constant (8 Dec), instead of OUTAGE_BIAS over OUTAGE_SETTLE
  * @property {boolean}   [settleWindow]  the plugin leaves a pod back from an outage alone for SETTLE_WINDOW, then resumes
  *   it with resumeAfterOutage's memory; off: it steps at once with the memory from before the outage
  * @property {boolean}   [settlePause]  with settleWindow: once the plugin sees the pod back it disables the pod's Climate
@@ -1132,7 +1138,11 @@ export function simulate(options) {
 			}
 
 			const jitter = (random() * 2 - 1) * 0.1
-			const settling = outage ? OUTAGE_BIAS * Math.max(0, 1 - (now - outage.to) / OUTAGE_SETTLE) : 0
+			const settling = !outage
+				? 0
+				: options.outageTau
+					? SLOW_OUTAGE_BIAS * Math.exp(-(now - outage.to) / options.outageTau)
+					: OUTAGE_BIAS * Math.max(0, 1 - (now - outage.to) / OUTAGE_SETTLE)
 			const value = Math.round((pod.air + jitter + readingOffset(pod, now) + settling) * 10) / 10
 			const previous = pod.readings[pod.readings.length - 1]?.value
 

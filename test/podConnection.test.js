@@ -620,19 +620,19 @@ describe('HomeKit while the pod is offline', () => {
 describe('settle window after reconnect', () => {
 	const T0 = Date.parse('2026-12-08T05:17:00Z')
 
-	test('a reconnected pod settles for 30 minutes and is not offline meanwhile', () => {
+	test('a reconnected pod settles for 60 minutes and is not offline meanwhile', () => {
 		const platform = fakePlatform({})
 		const back = offlineThenBack(platform, T0, 80 * MINUTE)
 
-		assert.equal(SETTLE_MILLISECONDS, 30 * MINUTE)
+		assert.equal(SETTLE_MILLISECONDS, 60 * MINUTE)
 		assert.equal(isPodSettling(platform, 'pod1'), true)
 		assert.equal(isPodOffline(platform, 'pod1'), false)
 
-		updatePodConnections(platform, [freshDevice(20)], back + 29 * MINUTE)
+		updatePodConnections(platform, [freshDevice(20)], back + 59 * MINUTE)
 		assert.equal(isPodSettling(platform, 'pod1'), true)
 		assert.equal(isPodOffline(platform, 'pod1'), false)
 
-		updatePodConnections(platform, [freshDevice(22)], back + 30 * MINUTE)
+		updatePodConnections(platform, [freshDevice(22)], back + 60 * MINUTE)
 		assert.equal(isPodSettling(platform, 'pod1'), false)
 		assert.equal(isPodOffline(platform, 'pod1'), false)
 	})
@@ -642,12 +642,12 @@ describe('settle window after reconnect', () => {
 		const log = captureLog(platform)
 		const back = offlineThenBack(platform, T0, 80 * MINUTE)
 
-		for (let minutes = 1; minutes <= 40; minutes++) {
+		for (let minutes = 1; minutes <= 70; minutes++) {
 			updatePodConnections(platform, [freshDevice(20)], back + minutes * MINUTE)
 		}
 
 		assert.deepEqual(log.infos, [
-			'Study - the Sensibo pod is back online, its readings are shown again in 30 min',
+			'Study - the Sensibo pod is back online, its readings are shown again in 60 min',
 			'Study - the Sensibo pod\'s readings have settled and are shown again'
 		])
 	})
@@ -665,8 +665,8 @@ describe('settle window after reconnect', () => {
 		const back = offlineThenBack(platform, T0, 80 * MINUTE)
 
 		updatePodConnections(platform, [freshDevice(20)], back + 10 * MINUTE)
-		updatePodConnections(platform, [freshDevice(22)], back + 30 * MINUTE)
-		updatePodConnections(platform, [freshDevice(22)], back + 31 * MINUTE)
+		updatePodConnections(platform, [freshDevice(22)], back + 60 * MINUTE)
+		updatePodConnections(platform, [freshDevice(22)], back + 61 * MINUTE)
 
 		assert.deepEqual(calls.slice(1), [
 			['pod1', true, 'settling', {}],
@@ -684,10 +684,10 @@ describe('settle window after reconnect', () => {
 
 		updatePodConnections(platform, [freshDevice(19)], back + 20 * MINUTE)
 		// past the first window's end, inside the second's
-		updatePodConnections(platform, [freshDevice(21)], back + 40 * MINUTE)
+		updatePodConnections(platform, [freshDevice(21)], back + 70 * MINUTE)
 		assert.equal(isPodSettling(platform, 'pod1'), true)
 
-		updatePodConnections(platform, [freshDevice(22)], back + 50 * MINUTE)
+		updatePodConnections(platform, [freshDevice(22)], back + 80 * MINUTE)
 		assert.equal(isPodSettling(platform, 'pod1'), false)
 	})
 
@@ -706,7 +706,7 @@ describe('settle window after reconnect', () => {
 		assert.equal(isPodSettling(after, 'pod1'), true)
 		assert.deepEqual(log.infos, [])
 
-		updatePodConnections(after, [freshDevice(22)], back + 30 * MINUTE)
+		updatePodConnections(after, [freshDevice(22)], back + 60 * MINUTE)
 		assert.equal(isPodSettling(after, 'pod1'), false)
 		assert.deepEqual(log.infos, ['Study - the Sensibo pod\'s readings have settled and are shown again'])
 	})

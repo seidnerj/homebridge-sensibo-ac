@@ -2,9 +2,10 @@
  * A pod back from an outage reads 2-5 °C low and comes true over 20-30 minutes (the house's four December reconnects).
  * The simulator's pod outages (autoSimulator.js podOutages) take each house room offline for 80 minutes once a day, at
  * 05:00, 12:00 and 19:00 (pods 10 minutes apart), with the plugin running on for the others; back, its readings start
- * 4 °C low and come true over 25 minutes, and Sensibo's Climate React acts on them. Two variants: the plugin steps the
- * pod at once with its memory from before the outage (as shipped), or leaves it alone for a 30 minute settle window and
- * then resumes it with resumeAfterOutage's memory.
+ * 4 °C low and come true over 25 minutes (the incident conditions also with the 8 Dec reconnect's slower recovery: 4.8 °C
+ * low, shrinking with a 15 minute time constant, true within about 75 minutes), and Sensibo's Climate React acts on
+ * them. Two variants: the plugin steps the pod at once with its memory from before the outage, or leaves it alone for
+ * the 60 minute settle window (as shipped) and then resumes it with resumeAfterOutage's memory.
  *
  * Conditions: the existing seasons (winter rooms of the base 17 family heating at 25, summer rooms of the base 30 family
  * cooling at 22), and the 8 Dec incident's shape: rooms resting just past the target whose base moves 2.5 °C the
@@ -53,6 +54,20 @@ const CONDITIONS = [{
 	bases: [22.7, 22.5, 22.3, 22.6, 22.4],
 	target: 23,
 	ramp: 2.5
+}, {
+	name: 'winter night, slow recovery',
+	mode: 'HEAT',
+	bases: [23.3, 23.5, 23.7, 23.4, 23.6],
+	target: 23,
+	ramp: -2.5,
+	outageTau: 15 * MINUTE
+}, {
+	name: 'summer day, slow recovery',
+	mode: 'COOL',
+	bases: [22.7, 22.5, 22.3, 22.6, 22.4],
+	target: 23,
+	ramp: 2.5,
+	outageTau: 15 * MINUTE
 }]
 
 /**
@@ -117,6 +132,7 @@ function run(condition, seed, settleWindow, settlePause) {
 		missed: [],
 		outages: [],
 		podOutages: settleWindow === null ? [] : podOutages(),
+		outageTau: condition.outageTau,
 		settleWindow: !!settleWindow,
 		settlePause,
 		actions: [],
@@ -286,22 +302,23 @@ test(`after a pod outage, AUTO makes no wrong-mode decision while readings settl
 		assert.equal(on.wrongOn, 0, `${condition.name}: AC on in the other mode with the settle window`)
 		assert.equal(on.pluginStarts, 0, `${condition.name}: plugin starts in the other mode with the settle window`)
 		assert.ok(on.idle <= off.idle, `${condition.name}: idle ${on.idle} refreshes with the window, ${off.idle} without`)
+		// AUTO never rests or holds the other mode with the room more than 1 °C on the uncomfortable side of the target in
+		// the hour after a return
+		assert.equal(on.idle, 0, `${condition.name}: idle ${on.idle} refreshes in ${on.idleOutages} returns with the window`)
 		assert.ok(on.comfort <= off.comfort + 0.05 + 1e-9, `${condition.name}: comfort p90 ${on.comfort.toFixed(2)} °C with the window, ${off.comfort.toFixed(2)} °C without`)
 	}
 })
 
-// The plan's bound for the window. Measured on this build (2 seeds, 30 returns a condition), with resumeAfterOutage
-// starting AUTO afresh and no estimate arming within an hour of a run no refresh saw: winter night 52 refreshes in 3
-// returns, summer day 51 in 6. Before that hour (the fresh start alone): 52 in 3 and 191 in 19, 157 of the 191 in
-// returns where Sensibo's Climate React started HEAT on the low readings during the window, whose falling tail AUTO
-// read as a base under the target. With the phase kept: 148 in 9 and 480 in 24; stepping at once 315 in 12 and 933 in
-// 25; at the same hours with no outage (the moving base alone) 36 in 6 and 58 in 7. The cold winter and hot summer
-// rooms show 0 in every variant.
-test.todo('after a pod outage with the settle window, AUTO never rests or holds the other mode with the room more than 1 °C on the uncomfortable side of the target in the hour after the return: measured winter night 52 refreshes in 3 of 30 returns, summer day 51 in 6 of 30 (fresh start alone 52 in 3 and 191 in 19; phase kept 148 in 9 and 480 in 24; stepping at once 315 in 12 and 933 in 25; no outage 36 in 6 and 58 in 7)')
+// The plan's bound for the window, asserted above since the window went from 30 to 60 minutes. With 30 minutes (2 seeds,
+// 30 returns a condition): winter night 52 refreshes in 3 returns, summer day 51 in 6; with the slow recovery 179 in
+// 12 and 34 in 2, and on the Living Room's 8 Dec readings AUTO armed COOL 14 minutes after the window on the rest of the
+// climb (rule 9's room rule, the climb over 1 °C/h). 45 minutes: slow recovery 60 in 9 and 33 in 5. A window that ends
+// once the readings rise less than 0.2 °C over 15 minutes (at least 30, at most 90): slow recovery summer day comfort
+// p90 1.43 °C against 1.23 °C stepping at once, and the 25 minute recovery 185 idle refreshes in 22 summer day returns.
 
 // Climate React paused for the window (autoSimulator.js settlePause): the plugin disables it once it sees the pod back
-// and AUTO's sender sets it up again at the window's end. Measured on this build (2 seeds, 30 returns a condition):
-// summer day idle 34 refreshes in 2 returns (51 in 6 without the pause), winter night 52 in 3 (unchanged), but the
-// summer day's comfort p90 2.55 °C against 2.05 °C stepping at once (1.97 °C without the pause), over the 0.05 °C
-// bound: with Climate React off nothing cools the room for the window's 30 minutes. Not shipped.
-test.todo('Climate React paused for the settle window keeps comfort p90 within 0.05 °C of stepping at once: measured summer day 2.55 °C against 2.05 °C (idle 34 refreshes in 2 of 30 returns, against 51 in 6 without the pause)')
+// and AUTO's sender sets it up again at the window's end. Measured on this build (2 seeds, 30 returns a condition, 60
+// minute window): summer day comfort p90 3.83 °C against 2.05 °C stepping at once (1.18 °C without the pause), over
+// the 0.05 °C bound: with Climate React off nothing cools the room for the window's 60 minutes (with 30 minutes 2.55 °C).
+// Not shipped.
+test.todo('Climate React paused for the settle window keeps comfort p90 within 0.05 °C of stepping at once: measured summer day 3.83 °C against 2.05 °C with the 60 minute window (2.55 °C with 30 minutes)')
