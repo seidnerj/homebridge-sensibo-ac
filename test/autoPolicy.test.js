@@ -4315,3 +4315,67 @@ test('resumeAfterOutage starts AUTO afresh, undecided, without reading-derived m
 	assert.deepEqual(memory, before)
 	assert.notEqual(resumed.tauFits, memory.tauFits)
 })
+
+test('no estimate arms within an hour of a run no refresh saw, on the AC-off stretch it began; a run a refresh saw holds nothing', () => {
+	// A HEAT run that Sensibo stopped 10 minutes ago, during a 40 minute gap in the refreshes; its tail falls toward 24.6
+	const stop = NOW - 10 * MINUTE
+	const room = time => {
+		return Math.round((24.6 + Math.exp(-(time - stop) / (23 * MINUTE))) * 10) / 10
+	}
+	const tail = seen => {
+		return run(memoryWith({
+			lastStep: NOW - 40 * MINUTE,
+			lastRan: {
+				COOL: null,
+				HEAT: NOW - 40 * MINUTE
+			},
+			acRun: seen
+				? {
+						mode: 'HEAT',
+						started: NOW - 40 * MINUTE,
+						since: NOW - 40 * MINUTE,
+						startTemperature: 24.5,
+						low: 24.5,
+						high: 25.5,
+						nextCheck: NOW,
+						starvedSeen: false
+					}
+				: null
+		}), NOW, NOW + 2 * HOUR, time => {
+			return {
+				room: room(time),
+				reported: {
+					mode: 'HEAT',
+					changedAt: stop
+				}
+			}
+		}, settings)
+	}
+	/**
+	 * When the estimate first armed
+	 * @param {Object} result
+	 * @returns {undefined|number}
+	 */
+	const armedAt = result => {
+		return result.history.find(entry => {
+			return entry.events.some(event => {
+				return event.type === 'phase' && event.reason === 'estimate'
+			})
+		})?.time
+	}
+	const unseen = tail(false)
+	const seen = tail(true)
+
+	assert.equal(unseen.history[0].memory.unseenRunEnd, stop)
+	assert.ok(unseen.history.some(entry => {
+		return entry.events.some(event => {
+			return event.type === 'memory' && event.reason.includes('no refresh saw')
+		})
+	}))
+	assert.ok(armedAt(unseen) >= stop + HOUR, `armed ${(armedAt(unseen) - stop) / MINUTE} min after the stop`)
+	assert.equal(unseen.memory.phase, 'ARMED')
+	assert.equal(seen.history[0].memory.unseenRunEnd, null)
+	assert.ok(armedAt(seen) < stop + 30 * MINUTE, `armed ${(armedAt(seen) - stop) / MINUTE} min after the stop`)
+	// It survives a restart
+	assert.equal(migrateMemory(JSON.parse(JSON.stringify(unseen.history[0].memory)), null, null, NOW).unseenRunEnd, stop)
+})

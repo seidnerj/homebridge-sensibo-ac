@@ -125,6 +125,11 @@ const MISSED_STOP_SLOPE_MILLISECONDS = 10 * MINUTE
 const FORCE_RECHECK_MILLISECONDS = 30 * MINUTE
 // More than this between refreshes restarts the AC run's timing, and pauses the sustain clock
 const STEP_GAP_MILLISECONDS = 5 * MINUTE
+// No estimate arms for this long after a run no refresh saw ended, on the AC-off stretch it began: its tail (the air
+// settling back toward the walls, about 23 minutes in the house's rooms) reads as the room settling the run's way. A
+// whole stretch is too long: a winter room the run left warm then waits for the room rule while it cools (measured in
+// autoPodOutage.test.js)
+const UNSEEN_RUN_MILLISECONDS = 60 * MINUTE
 // Rev 16 item 56: a refresh gap this long or longer restarts the sustain clock (a shorter one only pauses it)
 const SUSTAIN_RESET_MILLISECONDS = 15 * MINUTE
 // A reading older than this (or not a number) is not acted on
@@ -296,6 +301,9 @@ const PHASES = ['ARMED', 'HELD', 'REST', 'RUN', 'UNDECIDED']
  * @property {null|number}                      lastStep
  * @property {{time: number, value: number, on: boolean}[]}  readings  the last 30 minutes
  * @property {null|number}                      offSince        Sensibo first reported the AC off
+ * @property {null|number}                      unseenRunEnd    a run no refresh saw (it ran during a gap in the
+ *   refreshes: an outage, a settle window, a restart) ended then, by Sensibo's report; the AC-off stretch from it starts
+ *   with that run's tail
  * @property {Sample[]}                         segment         the current AC-off stretch past settling, last 30 min
  * @property {null|number}                      segmentStart
  * @property {BaseEstimate[]}                   estimates
@@ -396,6 +404,7 @@ export function initialMemory(direction) {
 		lastStep: null,
 		readings: [],
 		offSince: null,
+		unseenRunEnd: null,
 		segment: [],
 		segmentStart: null,
 		estimates: [],
@@ -578,6 +587,7 @@ export function migrateMemory(stored, legacyDirection, lastMode, now) {
 		lastStep,
 		readings: list(saved.readings),
 		offSince: timer(saved.offSince),
+		unseenRunEnd: timer(saved.unseenRunEnd),
 		segment: list(saved.segment),
 		segmentStart: timer(saved.segmentStart),
 		estimates: list(saved.estimates),
@@ -1158,6 +1168,7 @@ function track(memory, observation, settings, ctx, valid, now, events) {
 		if (!seen && (memory.offSince === null || memory.offSince < changedAt)) {
 			closeSegment(memory, events)
 			memory.offSince = changedAt
+			memory.unseenRunEnd = changedAt
 		}
 
 		if (seen) {
@@ -2091,13 +2102,25 @@ function transition(memory, observation, settings, ctx, estimate, decision, sust
 	}
 
 	/**
-	 * Rev 15 items 46 and 49 for rules 5, 8 and 9: whether an estimate may arm `side` now. Opposite-mode memory leaves the
-	 * phase as it is; the group rule rests the pod instead.
+	 * Rev 15 items 46 and 49 for rules 5, 8 and 9: whether an estimate may arm `side` now. Opposite-mode memory and the
+	 * tail of a run no refresh saw leave the phase as it is; the group rule rests the pod instead.
 	 * @param   {Direction}  side
 	 * @param   {boolean}    remembered  apply the opposite-mode memory (rules 5 and 8)
 	 * @returns {'arm'|'stay'|'rest'}
 	 */
 	const mayArm = (side, remembered) => {
+		// An AC-off stretch that began with a run no refresh saw starts with that run's tail, which the estimate reads as
+		// the room settling the run's way: no estimate arms on it for UNSEEN_RUN_MILLISECONDS after that run ended (the
+		// room guard and room rule still do)
+		if (memory.offSince !== null && memory.unseenRunEnd === memory.offSince && now < memory.unseenRunEnd + UNSEEN_RUN_MILLISECONDS) {
+			events.push({
+				type: 'memory',
+				reason: `the AC-off stretch began with a run no refresh saw: not arming ${side} from the estimate`
+			})
+
+			return 'stay'
+		}
+
 		if (remembered && !oppositeAllowed(memory, ctx, side, now)) {
 			events.push({
 				type: 'memory',

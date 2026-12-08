@@ -285,11 +285,10 @@ test(`after a pod outage, AUTO makes no wrong-mode decision while readings settl
 })
 
 // The plan's bound for the window. Measured on this build (2 seeds, 30 returns a condition), with resumeAfterOutage
-// starting AUTO afresh (UNDECIDED): winter night 52 refreshes in 3 returns, summer day 191 in 19; with only the
-// readings, estimates and sustained decision dropped (the phase kept): 148 in 9 and 480 in 24; stepping at once 315 in
-// 12 and 933 in 25; at the same hours with no outage (the moving base alone) 36 in 6 and 58 in 7. Of the summer day's
-// 191, 157 are in the 17 returns where Sensibo's Climate React started HEAT on the low readings during the window: the
-// run's falling tail then reads as a base under the target and AUTO arms HEAT from an unsure estimate (seed 1, pod 0:
-// ARMED HEAT at 45 minutes after the return with the room 2.4 °C over the target, still at 3 hours). The cold winter and
-// hot summer rooms show 0 in every variant.
-test.todo('after a pod outage with the settle window, AUTO never rests or holds the other mode with the room more than 1 °C on the uncomfortable side of the target in the hour after the return: measured with the fresh start winter night 52 refreshes in 3 of 30 returns, summer day 191 in 19 of 30, 157 of them after Climate React started HEAT on the low readings (phase kept 148 in 9 and 480 in 24; stepping at once 315 in 12 and 933 in 25; no outage 36 in 6 and 58 in 7)')
+// starting AUTO afresh and no estimate arming within an hour of a run no refresh saw: winter night 52 refreshes in 3
+// returns, summer day 51 in 6. Before that hour (the fresh start alone): 52 in 3 and 191 in 19, 157 of the 191 in
+// returns where Sensibo's Climate React started HEAT on the low readings during the window, whose falling tail AUTO
+// read as a base under the target. With the phase kept: 148 in 9 and 480 in 24; stepping at once 315 in 12 and 933 in
+// 25; at the same hours with no outage (the moving base alone) 36 in 6 and 58 in 7. The cold winter and hot summer
+// rooms show 0 in every variant.
+test.todo('after a pod outage with the settle window, AUTO never rests or holds the other mode with the room more than 1 °C on the uncomfortable side of the target in the hour after the return: measured winter night 52 refreshes in 3 of 30 returns, summer day 51 in 6 of 30 (fresh start alone 52 in 3 and 191 in 19; phase kept 148 in 9 and 480 in 24; stepping at once 315 in 12 and 933 in 25; no outage 36 in 6 and 58 in 7)')
