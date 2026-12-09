@@ -897,3 +897,122 @@ test('a reading is kept once, and only the last 30 minutes', () => {
 		return reading.time
 	})).size, readings.length)
 })
+
+test('switching into AUTO inside the range: an AC that is off stays off, on either side and on a line', () => {
+	for (const side of /** @type {const} */ (['HEAT', 'COOL'])) {
+		for (const room of [24, 25, 26]) {
+			const [result] = run(initialMemory(side), [[0, {
+				room,
+				userTransition: true,
+				reported: {
+					on: false,
+					mode: side,
+					climateReact: null
+				}
+			}]])
+
+			assert.deepEqual(result.wanted.ac, {
+				on: false,
+				mode: null
+			}, `${side} side, room ${room}`)
+		}
+	}
+})
+
+test('switching into AUTO inside the range: a running HEAT or COOL runs on to the far end of the range', () => {
+	for (const [mode, rooms, stop] of /** @type {const} */ ([['HEAT', [24.2, 25, 25.9], 26], ['COOL', [25.8, 25, 24.1], 24]])) {
+		const script = rooms.map((room, index) => {
+			return [index * 1.5, {
+				room,
+				userTransition: index === 0,
+				reported: {
+					on: true,
+					mode,
+					climateReact: null
+				}
+			}]
+		})
+		const results = run(initialMemory(mode), [...script, [rooms.length * 1.5, {
+			room: stop,
+			reported: {
+				on: true,
+				mode,
+				climateReact: null
+			}
+		}]])
+
+		for (const [index, room] of rooms.entries()) {
+			assert.deepEqual(results[index].wanted.ac, {
+				on: true,
+				mode
+			}, `${mode} at ${room}`)
+		}
+
+		assert.deepEqual(results.at(-1).wanted.ac, {
+			on: false,
+			mode: null
+		}, `${mode} at ${stop}`)
+	}
+})
+
+test('an AC running FAN or DRY in AUTO is turned off inside the range, and started in the mode past a line', () => {
+	for (const mode of ['FAN', 'DRY']) {
+		const [inside] = run(initialMemory('HEAT'), [[0, {
+			room: 25,
+			userTransition: true,
+			reported: {
+				on: true,
+				mode,
+				climateReact: null
+			}
+		}]])
+
+		assert.deepEqual(inside.wanted.ac, {
+			on: false,
+			mode: null
+		}, mode)
+
+		for (const [room, wanted] of /** @type {const} */ ([[23.5, 'HEAT'], [26.5, 'COOL']])) {
+			const [past] = run(initialMemory(null), [[0, {
+				room,
+				reported: {
+					on: true,
+					mode,
+					climateReact: null
+				}
+			}]])
+
+			assert.deepEqual(past.wanted.ac, {
+				on: true,
+				mode: wanted
+			}, `${mode} at ${room}`)
+		}
+	}
+})
+
+test('Active off: the AC is wanted off whatever it runs, and Climate React disabled', () => {
+	for (const mode of ['HEAT', 'COOL', 'FAN']) {
+		const results = run(initialMemory('HEAT'), [[0, {
+			room: 23,
+			reported: {
+				on: true,
+				mode,
+				climateReact: setupFor('HEAT')
+			}
+		}], [1.5, {
+			active: false,
+			room: 23,
+			reported: {
+				on: true,
+				mode,
+				climateReact: setupFor('HEAT')
+			}
+		}]])
+
+		assert.deepEqual(results[1].wanted.ac, {
+			on: false,
+			mode: null
+		}, mode)
+		assert.equal(results[1].wanted.climateReact.enabled, false)
+	}
+})

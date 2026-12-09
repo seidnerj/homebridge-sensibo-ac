@@ -1373,3 +1373,98 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 		assert.equal(memory.lastRunEnd.HEAT, stopped)
 	})
 })
+
+describe('AUTO wiring: switching into AUTO with the room inside the range', () => {
+	test('an AC that is off stays off: nothing is sent to the AC', async () => {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'heat',
+			room: 25
+		})
+
+		setRange(ac.auto, 24, 26)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await flushCommands()
+		await run(ac, 30, 0)
+
+		assert.deepEqual(ac.acSends().filter(acState => {
+			return acState.on
+		}), [])
+		assert.equal(ac.sensibo.on, false)
+	})
+
+	for (const [mode, room, perHour, stop] of [['heat', 25, 2, 26], ['cool', 25, -2, 24]]) {
+		test(`a ${mode.toUpperCase()} run from manual ${mode.toUpperCase()} runs on to the far end of the range, then is sent off`, async () => {
+			const ac = autoAc({}, {
+				on: true,
+				mode,
+				room
+			}, {
+				active: true,
+				auto: false,
+				manualMode: mode.toUpperCase(),
+				direction: mode.toUpperCase(),
+				heatTo: 24,
+				coolTo: 26
+			})
+
+			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+			await flushCommands()
+			assert.equal(ac.auto.state.auto, true)
+			// About 25 minutes: the room is still inside the range, short of the far end
+			await run(ac, 25, perHour)
+
+			assert.equal(ac.sensibo.on, true, JSON.stringify(ac.acSends()))
+			assert.equal(ac.sensibo.mode, mode)
+			assert.ok(mode === 'heat' ? ac.sensibo.room < stop : ac.sensibo.room > stop, String(ac.sensibo.room))
+			assert.deepEqual(ac.acSends().filter(acState => {
+				return !acState.on
+			}), [])
+
+			// On past the far end: off
+			await run(ac, 12, perHour)
+			assert.equal(ac.sensibo.on, false, JSON.stringify(ac.acSends()))
+			assert.equal(ac.acSends().at(-1).on, false)
+		})
+	}
+
+	for (const mode of ['fan', 'dry']) {
+		test(`an AC running ${mode.toUpperCase()} is sent off`, async () => {
+			const ac = autoAc({}, {
+				on: true,
+				mode,
+				room: 25
+			})
+
+			setRange(ac.auto, 24, 26)
+			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+			await flushCommands()
+			await ac.refresh()
+
+			assert.equal(ac.sensibo.on, false, JSON.stringify(ac.acSends()))
+			assert.equal(ac.acSends().at(-1).on, false)
+			assert.ok(ac.acSends().every(acState => {
+				return acState.mode !== 'auto'
+			}), JSON.stringify(ac.acSends()))
+
+			await run(ac, 15, 0)
+			assert.equal(ac.sensibo.on, false)
+		})
+	}
+
+	test('an AC running FAN with the room below the range is switched to HEAT', async () => {
+		const ac = autoAc({}, {
+			on: true,
+			mode: 'fan',
+			room: 22
+		})
+
+		setRange(ac.auto, 24, 26)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await flushCommands()
+		await ac.refresh()
+
+		assert.equal(ac.sensibo.on, true)
+		assert.equal(ac.sensibo.mode, 'heat')
+	})
+})
