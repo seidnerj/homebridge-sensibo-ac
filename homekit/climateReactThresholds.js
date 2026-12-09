@@ -28,6 +28,27 @@ export function climateReactThresholds(direction, target, settings) {
 }
 
 /**
+ * AUTO's Climate React thresholds for one side of the range (the range model): HEAT starts below the bottom and stops
+ * above the top, COOL starts above the top and stops below the bottom. climateReactAutoSetupOffset shifts both lines.
+ * @param   {'COOL'|'HEAT'}  direction
+ * @param   {{low: number, high: number}}  range  heat-to and cool-to, °C
+ * @param   {{offset: number}}  settings
+ * @returns {{low: number, high: number, start: number, stop: number}}  °C; start and stop are low/high by direction
+ */
+export function rangeThresholds(direction, range, settings) {
+	const low = range.low + settings.offset
+	const high = range.high + settings.offset
+	const heating = direction === 'HEAT'
+
+	return {
+		low,
+		high,
+		start: heating ? low : high,
+		stop: heating ? high : low
+	}
+}
+
+/**
  * The target a pair of thresholds stands for, the inverse of climateReactThresholds
  * @param   {'COOL'|'HEAT'}  direction
  * @param   {number}         low

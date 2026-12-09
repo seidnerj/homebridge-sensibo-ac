@@ -623,12 +623,12 @@ export default (device, platform) => {
 				const lastModeValue = device.HeaterCoolerService.getCharacteristic(Characteristic.TargetHeaterCoolerState).value
 				const lastMode = characteristicToMode(lastModeValue)
 
-				// In Climate React as auto, either AUTO handle sets the target. COOL/HEAT targets
-				// become the target AUTO resumes from.
+				// In Climate React as auto, each AUTO handle sets its end of the range. A COOL target becomes AUTO's
+				// cool-to, a HEAT target its heat-to.
 				if (device.autoClimateReact && lastMode === 'AUTO') {
 					device.autoClimateReact.writeHandle('coolTo', targetTemp, device.HeaterCoolerService.getCharacteristic(Characteristic.CoolingThresholdTemperature).value)
 				} else {
-					device.autoClimateReact?.setTarget(targetTemp)
+					device.autoClimateReact?.setHandle('coolTo', targetTemp)
 					device.state.targetTemperature = targetTemp
 				}
 
@@ -652,12 +652,12 @@ export default (device, platform) => {
 				const lastModeValue = device.HeaterCoolerService.getCharacteristic(Characteristic.TargetHeaterCoolerState).value
 				const lastMode = characteristicToMode(lastModeValue)
 
-				// In Climate React as auto, either AUTO handle sets the target. COOL/HEAT targets
-				// become the target AUTO resumes from.
+				// In Climate React as auto, each AUTO handle sets its end of the range. A COOL target becomes AUTO's
+				// cool-to, a HEAT target its heat-to.
 				if (device.autoClimateReact && lastMode === 'AUTO') {
 					device.autoClimateReact.writeHandle('heatTo', targetTemp, device.HeaterCoolerService.getCharacteristic(Characteristic.HeatingThresholdTemperature).value)
 				} else {
-					device.autoClimateReact?.setTarget(targetTemp)
+					device.autoClimateReact?.setHandle('heatTo', targetTemp)
 					device.state.targetTemperature = targetTemp
 				}
 

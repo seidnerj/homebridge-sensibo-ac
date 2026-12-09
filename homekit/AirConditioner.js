@@ -63,10 +63,12 @@ class AirConditioner extends SensiboAccessory {
 		const freshState = this.Utils.airConditionerStateFromDevice(device)
 
 		// Broken thermostat: Sensibo reports the forced extreme (e.g. 30 in HEAT) as the target, which is not the
-		// user's. Keep the last target that is not the extreme: the stored one, or the AUTO target.
+		// user's. Keep the last target that is not the extreme: the stored one, or AUTO's handle for the mode.
 		if (platform.brokenThermostat && (freshState.mode === 'COOL' || freshState.mode === 'HEAT')) {
 			const extreme = this.Utils.brokenThermostatTemperature(freshState.mode)
-			const candidates = [freshState.targetTemperature, previousState?.targetTemperature, this.cachedState.autoClimateReact?.[this.id]?.target]
+			// alpha.34 and earlier stored one AUTO target
+			const auto = this.cachedState.autoClimateReact?.[this.id]
+			const candidates = [freshState.targetTemperature, previousState?.targetTemperature, auto?.[freshState.mode === 'HEAT' ? 'heatTo' : 'coolTo'] ?? auto?.target]
 
 			freshState.targetTemperature = candidates.find(candidate => {
 				return candidate != null && Math.abs(candidate - extreme) > 0.01

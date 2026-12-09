@@ -7,11 +7,9 @@ import {
 import {
 	sensiboFormattedACState, sensiboFormattedClimateReactState
 } from './StateHandler.js'
-import { roomTau } from './baseTemperature.js'
 import {
 	autoFanLevel, autoSwingPosition, quietFanLevel
 } from '../sensibo/fanSwing.js'
-import { isRefusal } from '../sensibo/SensiboAPI.js'
 
 const MINUTE = 60 * 1000
 // What Sensibo does not have (a send failed, e.g. during a 429 outage) is sent again this often; after
@@ -21,11 +19,15 @@ const RESEND_BACKOFF_AFTER_MILLISECONDS = 30 * MINUTE
 const RESEND_BACKOFF_MILLISECONDS = 15 * MINUTE
 // Manual COOL/HEAT (alpha.16/17): Climate React refused this long, then HomeKit is moved back to what Sensibo has
 const RESEND_GIVE_UP_MILLISECONDS = 30 * MINUTE
-// The policy memory is saved at least this often, and at once on phase changes, AC starts and stops, user changes
+// The policy memory is saved at least this often, and at once on side changes, AC starts and stops, user changes
 // and forces
 const SAVE_MILLISECONDS = 15 * MINUTE
 // Events that repeat on every refresh while their condition holds: logged only when they change
-const DEDUPED_EVENTS = new Set(['wait', 'memory', 'group', 'gap'])
+const DEDUPED_EVENTS = new Set(['wait', 'group'])
+// autoModeSwitchDelay's default, minutes
+const SWITCH_DELAY_MINUTES = 15
+// AUTO's range ends are at least this far apart, °C
+const MIN_RANGE = 1
 const ARM_FORCES_DEFAULT = {
 	off: true,
 	start: false
@@ -152,11 +154,10 @@ function sleep(milliseconds) {
 }
 
 /**
- * Climate React as auto: HomeKit AUTO is implemented by the plugin instead of the AC. Climate React cycles the AC
- * around one target, and autoPolicy decides heating or cooling from where the room settles with the AC off. This
- * class builds the policy's observation from each refresh, steps the policy, persists its memory, and sends what the
- * policy wants through a per-pod queue. HomeKit shows AUTO as a heat-to/cool-to pair, so both handles show the target
- * (or, with climateReactAutoWindow, a window one degree either side of it) and moving either one sets it.
+ * Climate React as auto: HomeKit AUTO is implemented by the plugin instead of the AC. The heat-to/cool-to pair HomeKit
+ * shows is AUTO's range: autoPolicy heats below it, cools above it and rests inside it. This class builds the policy's
+ * observation from each refresh, steps the policy, persists its memory, and sends what the policy wants through a
+ * per-pod queue.
  */
 export default class AutoClimateReact {
 
@@ -174,18 +175,10 @@ export default class AutoClimateReact {
 		this.device = device
 		this.platform = platform
 
-		// One degree of the AC's own unit
-		/** @type {number} */
-		this.switchMargin = device.usesFahrenheit ? 5 / 9 : 1
-		// How far either AUTO handle sits from the target in HomeKit: 0 shows the target on both, or with
-		// climateReactAutoWindow a 2-degree window around it
-		/** @type {number} */
-		this.displayMargin = platform.climateReactAutoWindow ? this.switchMargin : 0
-
 		const acState = this.acState
 
 		platform.cachedState.autoClimateReact ??= {}
-		// Persisted with the rest of the cached state (see save), so a restart keeps the policy memory and the target
+		// Persisted with the rest of the cached state (see save), so a restart keeps the policy memory and the range
 		this.state = platform.cachedState.autoClimateReact[device.id] ??= {
 			active: acState.active && (acState.mode === 'COOL' || acState.mode === 'HEAT'),
 			auto: false,
@@ -193,16 +186,17 @@ export default class AutoClimateReact {
 			target: acState.targetTemperature ?? 25
 		}
 
-		// Saved by a version that kept separate cool-to and heat-to setpoints: their middle becomes the target
-		if (this.state.target === undefined) {
-			const middle = (this.state.coolTo + this.state.heatTo) / 2
+		// No range stored yet (alpha.34 and earlier kept one target): the target is heat-to, and the 1 °C minimum places
+		// cool-to (the user sets the range in the Home app)
+		if (!Number.isFinite(this.state.heatTo) || !Number.isFinite(this.state.coolTo)) {
+			const target = Number.isFinite(this.state.target) ? this.state.target : acState.targetTemperature ?? 25
 
-			this.state.target = device.usesFahrenheit ? middle : Math.round(middle)
-			delete this.state.coolTo
-			delete this.state.heatTo
+			this.state.heatTo = target
+			this.state.coolTo = target
 		}
 
-		this.state.target = this.clampTarget(this.state.target)
+		delete this.state.target
+		Object.assign(this.state, this.clampRange(this.state.heatTo, this.state.coolTo, 'heatTo'))
 
 		const {
 			COOL, HEAT
@@ -256,7 +250,6 @@ export default class AutoClimateReact {
 		/** @type {null|Wanted} */
 		this.wanted = null
 		this.userTransition = false
-		this.stopOnlyRejected = false
 		/** @type {null|number} */
 		this.armedPass = null
 		/** @type {null|'COOL'|'HEAT'} */
@@ -346,8 +339,8 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Whether Climate React should be enabled, given the user's selection: in AUTO, while the policy arms it (ARMED or
-	 * RUN); in manual COOL/HEAT, always
+	 * Whether Climate React should be enabled, given the user's selection: in AUTO and in manual COOL/HEAT, always (AUTO
+	 * holds it on one side of the range)
 	 * @returns {boolean}
 	 */
 	climateReactEnabled() {
@@ -356,7 +349,7 @@ export default class AutoClimateReact {
 		}
 
 		if (this.state.auto) {
-			return this.memory.phase === 'ARMED' || this.memory.phase === 'RUN'
+			return true
 		}
 
 		return this.acState.mode === 'COOL' || this.acState.mode === 'HEAT'
@@ -402,9 +395,9 @@ export default class AutoClimateReact {
 		}
 
 		// From AUTO: the COOL/HEAT command and Climate React that follow are built from the device's target, which a
-		// refresh may have reset to what Sensibo holds
+		// refresh may have reset to what Sensibo holds; HEAT starts from heat-to, COOL from cool-to
 		if (this.state.auto) {
-			this.cacheTarget(this.state.target)
+			this.cacheTarget(mode === 'HEAT' ? this.state.heatTo : this.state.coolTo)
 		}
 
 		this.state.active = true
@@ -416,36 +409,71 @@ export default class AutoClimateReact {
 		this.stepNow()
 	}
 
-	/** What HomeKit shows as heat-to */
+	/** What HomeKit shows as heat-to: the bottom of AUTO's range */
 	get heatTo() {
-		return this.state.target - this.displayMargin
+		return this.state.heatTo
 	}
 
-	/** What HomeKit shows as cool-to */
+	/** What HomeKit shows as cool-to: the top of AUTO's range */
 	get coolTo() {
-		return this.state.target + this.displayMargin
+		return this.state.coolTo
 	}
 
 	/**
-	 * The nearest target the AC accepts (a whole degree in its unit) inside both the COOL and HEAT ranges HomeKit shows
-	 * @param {number} target
+	 * A temperature the AC accepts: a whole degree in its unit
+	 * @param   {number}  temperature  °C
 	 * @returns {number}
 	 */
-	clampTarget(target) {
+	snap(temperature) {
+		return this.device.usesFahrenheit ? (Math.round(temperature * 1.8 + 32) - 32) / 1.8 : Math.round(temperature)
+	}
+
+	/**
+	 * The range kept valid: whole degrees in the AC's unit, heat-to inside HEAT's supported range and cool-to inside
+	 * COOL's, and the ends at least 1 °C apart (on a Fahrenheit AC 2 °F). The handle that moved (`kept`) stays where it
+	 * was set, unless a supported range stops the other one; then it gives way.
+	 * @param   {number}               heatTo  °C
+	 * @param   {number}               coolTo  °C
+	 * @param   {'heatTo'|'coolTo'}    kept
+	 * @returns {{heatTo: number, coolTo: number}}
+	 */
+	clampRange(heatTo, coolTo, kept) {
 		const {
 			COOL, HEAT
 		} = this.device.temperatureRanges ?? {}
-		// Whole degrees, so the AC reports back exactly the stored target
-		const snapped = this.device.usesFahrenheit ? (Math.round(target * 1.8 + 32) - 32) / 1.8 : Math.round(target)
-		// The shown handles must also stay inside their ranges: heat-to within HEAT's, cool-to within COOL's
-		const low = Math.max((HEAT?.bounds.minValue ?? -Infinity) + this.displayMargin, COOL?.bounds.minValue ?? -Infinity)
-		const high = Math.min((COOL?.bounds.maxValue ?? Infinity) - this.displayMargin, HEAT?.bounds.maxValue ?? Infinity)
+		const fahrenheit = this.device.usesFahrenheit
+		// The gap rounded up to whole degrees of the AC's unit
+		const gap = fahrenheit ? Math.ceil(MIN_RANGE * 1.8 - 1e-9) / 1.8 : MIN_RANGE
+		const heatMin = HEAT?.bounds.minValue ?? -Infinity
+		const heatMax = Math.min(HEAT?.bounds.maxValue ?? Infinity, (COOL?.bounds.maxValue ?? Infinity) - gap)
+		const coolMin = Math.max(COOL?.bounds.minValue ?? -Infinity, heatMin + gap)
+		const coolMax = COOL?.bounds.maxValue ?? Infinity
+		/**
+		 * @param   {number}  value
+		 * @param   {number}  min
+		 * @param   {number}  max
+		 * @returns {number}
+		 */
+		const clamp = (value, min, max) => {
+			return min > max ? value : Math.min(Math.max(value, min), max)
+		}
+		let low = clamp(this.snap(heatTo), heatMin, heatMax)
+		let high = clamp(this.snap(coolTo), coolMin, coolMax)
 
-		if (low > high) {
-			return snapped
+		if (high - low < gap - 1e-9) {
+			if (kept === 'heatTo') {
+				high = clamp(low + gap, coolMin, coolMax)
+				low = Math.min(low, high - gap)
+			} else {
+				low = clamp(high - gap, heatMin, heatMax)
+				high = Math.max(high, low + gap)
+			}
 		}
 
-		return Math.min(Math.max(snapped, low), high)
+		return {
+			heatTo: Math.round(low * 1e6) / 1e6,
+			coolTo: Math.round(high * 1e6) / 1e6
+		}
 	}
 
 	/**
@@ -462,29 +490,24 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * A changed target is a user transition (rev 9 item 22)
-	 * @param {number} target  clamped to the ranges HomeKit shows
+	 * Sets one end of the range (the other is pushed away to keep 1 °C between them); a change is a user transition
+	 * @param {'heatTo'|'coolTo'}  handle
+	 * @param {number}             value  °C
 	 */
-	setTarget(target) {
-		const clamped = this.clampTarget(target)
+	setHandle(handle, value) {
+		const next = this.clampRange(handle === 'heatTo' ? value : this.state.heatTo, handle === 'coolTo' ? value : this.state.coolTo, handle)
 
-		if (Math.abs(clamped - target) > 0.01) {
-			this.platform.log.easyDebug(`${this.device.name} - Auto: target ${target} moved to ${clamped} to stay within the supported temperatures`)
+		if (Math.abs(next[handle] - value) > 0.01) {
+			this.platform.log.easyDebug(`${this.device.name} - Auto: ${handle} ${value} moved to ${next[handle]} to stay within the supported temperatures`)
 		}
 
-		if (Math.abs(clamped - this.state.target) > 0.01) {
+		if (Math.abs(next.heatTo - this.state.heatTo) > 0.01 || Math.abs(next.coolTo - this.state.coolTo) > 0.01) {
 			this.userTransition = true
 		}
 
-		this.state.target = clamped
+		Object.assign(this.state, next)
 
-		// Not in manual COOL/HEAT: the caller writes the target through the proxy next, which sends nothing for a value
-		// already cached
-		if (this.state.auto) {
-			this.cacheTarget(clamped)
-		}
-
-		// A new target gets a fresh 30 minutes of re-sends
+		// A new range gets a fresh 30 minutes of re-sends
 		this.resetClimateReactResend()
 		this.climateReactSent = null
 		this.save()
@@ -492,9 +515,9 @@ export default class AutoClimateReact {
 
 	/**
 	 * A handle written from HomeKit in AUTO. Home sends both handles even when only one moved, so the writes of one
-	 * request are taken together: the handle that moved sets the target (sliding the window, with
-	 * climateReactAutoWindow), and both moving (e.g. Siri) set it to their middle. Both handles are pushed back after
-	 * HAP has stored the written values, which would otherwise overwrite them.
+	 * request are taken together: each moved handle sets its end of the range (with both moving, e.g. Siri, heat-to is
+	 * kept and cool-to gives way). Both handles are pushed back after HAP has stored the written values, which would
+	 * otherwise overwrite them.
 	 * @param {'heatTo'|'coolTo'} handle
 	 * @param {number} value
 	 * @param {number} shown  what HomeKit showed for this handle before the write
@@ -515,31 +538,27 @@ export default class AutoClimateReact {
 			const {
 				heatTo, coolTo
 			} = this.pendingHandles
-			// Each moved handle asks for the target it would show around; both moving give their middle
-			const moved = [
-				heatTo === undefined ? undefined : heatTo + this.displayMargin,
-				coolTo === undefined ? undefined : coolTo - this.displayMargin
-			].filter(wanted => {
-				return wanted !== undefined
-			})
 
 			this.pendingHandles = {}
 			this.pendingHandlesFlush = false
 
-			if (moved.length) {
-				const target = moved.reduce((sum, written) => {
-					return sum + written
-				}, 0) / moved.length
+			if (coolTo !== undefined) {
+				this.setHandle('coolTo', coolTo)
+			}
 
-				this.platform.log.info(`${this.device.name} - Auto: target set to ${target}`)
-				this.setTarget(target)
+			if (heatTo !== undefined) {
+				this.setHandle('heatTo', heatTo)
+			}
+
+			if (heatTo !== undefined || coolTo !== undefined) {
+				this.platform.log.info(`${this.device.name} - Auto: range set to ${this.state.heatTo}-${this.state.coolTo}`)
 			}
 
 			this.stepNow()
 			this.device.updateHeaterCoolerTarget()
 
 			// HAP sends an update only when the value changed, and it already holds the value Home just wrote, which may
-			// equal the target while Home shows an older one. Notify both handles regardless.
+			// equal the range while Home shows an older one. Notify both handles regardless.
 			const service = this.device.HeaterCoolerService
 			const { Characteristic } = this.platform.api.hap
 
@@ -598,7 +617,8 @@ export default class AutoClimateReact {
 
 	/**
 	 * AUTO's fan level and vertical swing for a run in `mode` (autoFanSpeed, autoSwing): low, or with "fast" high when the
-	 * room is more than 2 °C from the target; down when heating, up when cooling. Null leaves that part as it is.
+	 * room is more than 2 °C outside the range on the mode's side; down when heating, up when cooling. Null leaves that
+	 * part as it is.
 	 * @param   {'COOL'|'HEAT'}  mode
 	 * @returns {{fanLevel: null|string, swing: null|string}}
 	 */
@@ -610,7 +630,7 @@ export default class AutoClimateReact {
 		let swing = null
 
 		if (settings) {
-			fanLevel = autoFanLevel(settings.autoFanSpeed, fanSpeeds, this.reading(Date.now()).room, this.state.target)
+			fanLevel = autoFanLevel(settings.autoFanSpeed, fanSpeeds, this.reading(Date.now()).room, mode === 'HEAT' ? this.state.heatTo : this.state.coolTo)
 		}
 
 		if (settings?.autoSwing) {
@@ -686,7 +706,7 @@ export default class AutoClimateReact {
 			return
 		}
 
-		const live = [this.memory.direction, this.memory.run?.direction]
+		const live = [this.memory.direction]
 
 		for (const mode of Object.keys(this.state.fanSwing)) {
 			if (!live.includes(/** @type {any} */ (mode))) {
@@ -891,9 +911,11 @@ export default class AutoClimateReact {
 	 * @returns {import('./autoPolicy.js').Settings}
 	 */
 	settings() {
+		const delay = this.platform.autoModeSwitchDelay ?? SWITCH_DELAY_MINUTES
+
 		return {
 			thresholds: thresholdSettings(this.platform, this.device),
-			shortTermRun: false,
+			switchDelay: Math.max(0, delay) * MINUTE,
 			sharedOutdoorUnit: !!this.platform.sharedOutdoorUnit,
 			armForces: this.platform.armForces ?? { ...ARM_FORCES_DEFAULT }
 		}
@@ -916,21 +938,22 @@ export default class AutoClimateReact {
 			active: this.state.active,
 			auto: this.state.auto,
 			manualMode: !this.state.auto && isDirection(manualMode) ? manualMode : null,
-			target: this.state.target,
+			range: {
+				low: this.state.heatTo,
+				high: this.state.coolTo
+			},
 			room,
 			readingTime,
 			reported: this.reported,
 			userTransition,
-			otherPods: this.otherPods(pass),
-			stopOnlyRejected: this.stopOnlyRejected
+			otherPods: this.otherPods(pass)
 		}, this.settings(), now)
 
 		this.userTransition = false
-		this.stopOnlyRejected = false
 		this.memory = result.memory
 		this.wanted = result.wanted
 		this.armedPass = pass
-		this.armedDirection = this.memory.phase === 'ARMED' ? this.memory.direction : null
+		this.armedDirection = this.state.active && this.state.auto ? this.memory.direction : null
 		this.lastStepOn = this.reported.on
 		this.state.memory = persistedMemory(this.memory, now)
 		this.state.direction = legacyDirection(this.memory)
@@ -943,7 +966,7 @@ export default class AutoClimateReact {
 				this.state.lastMode = event.to
 			}
 
-			if (event.type === 'phase' || event.type === 'lastMode' || event.type === 'force') {
+			if (event.type === 'side' || event.type === 'lastMode' || event.type === 'force') {
 				important = true
 			}
 		}
@@ -976,22 +999,19 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Records what AUTO learned about the room (the room's time constant, the last mode); the recorder writes only changes
+	 * Records the mode the AC last ran in; the recorder writes only changes
 	 */
 	recordLearned() {
 		try {
-			this.platform.historyRecorder?.recordLearned?.(this.device.id, {
-				tau: this.memory.tauFits ? roomTau(this.memory.tauFits) : null,
-				lastMode: this.state.lastMode ?? null
-			})
+			this.platform.historyRecorder?.recordLearned?.(this.device.id, { lastMode: this.state.lastMode ?? null })
 		} catch (error) {
 			this.platform.log.easyDebug(`${this.device.name} - History: recording learned state failed: ${error?.message ?? error}`)
 		}
 	}
 
 	/**
-	 * Logs the policy's events: 'wait', 'memory', 'group' and 'gap' only when they change, 'info' and phase changes at
-	 * info level, force sends and warnings at warn level
+	 * Logs the policy's events: 'wait' and 'group' only when they change, side changes at info level, force sends at
+	 * warn level
 	 * @param {PolicyEvent[]} events
 	 */
 	logEvents(events) {
@@ -1002,8 +1022,7 @@ export default class AutoClimateReact {
 		for (const event of events) {
 			const parts = [
 				event.from !== undefined ? `${event.from} -> ${event.to}` : null,
-				event.reason ?? null,
-				event.base !== undefined ? `base ${event.base.toFixed(2)}°C ± ${event.sigma?.toFixed(2)}` : null
+				event.reason ?? null
 			].filter(part => {
 				return part !== null
 			})
@@ -1019,7 +1038,7 @@ export default class AutoClimateReact {
 				this.lastLogged.set(event.type, text)
 				this.platform.historyRecorder?.recordAuto?.(this.device.id, event)
 
-				if (event.type === 'memory' || event.type === 'group') {
+				if (event.type === 'group') {
 					log.info(text)
 				} else {
 					log.easyDebug(text)
@@ -1035,8 +1054,7 @@ export default class AutoClimateReact {
 				case 'warning':
 					log.warn(text)
 					break
-				case 'info':
-				case 'phase':
+				case 'side':
 				case 'wouldForce':
 					log.info(text)
 					break
@@ -1194,7 +1212,7 @@ export default class AutoClimateReact {
 
 		// The thresholds and states match, but the on state sets another temperature than the plugin sends (e.g. not the
 		// brokenThermostat extreme): written again, with exactly the value that is then compared
-		if (matches && climateReact.enabled && !climateReact.stopOnly && this.reportedStartTemperature !== null
+		if (matches && climateReact.enabled && this.reportedStartTemperature !== null
 			&& Math.abs(this.reportedStartTemperature - this.climateReactStateTemperature(climateReact.direction)) > 0.01) {
 			this.climateReactDirty = true
 		}
@@ -1243,28 +1261,30 @@ export default class AutoClimateReact {
 
 	/**
 	 * Sensibo kept refusing the Climate React setup for 30 minutes. When the setup Sensibo holds starts the AC in the
-	 * wanted direction, HomeKit shows the target it stands for (alpha.16/17); otherwise the user's target stays and the
-	 * setup keeps being sent every 15 minutes.
+	 * wanted direction, HomeKit shows the range its lines stand for (alpha.16/17); otherwise the user's range stays and
+	 * the setup keeps being sent every 15 minutes.
 	 * @param   {WantedClimateReact}  climateReact
-	 * @returns {boolean}  whether Sensibo's target was adopted
+	 * @returns {boolean}  whether Sensibo's range was adopted
 	 */
 	adoptSensiboTarget(climateReact) {
 		const setup = this.reported.climateReact
 		const log = this.platform.log
 		const starting = setup && (climateReact.direction === 'HEAT' ? setup.lowState : setup.highState)
 
-		if (!climateReact.enabled || climateReact.stopOnly || !setup?.enabled || setup.direction !== climateReact.direction
+		if (!climateReact.enabled || !setup?.enabled || setup.direction !== climateReact.direction
 			|| !starting?.on || setup.low === null || setup.high === null) {
 			log.warn(`${this.device.name} - Auto: Sensibo did not take Climate React for 30 minutes, still sending it every 15 minutes`)
 
 			return false
 		}
 
-		const target = Math.round(targetFromThresholds(climateReact.direction, setup.low, setup.high, thresholdSettings(this.platform, this.device)) * 100) / 100
+		const offset = thresholdSettings(this.platform, this.device).offset
+		const heatTo = Math.round((setup.low - offset) * 100) / 100
+		const coolTo = Math.round((setup.high - offset) * 100) / 100
 
-		log.warn(`${this.device.name} - Auto: Sensibo did not take Climate React for 30 minutes, showing its target ${target} in HomeKit`)
-		this.state.target = target
-		this.cacheTarget(target)
+		log.warn(`${this.device.name} - Auto: Sensibo did not take Climate React for 30 minutes, showing its range ${heatTo}-${coolTo} in HomeKit`)
+		this.state.heatTo = heatTo
+		this.state.coolTo = coolTo
 		this.climateReactSent = null
 		this.save()
 		this.device.updateHeaterCoolerTarget()
@@ -1339,7 +1359,7 @@ export default class AutoClimateReact {
 
 	/**
 	 * The AC state StateHandler's formatting is given: the policy's on and mode, fan, swing and light from the latest
-	 * reported acState (rev 15 item 54e), the AUTO target. An off keeps the reported mode.
+	 * reported acState (rev 15 item 54e), the mode's stop line as its target. An off keeps the reported mode.
 	 * @param   {boolean}      on
 	 * @param   {null|string}  mode
 	 * @returns {Object}
@@ -1354,7 +1374,7 @@ export default class AutoClimateReact {
 			...current,
 			active: on,
 			mode: sendMode,
-			targetTemperature: isDirection(sendMode) ? this.state.target : current.targetTemperature
+			targetTemperature: isDirection(sendMode) ? this.stopLine(sendMode) : current.targetTemperature
 		}
 	}
 
@@ -1450,14 +1470,24 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * The target temperature a Climate React state for `mode` carries, as sent: the AUTO target, or the brokenThermostat
-	 * extreme, in the AC's unit
+	 * Where a run in `mode` stops: HEAT at the top of the range, COOL at the bottom (the AC's own thermostat then does
+	 * not stop it early)
+	 * @param   {'COOL'|'HEAT'}  mode
+	 * @returns {number}  °C
+	 */
+	stopLine(mode) {
+		return mode === 'HEAT' ? this.state.coolTo : this.state.heatTo
+	}
+
+	/**
+	 * The target temperature a Climate React state for `mode` carries, as sent: the mode's stop line, or the
+	 * brokenThermostat extreme, in the AC's unit
 	 * @param   {string}  mode  'COOL' or 'HEAT'
 	 * @returns {number}
 	 */
 	climateReactStateTemperature(mode) {
 		const device = this.device
-		const temperature = this.platform.brokenThermostat ? device.Utils.brokenThermostatTemperature(mode) : this.state.target
+		const temperature = this.platform.brokenThermostat ? device.Utils.brokenThermostatTemperature(mode) : this.stopLine(isDirection(mode) ? mode : 'COOL')
 
 		return device.usesFahrenheit ? device.Utils.toFahrenheit(temperature) : temperature
 	}
@@ -1543,8 +1573,7 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * Queues a Climate React write. Sensibo refusing a stop-only setup (a 4xx other than 429, or an answer that is not a
-	 * success, see isRefusal) tells the policy Sensibo does not take a null start state (rev 17 item 69).
+	 * Queues a Climate React write
 	 * @param   {WantedClimateReact}  climateReact
 	 * @returns {Promise<boolean>}  whether it landed
 	 */
@@ -1563,7 +1592,7 @@ export default class AutoClimateReact {
 			const log = this.platform.log
 
 			log.easyDebug(`${device.name} - Auto: sending Climate React ${climateReact.enabled
-				? `${climateReact.direction}${climateReact.stopOnly ? ' stop-only' : ''} ${climateReact.low}-${climateReact.high}`
+				? `${climateReact.direction} ${climateReact.low}-${climateReact.high}`
 				: 'disabled'}`)
 
 			try {
@@ -1574,20 +1603,10 @@ export default class AutoClimateReact {
 				// The fan, swing or light change is still to be written
 				this.climateReactDirty ||= dirty
 
-				if (climateReact.stopOnly && isRefusal(error)) {
-					this.stopOnlyRejected = true
-				}
-
 				return false
 			}
 
 			this.recordSend('smartMode', payload, 'ok')
-
-			// A stop-only setup is not assumed taken: the policy's 6 minute fallback (rev 16 item 57) waits for Sensibo
-			// to report it
-			if (climateReact.stopOnly) {
-				return true
-			}
 
 			const states = climateReact.enabled ? climateReactStates(climateReact) : null
 

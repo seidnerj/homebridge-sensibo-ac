@@ -260,13 +260,14 @@ export declare type AutoClimateReactState = {
 	/** HeaterCooler switched on in COOL/HEAT/AUTO (the AC itself may be off while Climate React holds it) */
 	active: boolean,
 	auto: boolean,
-	/** 'COOL', 'HEAT', or null while still observing the room's drift */
+	/** The side AUTO holds Climate React on: 'COOL', 'HEAT', or null */
 	direction: null|string,
-	/** Middle of the window HomeKit shows in AUTO; what Climate React cycles around */
-	target: number,
-	/** Only in state saved by older versions, converted to target on load */
-	coolTo?: number,
-	heatTo?: number
+	/** AUTO's range, °C: heats below heatTo up to coolTo, cools above coolTo down to heatTo */
+	heatTo: number,
+	coolTo: number,
+	/** Only in state saved by alpha.34 and earlier: heat-to on load, cool-to 1 °C above it */
+	target?: number,
+	[key: string]: any
 }
 
 /** What the platform keeps in node-persist under 'state' */

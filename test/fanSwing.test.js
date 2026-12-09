@@ -177,12 +177,13 @@ async function run(ac, minutes) {
 }
 
 /**
- * Enters AUTO with the target, and refreshes once
+ * Enters AUTO with the range [target, target + 2], and refreshes once
  * @param {Object} ac
  * @param {number} target
  */
 async function enterAuto(ac, target) {
-	ac.auto.setTarget(target)
+	ac.auto.setHandle('heatTo', target)
+	ac.auto.setHandle('coolTo', target + 2)
 	await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 	await ac.refresh()
 }
@@ -509,11 +510,11 @@ describe('automatic fan and swing in AUTO', () => {
 		assert.equal(ac.auto.state.fanSwing.HEAT.fanLevel, 'high')
 		assert.equal(ac.climateReactSends().length, 1)
 
-		// The other direction is a new run: cooling from 28 to 25 starts high, louver up
+		// The other direction is a new run: cooling from 29.5 (2.5 above the range 25-27) starts high, louver up
 		ac.auto.memory.direction = 'COOL'
 		ac.auto.endFanSwingRuns()
 		assert.equal(ac.auto.state.fanSwing.HEAT, undefined)
-		ac.sensibo.room = 28
+		ac.sensibo.room = 29.5
 		ac.auto.observe(ac.device())
 		assert.deepEqual(ac.auto.runFanSwing('COOL'), {
 			fanLevel: 'high',
@@ -657,7 +658,7 @@ describe('an AC configured without louvers gets no swing field in any command', 
 		})
 
 		await enterAuto(ac, 25)
-		ac.sensibo.room = 26.3
+		ac.sensibo.room = 27.3
 		await run(ac, 3)
 		assert.ok(ac.acSends().length >= 2)
 		assertNoSwing([...ac.acSends(), ...ac.climateReactSends()])

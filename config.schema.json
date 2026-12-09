@@ -173,23 +173,24 @@
 			},
 			"climateReactOvershoot": {
 				"title": "Climate React Overshoot",
-				"description": "Degrees (1.8 per step in F) past the target the AC keeps working before Climate React turns it off: below the target when cooling, above it when heating",
+				"description": "Manual COOL and HEAT: degrees (1.8 per step in F) past the target the AC keeps working before Climate React turns it off: below the target when cooling, above it when heating. AUTO stops at the far end of its range instead",
 				"type": "number",
 				"default": 1,
 				"required": false
 			},
 			"climateReactRestartDrift": {
 				"title": "Climate React Restart Drift",
-				"description": "Degrees (1.8 per step in F) the room may drift back past the target before Climate React turns the AC on again: above the target when cooling, below it when heating",
+				"description": "Manual COOL and HEAT: degrees (1.8 per step in F) the room may drift back past the target before Climate React turns the AC on again: above the target when cooling, below it when heating. AUTO starts when the room leaves its range instead",
 				"type": "number",
 				"default": 1,
 				"required": false
 			},
-			"climateReactAutoWindow": {
-				"title": "Climate React As Auto: Show A Window",
-				"description": "Show the AUTO target as a 2-degree window (one degree either side of it) instead of on both handles. Moving either handle slides the window",
-				"type": "boolean",
-				"default": false,
+			"autoModeSwitchDelay": {
+				"title": "Climate React As Auto: Minutes Before The Opposite Mode",
+				"description": "After a heating run, cooling starts only once the AC has been off this many minutes, and the other way round (the room coasts past where a run stops). The same mode never waits. 0 switches at once",
+				"type": "integer",
+				"default": 15,
+				"minimum": 0,
 				"required": false
 			},
 			"armForces": {

@@ -247,6 +247,17 @@ function autoAc(config, initial, cached) {
 }
 
 /**
+ * Sets AUTO's range as the Home app's two handles would
+ * @param {Object} auto  the AutoClimateReact
+ * @param {number} low   heat-to
+ * @param {number} high  cool-to
+ */
+function setRange(auto, low, high) {
+	auto.setHandle('heatTo', low)
+	auto.setHandle('coolTo', high)
+}
+
+/**
  * Refreshes every 90 s for `minutes`, the room moving `perHour` °C per hour
  * @param {Object} ac      from autoAc
  * @param {number} minutes
@@ -260,47 +271,6 @@ async function run(ac, minutes, perHour) {
 	}
 }
 
-/**
- * @param   {Object}   smartMode  a Climate React write
- * @returns {boolean}             it is stop-only for HEAT (no start state)
- */
-function isStopOnly(smartMode) {
-	return smartMode.enabled && !smartMode.lowTemperatureState
-}
-
-/**
- * An AC heating in AUTO, then just inside the gap after a COOL run (and no user license): the policy wants a stop-only
- * Climate React for HEAT, not sent yet. Sensibo's Climate React writes go through `answer`, which may throw; a write it
- * does not throw for is stored unless it returns false.
- * @param   {(smartMode: Object) => (void|boolean)}  answer
- * @returns {Promise<Object>}                        from autoAc
- */
-async function stopOnlyAc(answer) {
-	const ac = autoAc({}, {
-		on: false,
-		mode: 'cool',
-		room: 20
-	})
-
-	ac.auto.setTarget(25)
-	await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
-	await ac.refresh()
-
-	const memory = ac.auto.memory
-
-	memory.license = null
-	memory.lastRunEnd.COOL = Date.now() - MINUTE
-	ac.platform.sensiboApi.setDeviceClimateReactState = async (id, smartMode) => {
-		ac.calls.push(['setDeviceClimateReactState', id, smartMode])
-
-		if (answer(smartMode) !== false) {
-			ac.sensibo.smartMode = smartMode
-		}
-	}
-
-	return ac
-}
-
 describe('AUTO wiring: the policy drives the AC through the queue', () => {
 	test('a cold room heats: Climate React for HEAT first, then the AC on in HEAT, in one refresh', async () => {
 		const ac = autoAc({}, {
@@ -309,14 +279,13 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 			room: 20
 		})
 
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await ac.refresh()
 
 		const climateReact = ac.climateReactSends()
 		const acStates = ac.acSends()
 
-		assert.equal(ac.auto.memory.phase, 'ARMED')
 		assert.equal(ac.auto.memory.direction, 'HEAT')
 		assert.equal(ac.auto.state.direction, 'HEAT')
 		assert.equal(climateReact.length, 1)
@@ -329,7 +298,8 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 		assert.equal(acStates.length, 1)
 		assert.equal(acStates[0].on, true)
 		assert.equal(acStates[0].mode, 'heat')
-		assert.equal(acStates[0].targetTemperature, 25)
+		// HEAT carries its stop line, the top of the range
+		assert.equal(acStates[0].targetTemperature, 26)
 		// fan, swing and light from what Sensibo reports
 		assert.equal(acStates[0].fanLevel, 'medium')
 		assert.equal(acStates[0].light, 'on')
@@ -348,7 +318,7 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 			room: 20
 		})
 
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await ac.refresh()
 		ac.sensibo.room = 26.3
@@ -362,6 +332,40 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 		assert.equal(ac.sensibo.on, false)
 	})
 
+	for (const [delay, wait] of [[undefined, 15], [5, 5], [0, 0]]) {
+		test(`after a HEAT run COOL starts only once the AC has been off ${wait} minutes (autoModeSwitchDelay ${delay})`, async () => {
+			const ac = autoAc(delay === undefined ? {} : { autoModeSwitchDelay: delay }, {
+				on: false,
+				mode: 'cool',
+				room: 20
+			})
+
+			setRange(ac.auto, 24, 26)
+			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+			await ac.refresh()
+			assert.equal(ac.sensibo.mode, 'heat')
+			// The run ends at the top; the room coasts on past it
+			ac.sensibo.room = 26.4
+			mock.timers.tick(1.5 * MINUTE)
+			await ac.refresh()
+			assert.equal(ac.sensibo.on, false)
+
+			const off = Date.now()
+
+			while (!(ac.sensibo.on && ac.sensibo.mode === 'cool') && Date.now() - off < 40 * MINUTE) {
+				mock.timers.tick(1.5 * MINUTE)
+				await ac.refresh()
+			}
+
+			const started = (Date.now() - off) / MINUTE
+
+			assert.equal(ac.sensibo.mode, 'cool')
+			assert.ok(started >= wait && started < wait + 1.5 + 1e-9, `COOL ${started} minutes after HEAT went off`)
+			// Climate React moved to the COOL side before the start
+			assert.equal(ac.climateReactSends().at(-1).highTemperatureState.mode, 'cool')
+		})
+	}
+
 	test('a target change from HomeKit rewrites Climate React at once, without waiting for a refresh', async () => {
 		const ac = autoAc({}, {
 			on: false,
@@ -369,10 +373,10 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 			room: 20
 		})
 
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await ac.refresh()
-		ac.auto.setTarget(23)
+		setRange(ac.auto, 22, 24)
 		await ac.auto.stepNow()
 		await settle()
 
@@ -390,7 +394,7 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 			room: 20
 		})
 
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await ac.refresh()
 		assert.equal(ac.sensibo.on, true)
@@ -443,7 +447,7 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 			room: 20
 		})
 
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await ac.refresh()
 		// heating up to past the stop line, where the plugin sends off
@@ -484,7 +488,7 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 			room: 20
 		})
 
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		ac.platform.offlinePods = new Map([['pod1', 'reading 20 min old']])
 
@@ -501,7 +505,7 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 		assert.equal(ac.acSends().at(-1).on, true)
 	})
 
-	test('restart from alpha.17 stored state: HEAT and COOL arm that direction, none is undecided', () => {
+	test('restart from alpha.17 stored state: Climate React starts on the stored side', () => {
 		const heat = autoAc({}, {
 			on: false,
 			mode: 'heat',
@@ -533,13 +537,9 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 			target: 25
 		})
 
-		assert.equal(heat.auto.memory.phase, 'ARMED')
 		assert.equal(heat.auto.memory.direction, 'HEAT')
-		assert.equal(cool.auto.memory.phase, 'ARMED')
 		assert.equal(cool.auto.memory.direction, 'COOL')
-		// the stored mode is remembered as run just over 12 hours ago (rev 17 item 66)
-		assert.equal(cool.auto.memory.lastRan.COOL, NOW - 12 * 60 * MINUTE - MINUTE)
-		assert.equal(none.auto.memory.phase, 'UNDECIDED')
+		assert.deepEqual([cool.auto.state.heatTo, cool.auto.state.coolTo], [25, 26])
 		assert.equal(none.auto.memory.direction, null)
 	})
 
@@ -557,14 +557,13 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 			room: 20
 		})
 
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await ac.refresh()
 		await run(ac, 3, 0)
 
 		const stored = saved.state.autoClimateReact.pod1
 
-		assert.equal(stored.memory.phase, 'ARMED')
 		assert.equal(stored.direction, 'HEAT')
 		assert.equal(stored.lastMode, 'HEAT')
 		assert.equal(stored.reportedBefore.on, true)
@@ -576,47 +575,8 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 			room: 20
 		}, stored)
 
-		assert.equal(restarted.auto.memory.phase, 'ARMED')
 		assert.equal(restarted.auto.memory.direction, 'HEAT')
 		assert.equal(restarted.auto.state.reportedBefore.changedAt, stored.reportedBefore.changedAt)
-	})
-
-	test('what is saved leaves out the estimates that no longer count; the live memory keeps them', async () => {
-		const ac = autoAc({}, {
-			on: false,
-			mode: 'cool',
-			room: 20
-		})
-		/**
-		 * @param   {number}  time
-		 * @returns {Object}
-		 */
-		const estimate = time => {
-			return {
-				base: 22,
-				sigma: 0.3,
-				statVariance: 0.09,
-				tauTerm: 0,
-				slope: 0,
-				time,
-				paused: 0,
-				source: 'level',
-				segmentStart: time
-			}
-		}
-
-		ac.auto.setTarget(25)
-		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
-		ac.auto.memory.estimates = [estimate(Date.now() - 5 * 60 * MINUTE), estimate(Date.now() - 30 * MINUTE)]
-		await ac.refresh()
-
-		assert.deepEqual(ac.auto.memory.estimates.map(kept => {
-			return kept.time
-		}), [NOW - 5 * 60 * MINUTE, NOW - 30 * MINUTE])
-		assert.deepEqual(ac.platform.cachedState.autoClimateReact.pod1.memory.estimates.map(kept => {
-			return kept.time
-		}), [NOW - 30 * MINUTE])
-		assert.equal(ac.platform.cachedState.autoClimateReact.pod1.memory.phase, ac.auto.memory.phase)
 	})
 
 	test('manual COOL: the smartMode write goes through the pod\'s queue', async () => {
@@ -643,7 +603,7 @@ describe('AUTO wiring: the policy drives the AC through the queue', () => {
 			room: 20
 		})
 
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await ac.refresh()
 
@@ -673,7 +633,7 @@ describe('AUTO wiring: fan and swing changes in AUTO', () => {
 				room: 20
 			})
 
-			ac.auto.setTarget(25)
+			setRange(ac.auto, 24, 26)
 			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 			await ac.refresh()
 			mock.timers.tick(1.5 * MINUTE)
@@ -698,7 +658,7 @@ describe('AUTO wiring: fan and swing changes in AUTO', () => {
 			room: 20
 		})
 
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await ac.refresh()
 		mock.timers.tick(1.5 * MINUTE)
@@ -721,7 +681,7 @@ describe('AUTO wiring: fan and swing changes in AUTO', () => {
 
 describe('AUTO wiring: leaving AUTO for COOL', () => {
 	for (const refreshed of [false, true]) {
-		test(`COOL after AUTO starts from the AUTO target${refreshed ? ', also after a refresh reported the old one' : ''}`, async () => {
+		test(`COOL after AUTO starts from AUTO's cool-to${refreshed ? ', also after a refresh reported the old one' : ''}`, async () => {
 			const ac = autoAc({}, {
 				on: false,
 				mode: 'cool',
@@ -729,13 +689,13 @@ describe('AUTO wiring: leaving AUTO for COOL', () => {
 			})
 
 			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
-			ac.auto.setTarget(22)
+			setRange(ac.auto, 21, 23)
 
 			if (refreshed) {
 				await ac.refresh()
 				assert.equal(ac.sensibo.targetTemperature, 24)
 				assert.ok(ac.acSends().every(acState => {
-					return acState.targetTemperature !== 22
+					return acState.targetTemperature !== 23
 				}), JSON.stringify(ac.acSends()))
 			}
 
@@ -745,11 +705,11 @@ describe('AUTO wiring: leaving AUTO for COOL', () => {
 
 			const climateReact = ac.climateReactSends().at(-1)
 
-			assert.equal(ac.acSends().at(-1).targetTemperature, 22)
+			assert.equal(ac.acSends().at(-1).targetTemperature, 23)
 			assert.equal(ac.acSends().at(-1).mode, 'cool')
-			assert.equal(climateReact.highTemperatureState.targetTemperature, 22)
-			assert.equal(climateReact.lowTemperatureThreshold, 21)
-			assert.equal(climateReact.highTemperatureThreshold, 23)
+			assert.equal(climateReact.highTemperatureState.targetTemperature, 23)
+			assert.equal(climateReact.lowTemperatureThreshold, 22)
+			assert.equal(climateReact.highTemperatureThreshold, 24)
 		})
 	}
 })
@@ -799,7 +759,7 @@ describe('AUTO wiring: never the AC\'s own auto in AUTO', () => {
 		})
 
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await run(ac, 6, 0)
 		ac.sensibo.room = 26.3
 		await run(ac, 3, 0)
@@ -859,7 +819,7 @@ describe('AUTO wiring: never the AC\'s own auto in AUTO', () => {
 			room: 20
 		})
 
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await ac.refresh()
 
@@ -897,28 +857,6 @@ describe('AUTO wiring: never the AC\'s own auto in AUTO', () => {
 })
 
 describe('AUTO wiring: what Sensibo answers', () => {
-	for (const [name, refused] of [['a 400', 'badRequest'], ['a 200 whose status is not success', 'failure']]) {
-		test(`a stop-only Climate React Sensibo answers with ${name} is disabled at the next step, not after 6 minutes`, async () => {
-			const ac = await stopOnlyAc(smartMode => {
-				if (!smartMode.lowTemperatureState) {
-					throw rejections[refused]
-				}
-			})
-
-			await run(ac, 3, 0)
-
-			const writes = ac.climateReactSends()
-			const stopOnly = writes.findIndex(isStopOnly)
-
-			assert.ok(stopOnly >= 0, JSON.stringify(writes))
-			assert.equal(writes.slice(stopOnly + 1).filter(smartMode => {
-				return !smartMode.enabled
-			}).length, 1, JSON.stringify(writes))
-			assert.equal(ac.sensibo.smartMode.enabled, false)
-			assert.equal(ac.auto.memory.stopOnlyRejected, true)
-		})
-	}
-
 	test('a Climate React write Sensibo accepts but does not store is sent again every 3 minutes, not every refresh', async () => {
 		const ac = autoAc({}, {
 			on: false,
@@ -929,7 +867,7 @@ describe('AUTO wiring: what Sensibo answers', () => {
 		ac.platform.sensiboApi.setDeviceClimateReactState = async (id, smartMode) => {
 			ac.calls.push(['setDeviceClimateReactState', id, smartMode])
 		}
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await ac.refresh()
 		await run(ac, 12, 0)
@@ -957,7 +895,7 @@ describe('AUTO wiring: what Sensibo answers', () => {
 					throw rejections[failure]
 				}
 			}
-			ac.auto.setTarget(25)
+			setRange(ac.auto, 24, 26)
 			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 			await ac.refresh()
 			await run(ac, 60, 0)
@@ -968,42 +906,10 @@ describe('AUTO wiring: what Sensibo answers', () => {
 			assert.deepEqual(sentAt, [0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 42, 57])
 		})
 	}
-
-	test('a stop-only Climate React Sensibo accepts but does not store is replaced by a disable after 6 minutes', async () => {
-		const ac = await stopOnlyAc(smartMode => {
-			return !isStopOnly(smartMode)
-		})
-
-		await run(ac, 4.5, 0)
-		assert.equal(ac.auto.memory.stopOnly.matched, false)
-		assert.ok(ac.climateReactSends().every(smartMode => {
-			return smartMode.enabled
-		}))
-
-		await run(ac, 3, 0)
-		assert.equal(ac.climateReactSends().at(-1).enabled, false)
-		assert.equal(ac.sensibo.smartMode.enabled, false)
-	})
-
-	test('a stop-only Climate React that hit a 429 is not taken as Sensibo refusing it', async () => {
-		const ac = await stopOnlyAc(smartMode => {
-			if (!smartMode.lowTemperatureState) {
-				throw rejections.tooMany
-			}
-		})
-
-		await run(ac, 3, 0)
-
-		assert.ok(ac.climateReactSends().some(isStopOnly))
-		assert.ok(ac.climateReactSends().every(smartMode => {
-			return smartMode.enabled
-		}))
-		assert.equal(ac.auto.memory.stopOnlyRejected, false)
-	})
 })
 
 describe('AUTO wiring: the temperature Climate React starts the AC at', () => {
-	for (const [name, brokenThermostat, sent] of [['the brokenThermostat extreme', true, 30], ['the AUTO target', false, 25]]) {
+	for (const [name, brokenThermostat, sent] of [['the brokenThermostat extreme', true, 30], ['HEAT\'s stop line, the top of the range', false, 26]]) {
 		test(`a setup with the right thresholds but another start temperature is rewritten to ${name}, once`, async () => {
 			const ac = autoAc({ brokenThermostat }, {
 				on: false,
@@ -1029,7 +935,7 @@ describe('AUTO wiring: the temperature Climate React starts the AC at', () => {
 				}
 			})
 
-			ac.auto.setTarget(25)
+			setRange(ac.auto, 24, 26)
 			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 			await ac.refresh()
 			await run(ac, 9, 0)
@@ -1057,7 +963,7 @@ describe('AUTO wiring: guards around the user\'s commands', () => {
 			room: 20
 		})
 
-		ac.auto.setTarget(25)
+		setRange(ac.auto, 24, 26)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await ac.refresh()
 		assert.equal(ac.sensibo.on, true)
@@ -1358,7 +1264,7 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 			room: 24
 		})
 
-		ac.auto.setTarget(24)
+		setRange(ac.auto, 23, 25)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await connected(ac, 6, true)
 
@@ -1395,59 +1301,29 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 		assert.equal(ac.acSends().at(-1).mode, 'heat')
 	})
 
-	test('after the window AUTO decides from fresh readings only, and keeps what it learned', async () => {
+	test('after the window AUTO decides from fresh readings only, and keeps when each mode ran', async () => {
 		const ac = autoAc({}, {
 			on: false,
 			mode: 'heat',
 			room: 24
 		})
-		const tauFits = [{
-			tau: 1.5,
-			width: 0.3,
-			time: NOW - 24 * 60 * MINUTE,
-			since: NOW - 30 * 60 * MINUTE
-		}]
 
-		ac.auto.setTarget(24)
+		setRange(ac.auto, 23, 25)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await connected(ac, 6, true)
-		ac.auto.memory.tauFits = structuredClone(tauFits)
-		// what AUTO estimated before the outage: the room settles at the target
-		ac.auto.memory.estimates = [{
-			base: 24,
-			sigma: 0.3,
-			statVariance: 0.09,
-			tauTerm: 0,
-			slope: 0,
-			time: Date.now(),
-			paused: 0,
-			source: 'level',
-			segmentStart: Date.now() - 30 * MINUTE
-		}]
+
+		const lastRan = { ...ac.auto.memory.lastRan }
 
 		await connected(ac, 80, false)
 		ac.sensibo.room = 22
-
-		const settled = Date.now() + 1.5 * MINUTE + 60 * MINUTE
-
 		await connected(ac, 61.5, true)
 
 		const memory = ac.auto.state.memory
 
-		assert.deepEqual(memory.estimates.filter(estimate => {
-			return estimate.time < settled
-		}), [])
 		assert.deepEqual(memory.readings.map(reading => {
 			return reading.value
 		}), [22])
-		// the off stretch the first step after the window opened holds only that step's reading
-		assert.deepEqual(memory.offStretch.means, [])
-		assert.deepEqual(memory.offStretch.bucket, {
-			start: Date.now(),
-			sum: 22,
-			count: 1
-		})
-		assert.deepEqual(memory.tauFits, tauFits)
+		assert.deepEqual(memory.lastRan, lastRan)
 	})
 
 	test('reset happens once per window', async () => {
@@ -1467,7 +1343,7 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 			room: 24
 		})
 
-		ac.auto.setTarget(24)
+		setRange(ac.auto, 23, 25)
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await connected(ac, 6, true)
 		await connected(ac, 80, false)
@@ -1493,7 +1369,6 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 		const memory = ac.auto.memory
 
 		assert.equal(ac.auto.reported.changedAt, stopped)
-		assert.equal(memory.unseenRunEnd, stopped)
 		assert.equal(memory.offSince, stopped)
 		assert.equal(memory.lastRunEnd.HEAT, stopped)
 	})

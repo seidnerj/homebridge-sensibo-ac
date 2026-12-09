@@ -140,12 +140,17 @@ class SensiboACPlatform {
 		})
 
 		this.climateReactAsAuto = config['climateReactAsAuto'] ?? false
-		// AUTO shows a 2-degree window around its target instead of the target on both handles
-		this.climateReactAutoWindow = config['climateReactAutoWindow'] ?? false
+		// AUTO's range model: after a run, the opposite mode waits until the AC has been off this many minutes
+		this.autoModeSwitchDelay = config['autoModeSwitchDelay'] ?? 15
+
+		// Gone with the range model: the Home app's two handles are AUTO's range
+		if (config['climateReactAutoWindow'] !== undefined) {
+			this.log.info('climateReactAutoWindow is no longer used: AUTO\'s range is the two handles in the Home app')
+		}
 		// AUTO's force-sends for a missed IR command: off (a lost stop) is sent, start only logged, unless set otherwise; a
 		// value of the wrong shape throws, which stops the plugin before it touches any AC
 		this.armForces = parseArmForces(config['armForces'])
-		// AUTO's rule for ACs that share one outdoor unit: no arming from an estimate against another AC's direction
+		// AUTO's rule for ACs that share one outdoor unit: no start against another AC running the opposite mode
 		this.sharedOutdoorUnit = config['sharedOutdoorUnit'] ?? false
 
 		// Climate React as auto: the plugin owns Climate React, so it is always set up and never user-facing

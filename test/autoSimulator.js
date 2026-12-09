@@ -13,7 +13,9 @@ import {
 	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, opposite, persistedMemory, resumeAfterOutage, startAllowed,
 	step
 } from '../homekit/autoPolicy.js'
-import { climateReactThresholds } from '../homekit/climateReactThresholds.js'
+import {
+	climateReactThresholds, rangeThresholds
+} from '../homekit/climateReactThresholds.js'
 import { autoFanLevel } from '../sensibo/fanSwing.js'
 
 export const MINUTE = 60 * 1000
@@ -168,10 +170,11 @@ export function prng(seed) {
 /**
  * @typedef {Object} SimOptions
  * @property {number[]}  bases           one per pod, °C; pod 0 is the one most scenarios watch
- * @property {number}    target
+ * @property {number}    target     the bottom of AUTO's range (heat-to)
  * @property {null|number[]}  targets    one per pod, instead of `target` for all
+ * @property {number}    [rangeWidth]   cool-to is target + rangeWidth (default 2)
+ * @property {number}    [switchDelay]  autoModeSwitchDelay, minutes (default 15)
  * @property {boolean}   usesFahrenheit
- * @property {boolean}   shortTermRun
  * @property {boolean}   sharedOutdoorUnit  settings.sharedOutdoorUnit
  * @property {number}    seed
  * @property {number}    hours
@@ -226,8 +229,6 @@ export function prng(seed) {
  *   setting, and the level the user left the AC at (what "manual" keeps, and what HomeKit's own commands carry). The
  *   fan level scales the AC's power (FAN_POWER); AUTO's choice comes from fanSwing.js's autoFanLevel
  * @property {number}    [overshoot]  settings.thresholds.overshoot (default 1, as shipped)
- * @property {null|number}  [learnedTau]  every room starts with its time constant learned at this many hours (three
- *   agreeing fits from earlier days, rev 20 item 86); the room's true one is about effectiveTau(wallHours)
  */
 
 /**
@@ -255,24 +256,6 @@ export function effectiveTau(wallHours) {
 }
 
 /**
- * Three agreeing time constant fits at `tau` hours from the days before START, or none
- * @param {null|number} tau
- * @returns {Object[]}
- */
-function learnedFits(tau) {
-	return tau === null
-		? []
-		: [3, 2, 1].map(days => {
-				return {
-					tau,
-					width: 0.3,
-					time: START - days * 24 * HOUR + 6 * HOUR,
-					since: START - days * 24 * HOUR
-				}
-			})
-}
-
-/**
  * @param {SimOptions} options
  * @returns {Object} the simulation's record
  */
@@ -285,14 +268,26 @@ export function simulate(options) {
 	const settings = {
 		thresholds: {
 			usesFahrenheit: options.usesFahrenheit,
+			// Manual COOL/HEAT's
 			overshoot: options.overshoot ?? 1,
-			// The plugin's default is 1; most scenarios run 0 (rev 18 item 75 runs both)
 			restartDrift: options.restartDrift ?? 0,
 			offset: 0
 		},
-		shortTermRun: options.shortTermRun,
+		switchDelay: (options.switchDelay ?? 15) * MINUTE,
 		sharedOutdoorUnit: options.sharedOutdoorUnit,
 		armForces: options.armForces
+	}
+	const width = options.rangeWidth ?? 2
+	/**
+	 * A pod's AUTO range: its target is the bottom
+	 * @param {Object} pod
+	 * @returns {{low: number, high: number}}
+	 */
+	const rangeOf = pod => {
+		return {
+			low: pod.target,
+			high: pod.target + width
+		}
 	}
 	const pods = options.bases.map((base, index) => {
 		const temperature = options.startTemperatures?.[index] ?? base
@@ -309,10 +304,7 @@ export function simulate(options) {
 			manualMode: null,
 			pendingUserTransition: true,
 			// Rev 17 item 70: optionally from a stored state.direction and state.lastMode with no memory
-			memory: {
-				...migrateMemory(null, options.legacy?.direction ?? null, options.legacy?.lastMode ?? null, START),
-				tauFits: learnedFits(options.learnedTau ?? null)
-			},
+			memory: migrateMemory(null, options.legacy?.direction ?? null, options.legacy?.lastMode ?? null, START),
 			// state.lastMode, written on every 'lastMode' event (rev 17 item 66b)
 			lastMode: options.legacy?.lastMode ?? null,
 			// Sensibo rejected a stop-only write since the last step (rev 17 item 69)
@@ -356,8 +348,10 @@ export function simulate(options) {
 			wouldForces: [],
 			restarts: [],
 			repeats: [],
-			// Policy events by type ('group', 'memory', 'warning', ...)
-			eventCounts: {}
+			// Policy events by type ('group', 'wait', 'side', ...)
+			eventCounts: {},
+			// The reading the latest step saw
+			stepRoom: null
 		}
 	})
 	// Air exchanged between neighboring rooms, per hour: pair i is pods i and i + 1
@@ -476,7 +470,11 @@ export function simulate(options) {
 				time: now,
 				mode: newMode,
 				source,
-				fanLevel: newFan
+				fanLevel: newFan,
+				// The reading the start acted on: Climate React's crossing, or the plugin's step
+				room: source === 'climateReact' ? pod.readings[pod.readings.length - 1]?.value : pod.stepRoom,
+				range: rangeOf(pod),
+				auto: pod.active && pod.auto
 			})
 			pod.runStart = now
 		}
@@ -733,9 +731,10 @@ export function simulate(options) {
 				}
 			} else if (action.action === 'manual') {
 				// As shipped: the AC on in the mode, Climate React pinned to it at the pod's target; either can fail
+				// HEAT starts from heat-to, COOL from cool-to (AutoClimateReact.selectManual)
 				const {
 					low, high
-				} = climateReactThresholds(action.value, pod.target, settings.thresholds)
+				} = climateReactThresholds(action.value, action.value === 'HEAT' ? rangeOf(pod).low : rangeOf(pod).high, settings.thresholds)
 
 				pod.auto = false
 				pod.manualMode = action.value
@@ -918,40 +917,41 @@ export function simulate(options) {
 			pod.userTransitions.push(now)
 		}
 
-		const observation = {
-			active: pod.active,
-			auto: pod.auto,
-			manualMode: pod.manualMode,
-			target: pod.target,
-			room: reading.value,
-			readingTime: reading.time,
-			userTransition,
-			// The Reported typedef: the setup Sensibo holds, with its real thresholds
-			reported: {
-				on: pod.sensibo.on,
-				mode: pod.sensibo.mode,
-				climateReact: pod.sensibo.climateReact,
-				climateReactEnabled: !!pod.sensibo.climateReact?.enabled,
-				changedAt: pod.sensibo.changedAt ?? null
-			},
-			// Pods refresh 15 s apart in one 90 s cycle: the others' latest step counts as earlier in this pass
-			otherPods: pods.filter(other => {
-				return other !== pod
-			}).map(other => {
-				return {
-					on: other.sensibo.on,
-					mode: other.sensibo.mode,
-					climateReact: other.sensibo.climateReact,
-					armed: other.active && other.auto && other.memory.phase === 'ARMED' ? other.memory.direction : null
-				}
-			}),
-			stopOnlyRejected: pod.stopOnlyRejected
+		pod.stepRoom = reading.value
+		const observe = () => {
+			return {
+				active: pod.active,
+				auto: pod.auto,
+				manualMode: pod.manualMode,
+				range: rangeOf(pod),
+				room: reading.value,
+				readingTime: reading.time,
+				userTransition,
+				// The Reported typedef: the setup Sensibo holds, with its real thresholds
+				reported: {
+					on: pod.sensibo.on,
+					mode: pod.sensibo.mode,
+					climateReact: pod.sensibo.climateReact,
+					climateReactEnabled: !!pod.sensibo.climateReact?.enabled,
+					changedAt: pod.sensibo.changedAt ?? null
+				},
+				// Pods refresh 15 s apart in one 90 s cycle: the others' latest step counts as earlier in this pass
+				otherPods: pods.filter(other => {
+					return other !== pod
+				}).map(other => {
+					return {
+						on: other.sensibo.on,
+						mode: other.sensibo.mode,
+						climateReact: other.sensibo.climateReact,
+						armed: other.active && other.auto ? other.memory.direction : null
+					}
+				})
+			}
 		}
-
-		pod.stopOnlyRejected = false
+		let observation = observe()
 		const before = legacyDirection(pod.memory)
 		const runningBefore = pod.memory.acRun?.mode ?? null
-		const result = step(pod.memory, observation, settings, now)
+		let result = step(pod.memory, observation, settings, now)
 
 		pod.memory = result.memory
 
@@ -971,7 +971,7 @@ export function simulate(options) {
 				pod.lastMode = event.to
 			}
 
-			if (event.type === 'phase') {
+			if (event.type === 'side') {
 				pod.phases.push({
 					time: now,
 					...event
@@ -986,9 +986,9 @@ export function simulate(options) {
 			}
 		}
 
-		// Saved at least every 15 minutes, and on every phase change or AC start or stop
+		// Saved at least every 15 minutes, and on every side change or AC start or stop
 		const changed = result.events.some(event => {
-			return event.type === 'phase'
+			return event.type === 'side'
 		}) || (pod.memory.acRun?.mode ?? null) !== runningBefore
 
 		if (!pod.saved || changed || now - pod.saved.time >= SAVE) {
@@ -1006,7 +1006,6 @@ export function simulate(options) {
 			room: reading.value,
 			wanted: result.wanted,
 			userTransition,
-			phase: pod.memory.phase,
 			direction: pod.memory.direction
 		})
 		const sentBefore = pod.sends.length
@@ -1014,7 +1013,7 @@ export function simulate(options) {
 
 		// endFanSwingRuns: a mode AUTO no longer runs in chooses its fan again next time
 		if (auto) {
-			const live = [pod.memory.direction, pod.memory.run?.direction]
+			const live = [pod.memory.direction]
 
 			for (const mode of Object.keys(pod.fanChoice)) {
 				if (!live.includes(mode)) {
@@ -1030,32 +1029,51 @@ export function simulate(options) {
 			}
 
 			if (!(mode in pod.fanChoice)) {
-				pod.fanChoice[mode] = autoFanLevel(options.fan.autoFanSpeed, FAN_LEVELS, reading.value, pod.target)
+				pod.fanChoice[mode] = autoFanLevel(options.fan.autoFanSpeed, FAN_LEVELS, reading.value, mode === 'HEAT' ? rangeOf(pod).low : rangeOf(pod).high)
 			}
 
 			return pod.fanChoice[mode]
 		}
 
 		send(pod, result.wanted, now, fanFor)
+
+		// AutoClimateReact.onRefresh: a write that landed is assumed in Sensibo's report and the policy steps once more
+		if (pod.sends.slice(sentBefore).some(sent => {
+			return sent.ok
+		})) {
+			observation = {
+				...observe(),
+				userTransition: false
+			}
+			result = step(pod.memory, observation, settings, now)
+			pod.memory = result.memory
+			send(pod, result.wanted, now, fanFor)
+		}
+
 		pod.lastWanted = result.wanted
 		repeat(pod, result.wanted, pod.sends.slice(sentBefore), now)
 
-		// With no gap or cooldown, ARMED asks to start within one refresh once past start (and once Sensibo reports the
-		// wanted Climate React: rev 13 item 35, rev 15 item 48). Rev 15 item 53e: another pod working the other way excuses
-		// a late start only with sharedOutdoorUnit on.
-		const d = pod.memory.direction
+		// The range model asks to start within one refresh once the room is past a line: unless the wait runs, Sensibo
+		// changed the AC after the reading, another pod runs the other way (sharedOutdoorUnit), or Climate React for that
+		// side has not landed (a failed write)
+		const lines = rangeThresholds('HEAT', rangeOf(pod), settings.thresholds)
+		const past = reading.value < lines.low - 1e-9 ? 'HEAT' : reading.value > lines.high + 1e-9 ? 'COOL' : null
 
-		if (pod.memory.phase === 'ARMED' && pod.active && pod.auto) {
-			const { start } = climateReactThresholds(d, pod.target, settings.thresholds)
-			const pastStart = d === 'COOL' ? reading.value > start : reading.value < start
-			// Sensibo changing the AC after the reading holds every start and stop until a newer reading
+		if (past && pod.active && pod.auto && !(pod.sensibo.on && pod.sensibo.mode === past)) {
 			const behind = observation.reported.changedAt !== null && observation.reported.changedAt > reading.time
-			const setUp = climateReactMatches(observation.reported.climateReact, result.wanted.climateReact, settings.thresholds.usesFahrenheit)
 			const outdoorBusy = settings.sharedOutdoorUnit && observation.otherPods.some(other => {
-				return other.on && other.mode === opposite(d)
+				return other.on && other.mode === opposite(past)
 			})
+			const setUp = !pod.sensibo.climateReact?.enabled || climateReactMatches(pod.sensibo.climateReact, {
+				enabled: true,
+				direction: past,
+				stopOnly: false,
+				low: lines.low,
+				high: lines.high
+			}, settings.thresholds.usesFahrenheit)
+			const allowed = startAllowed(pod.memory, past, observation.reported, settings.switchDelay, now)
 
-			if (pastStart && !behind && setUp && !outdoorBusy && startAllowed(pod.memory, d, observation.reported, now) && !result.wanted.ac?.on) {
+			if (!behind && !outdoorBusy && setUp && allowed && !(result.wanted.ac?.on && result.wanted.ac.mode === past)) {
 				pod.lateStarts.push({
 					time: now,
 					room: reading.value
@@ -1186,33 +1204,38 @@ export function simulate(options) {
 		pods,
 		missed,
 		actions,
-		settings
+		settings,
+		options
 	}
 }
 
 /**
- * Starts in one mode within an hour of a run in the other ending (15 minutes after a run against the armed direction
- * shorter than 10 minutes, rev 14 item 44 and rev 15 item 52), unless a user transition came after that run started
- * (its license) or the run never moved the room 0.3 °C its way (a starved pod opens no gap). A run too short to have a
- * reading is judged by its length, not skipped (rev 15 item 53e).
+ * Starts in one mode while AUTO is on within switchDelay of a run in the other ending (rule 4: the user's own changes
+ * do not skip it)
  * @param {Object} pod
  * @param {string[]} sources  which starts count: 'plugin', 'climateReact'
+ * @param {number} switchDelay  milliseconds
  * @returns {Object[]}
  */
-export function gapViolations(pod, sources) {
+export function gapViolations(pod, sources, switchDelay) {
 	return pod.starts.filter(start => {
-		return sources.includes(start.source)
-	}).filter(start => {
-		return pod.ends.some(end => {
-			const short = end.time - end.since < 10 * MINUTE && end.armed !== null && end.mode === opposite(end.armed)
-			const gap = short ? 15 * MINUTE : HOUR
-
-			return end.mode === opposite(start.mode) && end.time <= start.time && start.time - end.time < gap
-				&& (end.readings === 0 || end.progress >= 0.3 - 1e-9)
-				&& !pod.userTransitions.some(time => {
-					return time >= end.since && time <= start.time
-				})
+		return start.auto && sources.includes(start.source) && pod.ends.some(end => {
+			return end.mode === opposite(start.mode) && end.time <= start.time && start.time - end.time < switchDelay
 		})
+	})
+}
+
+/**
+ * Starts while AUTO is on with the room not past that mode's line (rules 1-3): HEAT at or above the bottom, COOL at or
+ * below the top
+ * @param {Object} pod
+ * @param {string[]} sources
+ * @returns {Object[]}
+ */
+export function startsInsideRange(pod, sources) {
+	return pod.starts.filter(start => {
+		return start.auto && sources.includes(start.source) && Number.isFinite(start.room)
+			&& (start.mode === 'HEAT' ? start.room >= start.range.low - 1e-9 : start.room <= start.range.high + 1e-9)
 	})
 }
 
@@ -1278,23 +1301,4 @@ export function settledAfter(pod, from, end, direction) {
 	const last = flips[flips.length - 1]
 
 	return last.to === direction ? last.time - end : Infinity
-}
-
-/**
- * The phase and direction a pod was in at `time`
- * @param {Object} pod
- * @param {number} time
- * @returns {null|{phase: string, direction: null|string}}
- */
-export function stateAt(pod, time) {
-	const entry = pod.wantedLog.filter(logged => {
-		return logged.time <= time
-	}).pop()
-
-	return entry
-		? {
-				phase: entry.phase,
-				direction: entry.direction
-			}
-		: null
 }
