@@ -265,6 +265,367 @@ test('step does not modify the memory it is given', () => {
 	assert.deepEqual(memory, copy)
 })
 
+/**
+ * Freeze value and everything it holds: in an ES module (strict mode), any write into it then throws
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
+function deepFreeze(value) {
+	if (value && typeof value === 'object') {
+		Object.freeze(value)
+
+		for (const child of Object.values(value)) {
+			deepFreeze(child)
+		}
+	}
+
+	return value
+}
+
+/**
+ * Step through `script` twice: once from deep-frozen memory (every memory step returns is frozen before the next step,
+ * so a write into anything the caller handed in throws), once the way step copied its memory before (a deep clone of
+ * every input); both must return the same memory, wanted and events at every step. A script entry with `resume` calls
+ * resumeAfterOutage first.
+ * @param {import('../homekit/autoPolicy.js').Memory} memory
+ * @param {{time: number, observation: Object, resume?: boolean}[]} script
+ * @param {import('../homekit/autoPolicy.js').Settings} stepSettings
+ * @returns {{memory: import('../homekit/autoPolicy.js').Memory, events: Object[]}}  the last memory, and every event
+ */
+function frozenRun(memory, script, stepSettings) {
+	let frozen = deepFreeze(structuredClone(memory))
+	let reference = structuredClone(memory)
+	const events = []
+
+	for (const {
+		time, observation: seen, resume
+	} of script) {
+		if (resume) {
+			frozen = deepFreeze(resumeAfterOutage(frozen, time))
+			reference = resumeAfterOutage(structuredClone(reference), time)
+		}
+
+		const result = step(frozen, seen, stepSettings, time)
+		const expected = step(structuredClone(reference), seen, stepSettings, time)
+
+		assert.deepEqual(result, expected)
+		frozen = deepFreeze(result.memory)
+		reference = expected.memory
+		events.push(...result.events)
+	}
+
+	return {
+		memory: frozen,
+		events
+	}
+}
+
+test('step and resumeAfterOutage never write into the memory they are given, in any phase', () => {
+	const stepSettings = {
+		...armed,
+		shortTermRun: true,
+		sharedOutdoorUnit: true
+	}
+	const heatSetup = armedSetup('HEAT', 25, false)
+	const means = [0, 1, 2, 3].map(index => {
+		return {
+			time: NOW - 4.5 * HOUR + index * 15 * MINUTE,
+			value: 22.6 - 0.1 * index
+		}
+	})
+	// Every field populated: mid-way through a HEAT run Climate React started, with an AC-off stretch and estimates
+	// from before it
+	const memory = memoryWith({
+		phase: 'ARMED',
+		direction: 'HEAT',
+		heldUntil: NOW - HOUR,
+		pending: {
+			decision: 'HEAT',
+			since: NOW - 20 * MINUTE,
+			last: NOW - READING,
+			stretch: NOW - 5 * HOUR,
+			stretches: 1
+		},
+		cooldownUntil: {
+			COOL: NOW + HOUR,
+			HEAT: NOW - HOUR
+		},
+		lastRunEnd: {
+			COOL: NOW - 6 * HOUR,
+			HEAT: NOW - 5 * HOUR
+		},
+		runGap: {
+			COOL: HOUR,
+			HEAT: 15 * MINUTE
+		},
+		lastRan: {
+			COOL: NOW - 6 * HOUR,
+			HEAT: NOW - READING
+		},
+		offStretch: {
+			since: NOW - 5 * HOUR,
+			bucket: {
+				start: NOW - 3.5 * HOUR,
+				sum: 44.4,
+				count: 2
+			},
+			low: 22.3,
+			high: 22.6,
+			highAtLow: 22.6,
+			lowAtHigh: 22.6,
+			preRunLevel: 22.8,
+			means,
+			tauMeans: means
+		},
+		waitSince: NOW - 3 * MINUTE,
+		waitWarnedAt: NOW - 2 * HOUR,
+		stopOnly: {
+			since: NOW - 30 * MINUTE,
+			matched: true
+		},
+		disableSince: NOW - 20 * MINUTE,
+		lastUserTransition: NOW - 8 * HOUR,
+		license: {
+			mode: 'HEAT',
+			since: NOW - 8 * HOUR
+		},
+		lastActive: true,
+		activeOffAt: NOW - 10 * HOUR,
+		lastStep: NOW - READING,
+		readings: Array.from({ length: 20 }, (_, index) => {
+			return {
+				time: NOW - (20 - index) * READING,
+				value: 21.8 + 0.03 * index,
+				on: true
+			}
+		}),
+		unseenRunEnd: NOW - 12 * HOUR,
+		resumedAt: NOW - 20 * HOUR,
+		segment: Array.from({ length: 10 }, (_, index) => {
+			return {
+				time: NOW - 4 * HOUR + index * READING,
+				value: 22.4 - 0.01 * index
+			}
+		}),
+		segmentStart: NOW - 4 * HOUR,
+		estimates: [estimate(22, 0.5, NOW - 4.5 * HOUR), estimate(22.2, 0.5, NOW - 4.25 * HOUR), estimate(22.1, 0.4, NOW - 4 * HOUR)].map(made => {
+			return {
+				...made,
+				paused: 20 * MINUTE
+			}
+		}),
+		tauFits: [1.5, 1.8, 2].map((tau, index) => {
+			return {
+				tau,
+				width: 0.3,
+				time: NOW - (30 - index) * HOUR,
+				since: NOW - (36 - index) * HOUR
+			}
+		}),
+		acRun: {
+			mode: 'HEAT',
+			started: NOW - 25 * MINUTE,
+			since: NOW - 25 * MINUTE,
+			startTemperature: 21.8,
+			low: 21.8,
+			high: 22.4,
+			nextCheck: NOW - MINUTE,
+			starvedSeen: false
+		},
+		lastStop: {
+			mode: 'HEAT',
+			time: NOW - 5 * HOUR,
+			temperature: 22.8
+		},
+		lastForcedOff: NOW - 5 * HOUR
+	})
+	/** @type {{time: number, observation: Object, resume?: boolean}[]} */
+	const script = []
+	/**
+	 * @param {number} time
+	 * @param {Object} overrides
+	 * @param {boolean} [resume]
+	 */
+	const at = (time, overrides, resume) => {
+		script.push({
+			time,
+			observation: observation(time, overrides),
+			resume
+		})
+	}
+
+	// The run goes on (missed start checked, a starved minute, a refresh gap restarting its timing), then Climate React
+	// stops it
+	for (let k = 0; k <= 12; k++) {
+		at(NOW + k * READING, {
+			room: 22.4 + 0.03 * k,
+			otherPods: k === 4
+				? [{
+						on: true,
+						mode: 'COOL',
+						climateReact: null,
+						armed: null
+					}]
+				: [],
+			reported: {
+				on: true,
+				mode: 'HEAT',
+				climateReact: heatSetup,
+				changedAt: NOW - 25 * MINUTE
+			}
+		})
+	}
+
+	at(NOW + 28 * MINUTE, {
+		room: 22.9,
+		reported: {
+			on: true,
+			mode: 'HEAT',
+			climateReact: heatSetup,
+			changedAt: NOW - 25 * MINUTE
+		}
+	})
+
+	// The AC off for hours: the stretch's means, estimates, a time constant fit, the user's Active off and back on with a
+	// new target, an outage, a reading spike
+	for (let time = NOW + 30 * MINUTE; time <= NOW + 4 * HOUR; time += READING) {
+		const hours = (time - NOW) / HOUR
+
+		at(time, {
+			room: time === NOW + 3.5 * HOUR ? 27.5 : 23 + Math.exp(-hours / 2),
+			active: time !== NOW + 2 * HOUR,
+			target: time > NOW + 2 * HOUR ? 26 : 25,
+			userTransition: time === NOW + 2 * HOUR + READING,
+			reported: {
+				on: false,
+				mode: 'HEAT',
+				climateReact: heatSetup,
+				changedAt: NOW + 29 * MINUTE
+			}
+		}, time === NOW + 3 * HOUR)
+	}
+
+	// HEAT again
+	for (let time = NOW + 4 * HOUR + READING; time <= NOW + 4.5 * HOUR; time += READING) {
+		at(time, {
+			room: 23.5,
+			target: 26,
+			reported: {
+				on: true,
+				mode: 'HEAT',
+				climateReact: armedSetup('HEAT', 26, false),
+				changedAt: NOW + 4 * HOUR
+			}
+		})
+	}
+
+	const {
+		memory: last, events
+	} = frozenRun(memory, script, stepSettings)
+
+	// The paths that write into memory ran: the run's end, the stretch's means, new estimates, a user transition
+	assert.equal(last.acRun?.mode, 'HEAT')
+	assert.ok(last.lastRunEnd.HEAT > NOW)
+	assert.ok(last.offStretch.means.length >= 2)
+	assert.ok(events.some(event => {
+		return event.type === 'estimate'
+	}))
+	assert.ok(last.lastUserTransition > NOW)
+	assert.ok(last.resumedAt === NOW + 3 * HOUR)
+
+	// A RUN lands, then aborts with a cooldown
+	const runSettings = {
+		...settings,
+		shortTermRun: true
+	}
+	const runSetup = held({
+		enabled: true,
+		direction: 'COOL',
+		stopOnly: true,
+		low: 25,
+		high: climateReactThresholds('COOL', 25, settings.thresholds).high
+	})
+	const { memory: ran } = frozenRun({
+		...memory,
+		phase: 'RUN',
+		run: {
+			direction: 'COOL',
+			start: NOW - 5 * MINUTE,
+			preSlope: 0,
+			landedAt: null,
+			acStart: null,
+			acStartTemperature: null,
+			resent: false
+		},
+		acRun: null,
+		readings: [],
+		pending: null
+	}, [{
+		time: NOW,
+		observation: observation(NOW, {
+			room: 27,
+			reported: {
+				on: true,
+				mode: 'COOL',
+				climateReact: runSetup
+			}
+		})
+	}, {
+		time: NOW + READING,
+		observation: observation(NOW + READING, {
+			room: 26.9,
+			otherPods: [{
+				on: true,
+				mode: 'HEAT',
+				climateReact: null,
+				armed: null
+			}],
+			reported: {
+				on: true,
+				mode: 'COOL',
+				climateReact: runSetup
+			}
+		})
+	}], runSettings)
+
+	assert.equal(ran.phase, 'HELD')
+	assert.ok(ran.cooldownUntil.COOL > NOW + READING)
+
+	// A stop-only Climate React Sensibo reports matching, inside the gap
+	const { memory: gapped } = frozenRun({
+		...memory,
+		phase: 'ARMED',
+		direction: 'COOL',
+		lastRunEnd: {
+			COOL: null,
+			HEAT: NOW - 10 * MINUTE
+		},
+		runGap: {
+			COOL: null,
+			HEAT: null
+		},
+		license: null,
+		stopOnly: {
+			since: NOW - 2 * MINUTE,
+			matched: false
+		},
+		acRun: null
+	}, [{
+		time: NOW,
+		observation: observation(NOW, {
+			room: 25,
+			reported: {
+				on: false,
+				mode: 'HEAT',
+				climateReact: armedSetup('COOL', 25, true)
+			}
+		})
+	}], settings)
+
+	assert.equal(gapped.stopOnly?.matched, true)
+})
+
 test('rule 1: not active closes an open RUN, records its end, and wants the AC and Climate React off', () => {
 	const memory = memoryWith({
 		phase: 'RUN',
@@ -4432,7 +4793,9 @@ test('resumeAfterOutage starts AUTO afresh, undecided, without reading-derived m
 		pending: memory.pending
 	}, memory)
 	assert.deepEqual(memory, before)
-	assert.notEqual(resumed.tauFits, memory.tauFits)
+	// What step writes into in place is copied (tauFits is shared: step only ever replaces it)
+	assert.notEqual(resumed.lastRan, memory.lastRan)
+	assert.notEqual(resumed.cooldownUntil, memory.cooldownUntil)
 })
 
 test('the room rule reads no drift for 30 minutes after resumeAfterOutage: a reconnected pod\'s readings climbing back do not arm COOL; where the room sits still counts', () => {

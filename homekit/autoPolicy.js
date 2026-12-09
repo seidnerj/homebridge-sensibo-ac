@@ -2688,6 +2688,48 @@ function readingValid(observation, now) {
 }
 
 /**
+ * A copy of memory that step can change in place without touching the original, much cheaper than a deep clone (which
+ * took about three quarters of a simulation's time). Every field step's helpers change in place is copied; the rest is
+ * shared, because step only ever replaces those fields (tauFits, lastStop, license, offStretch.means and tauMeans):
+ * - run: runRule sets landedAt, acStart, acStartTemperature and resent
+ * - pending: step moves since and last on, and counts stretch and stretches
+ * - cooldownUntil: closeRun; lastRunEnd and runGap: stampRunEnd; lastRan: track
+ * - offStretch: feedStretch sets low, high, highAtLow, lowAtHigh, means, tauMeans and bucket, and adds into bucket
+ * - stopOnly: wantedState sets matched
+ * - readings and segment: track pushes onto them
+ * - estimates, each one too: addEstimate pushes and sets paused on the older ones, track sets stale and paused
+ * - acRun: track restarts its timing (Object.assign) and sets low, high and starvedSeen; missedStartDue sets nextCheck
+ * @param   {Memory}  memory  not modified
+ * @returns {Memory}
+ */
+function cloneMemory(memory) {
+	const {
+		run, pending, offStretch, stopOnly, acRun
+	} = memory
+
+	return {
+		...memory,
+		run: run && { ...run },
+		pending: pending && { ...pending },
+		cooldownUntil: { ...memory.cooldownUntil },
+		lastRunEnd: { ...memory.lastRunEnd },
+		runGap: { ...memory.runGap },
+		lastRan: { ...memory.lastRan },
+		offStretch: offStretch && {
+			...offStretch,
+			bucket: offStretch.bucket && { ...offStretch.bucket }
+		},
+		stopOnly: stopOnly && { ...stopOnly },
+		readings: memory.readings.slice(),
+		segment: memory.segment.slice(),
+		estimates: memory.estimates.map(estimate => {
+			return { ...estimate }
+		}),
+		acRun: acRun && { ...acRun }
+	}
+}
+
+/**
  * The memory to resume with once a pod that was offline reads true again: AUTO starts afresh, UNDECIDED. Everything it
  * derived from the room's readings before or during the outage is dropped: the readings, the AC-off segment and
  * stretch, the base estimates, the decision being sustained, the phase those decided (with its HELD timer and open
@@ -2701,7 +2743,7 @@ function readingValid(observation, now) {
  */
 export function resumeAfterOutage(memory, now) {
 	return {
-		...structuredClone(memory),
+		...cloneMemory(memory),
 		resumedAt: now,
 		phase: 'UNDECIDED',
 		direction: null,
@@ -2727,7 +2769,7 @@ export function resumeAfterOutage(memory, now) {
  */
 export function step(memory, observation, settings, now) {
 	/** @type {Memory} */
-	const next = structuredClone(memory)
+	const next = cloneMemory(memory)
 	/** @type {PolicyEvent[]} */
 	const events = []
 	const ctx = context(observation, settings)
