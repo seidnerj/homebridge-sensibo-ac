@@ -36,9 +36,8 @@ documented in README.md and config.schema.json; this file covers how to work on 
   returns `{memory, wanted, events}`; no I/O, every timer an absolute epoch-millisecond timestamp. Below the range
   (heat-to, `observation.range.low`) it heats to the top, above it (cool-to) it cools to the bottom, inside it the AC
   is off; after a run the opposite mode waits `settings.switchDelay` (`autoModeSwitchDelay`), the mode that ran last
-  never does. Climate React holds one side (`memory.direction`): the mode that runs, else with the AC idle inside the
-  range the end the room is nearer (`SIDE_HYSTERESIS` past the middle; not a side whose mode is in the wait), else the
-  side held; the plugin itself starts the other side once the room is past its line, after switching Climate React.
+  never does. Climate React holds one side (`memory.direction`): the mode that runs or ran last; the plugin itself
+  starts the other side once the room is past its line, after switching Climate React.
   `settings.stopInsideRange` (`autoStopInsideRange`, off by default): a user transition or the controller's first step
   after a start (`observation.firstStep`) sets `memory.stopPending`, and the next usable step turns a HEAT or COOL run
   with the room inside the range off (`memory.stopRun`, held until Sensibo reports it stopped). Unit tests and the
