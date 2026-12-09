@@ -46,7 +46,8 @@ export function away(sim, pod, time) {
  * - a start asked for within one refresh of the room being past a line (pod online, wait over, outdoor unit free,
  *   Climate React for that side in place)
  * - no sends after the user's Active off, other than the latch repeating the user's own off
- * - with sharedOutdoorUnit, no plugin start against another pod running the other mode
+ * - with sharedOutdoorUnit, no plugin start against another pod running the other mode, and no Climate React start in
+ *   a mode the pod's last step already saw blocked that way (a setup it left able to start that mode)
  * - no plugin AC start in a mode other than COOL or HEAT, or on the auto fan
  * - nothing sent to a pod while it is offline or settling (other than the settle pause's own disable)
  * A (would-be) force-start with no start lost is checked apart (falseStartForces): the matrix finds some (see
@@ -69,6 +70,11 @@ export function assertRangeModel(sim, name) {
 					return start.opposed
 				})
 			: []
+		const climateReactOpposed = sim.settings.sharedOutdoorUnit
+			? pod.starts.filter(start => {
+					return start.auto && start.source === 'climateReact' && start.opposed && start.blockedSeen
+				})
+			: []
 		const badStarts = autoStarts.filter(start => {
 			return (start.mode !== 'COOL' && start.mode !== 'HEAT') || start.fanLevel === 'auto'
 		})
@@ -81,6 +87,7 @@ export function assertRangeModel(sim, name) {
 		assert.deepEqual(pod.lateStarts, [], `${label}: idle past a line ${minutes(pod.lateStarts)}`)
 		assert.deepEqual(sendsAfterActiveOff(pod), [], `${label}: sent after the user's Active off`)
 		assert.deepEqual(opposed, [], `${label}: started against another pod's opposite mode ${minutes(opposed)}`)
+		assert.deepEqual(climateReactOpposed, [], `${label}: Climate React started against another pod's opposite mode the plugin had seen ${minutes(climateReactOpposed)}`)
 		assert.deepEqual(badStarts, [], `${label}: started in a mode or fan AUTO never sends ${minutes(badStarts)}`)
 		assert.deepEqual(sentAway, [], `${label}: sent while offline or settling ${minutes(sentAway)}`)
 	}
@@ -139,6 +146,7 @@ export function quantile(values, q) {
  * @property {number}   starts      starts in AUTO, any source
  * @property {number}   onMinutes   AUTO minutes with the AC on (Sensibo's view: idle compressor included)
  * @property {number}   compressorIdleMinutes  of those, minutes the AC's own thermostat idled it (acThermostat)
+ * @property {number}   unservedMinutes  of those, minutes in a mode the shared outdoor unit was not serving
  * @property {number}   idleOutside AUTO minutes with the reading past a line (from the reading after the crossing one)
  *   and the AC not running that mode
  * @property {number}   idleInWait  of those, minutes within the wait after a run in the other mode
@@ -162,6 +170,7 @@ export function emptyCost() {
 		starts: 0,
 		onMinutes: 0,
 		compressorIdleMinutes: 0,
+		unservedMinutes: 0,
 		idleOutside: 0,
 		idleInWait: 0,
 		flips: 0,
@@ -240,6 +249,7 @@ export function addCost(cost, sim) {
 			if (reading.on) {
 				cost.onMinutes += READING_MINUTES
 				cost.compressorIdleMinutes += reading.compressorIdle ? READING_MINUTES : 0
+				cost.unservedMinutes += reading.unserved ? READING_MINUTES : 0
 			}
 
 			// Idle is judged on the reading, what the plugin and Climate React see, from the reading after the crossing one
@@ -288,5 +298,5 @@ export function costLine(cost) {
 		return (value / Math.max(cost.podDays, 1e-9)).toFixed(1)
 	}
 
-	return `per pod-day: starts ${perDay(cost.starts)}, AC on ${perDay(cost.onMinutes)} min (compressor idle ${perDay(cost.compressorIdleMinutes)}), idle outside the range ${perDay(cost.idleOutside)} min (in the wait ${perDay(cost.idleInWait)}), side flips ${perDay(cost.flips)}, Climate React writes ${perDay(cost.climateReactSends)}, AC writes ${perDay(cost.acSends)}; past a line p90 ${quantile(cost.peaks, 0.9).toFixed(2)} °C, max ${quantile(cost.peaks, 1).toFixed(2)} °C (${cost.peaks.length} stretches); opposite starts within 3 h ${cost.opposite3h}; runs not stopped at the far line ${cost.lateStops} refreshes; waits ${cost.waits}, outdoor unit holds ${cost.groups}`
+	return `per pod-day: starts ${perDay(cost.starts)}, AC on ${perDay(cost.onMinutes)} min (compressor idle ${perDay(cost.compressorIdleMinutes)}, outdoor unit serving the other mode ${perDay(cost.unservedMinutes)}), idle outside the range ${perDay(cost.idleOutside)} min (in the wait ${perDay(cost.idleInWait)}), side flips ${perDay(cost.flips)}, Climate React writes ${perDay(cost.climateReactSends)}, AC writes ${perDay(cost.acSends)}; past a line p90 ${quantile(cost.peaks, 0.9).toFixed(2)} °C, max ${quantile(cost.peaks, 1).toFixed(2)} °C (${cost.peaks.length} stretches); opposite starts within 3 h ${cost.opposite3h}; runs not stopped at the far line ${cost.lateStops} refreshes; waits ${cost.waits}, outdoor unit holds ${cost.groups}`
 }

@@ -321,6 +321,11 @@ export function simulate(options) {
 			lastMode: options.legacy?.lastMode ?? null,
 			// Sensibo rejected a stop-only write since the last step (rev 17 item 69)
 			stopOnlyRejected: false,
+			// The modes this pod's last step saw blocked by another pod (sharedOutdoorUnit) while wanting Climate React able
+			// to start them
+			blockedSeen: new Set(),
+			// An enabled Climate React write landed in this refresh (Sensibo acts on it, see climateReactOnWrite)
+			climateReactWritten: false,
 			saved: null,
 			sensibo: {
 				on: false,
@@ -493,7 +498,10 @@ export function simulate(options) {
 				// Another pod ran the opposite mode, as Sensibo reports it, when this one started
 				opposed: pods.some(other => {
 					return other !== pod && other.sensibo.on && other.sensibo.mode === opposite(newMode)
-				})
+				}),
+				// A Climate React start in a mode this pod's last step already saw blocked by another pod (sharedOutdoorUnit)
+				// while wanting a setup able to start it (a write that failed or a plugin outage is not the plugin's choice)
+				blockedSeen: source === 'climateReact' && pod.blockedSeen.has(newMode)
 			})
 			pod.runStart = now
 		}
@@ -572,6 +580,45 @@ export function simulate(options) {
 		return rate > 0 && failRandom() < rate
 	}
 	/**
+	 * The modes a step saw blocked by another pod running the opposite one (sharedOutdoorUnit) while it wanted a Climate
+	 * React setup able to start them
+	 * @param   {Object}  observation
+	 * @param   {Object}  wanted
+	 * @returns {Set<string>}
+	 */
+	const blockedModes = (observation, wanted) => {
+		const setup = wanted.climateReact
+
+		return new Set(!settings.sharedOutdoorUnit || !setup?.enabled || setup.stopOnly
+			? []
+			: observation.otherPods.filter(other => {
+					return other.on && other.mode === opposite(setup.direction)
+				}).map(() => {
+					return setup.direction
+				}))
+	}
+	/**
+	 * Climate React as Sensibo runs it when an enabled setup is written: the latest reading already past a threshold acts
+	 * at once (seen live on 9 Dec: a setup written with the room past its line started the AC the same second); applied
+	 * at the end of the refresh that wrote it
+	 * @param {Object} pod
+	 * @param {number} now
+	 */
+	const climateReactOnWrite = (pod, now) => {
+		const setup = pod.sensibo.climateReact
+		const value = pod.readings[pod.readings.length - 1]?.value
+
+		if (!setup?.enabled || value === undefined) {
+			return
+		}
+
+		const state = value < setup.low ? setup.lowState : value > setup.high ? setup.highState : null
+
+		if (state && (state.on !== pod.sensibo.on || (state.on && state.mode !== pod.sensibo.mode))) {
+			setAc(pod, state.on, state.mode, 'climateReact', now, state.fanLevel ?? null)
+		}
+	}
+	/**
 	 * Whether the sender sends this command now: a new wanted state at once, the same one again after 3 minutes
 	 * @param {Object} pod
 	 * @param {'ac'|'climateReact'} kind
@@ -633,6 +680,7 @@ export function simulate(options) {
 						...pod.sensibo,
 						climateReact: setup
 					}
+					pod.climateReactWritten = true
 				}
 			}
 		}
@@ -978,6 +1026,8 @@ export function simulate(options) {
 		const runningBefore = pod.memory.acRun?.mode ?? null
 		let result = step(pod.memory, observation, settings, now)
 
+		pod.blockedSeen = blockedModes(observation, result.wanted)
+
 		pod.memory = result.memory
 
 		const after = legacyDirection(pod.memory)
@@ -1072,12 +1122,25 @@ export function simulate(options) {
 				firstStep: false
 			}
 			result = step(pod.memory, observation, settings, now)
+			pod.blockedSeen = blockedModes(observation, result.wanted)
 			pod.memory = result.memory
 			send(pod, result.wanted, now, fanFor)
 		}
 
 		pod.lastWanted = result.wanted
 		repeat(pod, result.wanted, pod.sends.slice(sentBefore), now)
+
+		// Sensibo acts on an enabled Climate React write before the plugin's AC write that follows it lands: the plugin
+		// decided without that action (its report predates it), and its own AC write, when it sent one, comes last
+		if (pod.climateReactWritten) {
+			pod.climateReactWritten = false
+
+			if (!pod.sends.slice(sentBefore).some(sent => {
+				return sent.ok && !sent.what.startsWith('climateReact')
+			})) {
+				climateReactOnWrite(pod, now)
+			}
+		}
 
 		// The range model asks to start within one refresh once the room is past a line: unless the wait runs, Sensibo
 		// changed the AC after the reading, another pod runs the other way (sharedOutdoorUnit), or Climate React for that
@@ -1229,6 +1292,8 @@ export function simulate(options) {
 				on: pod.physical.on,
 				mode: pod.physical.mode,
 				compressorIdle: pod.compressorIdle,
+				// On in a mode the shared outdoor unit is not serving
+				unserved: pod.physical.on && (pod.physical.mode === 'HEAT' || pod.physical.mode === 'COOL') && pod.physical.mode !== outdoorMode,
 				fanLevel: pod.physical.fanLevel,
 				target: pod.target,
 				auto: pod.active && pod.auto

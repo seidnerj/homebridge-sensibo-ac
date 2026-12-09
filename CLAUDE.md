@@ -78,9 +78,11 @@ documented in README.md and config.schema.json; this file covers how to work on 
   off (the AC's own thermostat holds the stop line AUTO sends, its sensor `bias` °C warm; an assumption).
   `test/simulationChecks.js` holds the checks every simulation test shares: `assertRangeModel` (the design's
   pass/fail: no start inside the range, no opposite start within the wait, `lateStarts`, plus no sends after Active
-  off, no plugin start against the shared outdoor unit, no auto mode or fan, nothing sent while a pod is away),
+  off, no plugin start against the shared outdoor unit and no Climate React start in a mode the pod's last step saw blocked
+  and still wanted startable, no auto mode or fan, nothing sent while a pod is away),
   `falseStartForces`, and the per-run costs reported as diagnostics (`addCost`/`costLine`: starts, AC-on and idle
-  minutes outside the range, side flips, writes, how far past a line the room got, opposite starts within 3 h).
+  minutes outside the range, minutes the outdoor unit served the other mode, side flips, writes, how far past a line the
+  room got, opposite starts within 3 h).
   `test/settingsMatrix.js` runs ten settings (range width, wait, sharedOutdoorUnit, autoStopInsideRange, fan, force-off, force-start,
   repeats, brokenThermostat, Fahrenheit) over nine scenario families (abstract rooms, house winter/summer/mild, sun and
   neighbors, disturbances, user actions, API failures and restarts, pod outages), 3 seeds each: the full combination
@@ -112,7 +114,13 @@ documented in README.md and config.schema.json; this file covers how to work on 
 - Config resolution checks for `null`/`undefined` (`??`), never truthiness, so `0` is a valid value.
 - Repeated commands are scheduled up front at `k * delay`, not chained.
 - Opposite modes on ACs that share one outdoor unit can leave some idle. This is a documented limitation (README,
-  Known limitations); `sharedOutdoorUnit` only guards AUTO's own starts.
+  Known limitations); `sharedOutdoorUnit` guards AUTO's own starts and holds a blocked side's Climate React stop-only.
+- Sensibo acts on a Climate React write at once: written with the room already past a threshold, it applies that
+  side's state the same second (seen live 9 Dec). The simulator models it (`climateReactOnWrite`).
+- A Homebridge child bridge restarted by a SIGTERM to its process (log: `Got SIGTERM` then `Child bridge ended (code
+  143...)`, no `Child bridge restarting...`) comes back with the config the parent loaded at its own start; config.json
+  edits need a full restart or the UI's child-bridge restart. History's `start` record lists the config keys the
+  plugin saw change.
 - Fahrenheit ACs: a configured degree counts as 1.8 °C in Climate React thresholds. Long-standing, documented.
 
 ## Simulation rule (AUTO and anything that changes AC behavior)
