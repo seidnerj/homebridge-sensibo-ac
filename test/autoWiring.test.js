@@ -1533,3 +1533,96 @@ describe('AUTO wiring: autoStopInsideRange', () => {
 		assert.equal(ac.sensibo.on, false, JSON.stringify(ac.acSends()))
 	})
 })
+
+describe('AUTO wiring: a range written while the HeaterCooler is off', () => {
+	/**
+	 * AUTO on at 24-26 with a cold room (heating), then the user's Active off
+	 * @returns {Promise<Object>}
+	 */
+	async function offInAuto() {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'cool',
+			room: 21
+		})
+
+		setRange(ac.auto, 24, 26)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await ac.refresh()
+		assert.equal(ac.sensibo.on, true)
+		await homeKitSet(ac.ac, 'ACActive', 0)
+		await flushCommands()
+		await run(ac, 3, 0)
+		assert.equal(ac.sensibo.on, false)
+		assert.equal(ac.sensibo.smartMode.enabled, false)
+
+		return ac
+	}
+
+	for (const [characteristic, value, low, high] of [['HeatingThresholdTemperature', 22, 22, 26], ['CoolingThresholdTemperature', 28, 24, 28]]) {
+		test(`${characteristic} is stored, Climate React gets the new range disabled, and the AC and Active stay off`, async () => {
+			const ac = await offInAuto()
+			const acSends = ac.acSends().length
+
+			await homeKitSet(ac.ac, characteristic, value)
+			await settle()
+			await flushCommands()
+
+			assert.equal(ac.auto.state.active, false)
+			assert.equal(ac.ac.state.active, false)
+			assert.deepEqual([ac.auto.heatTo, ac.auto.coolTo], [low, high])
+			assert.equal(ac.acSends().length, acSends, JSON.stringify(ac.acSends().slice(acSends)))
+
+			const written = ac.climateReactSends().at(-1)
+
+			assert.equal(written.enabled, false)
+			assert.deepEqual([written.lowTemperatureThreshold, written.highTemperatureThreshold], [low, high])
+
+			// Refreshes leave it all off and send nothing more
+			const sends = ac.acSends().length + ac.climateReactSends().length
+
+			await run(ac, 15, 0)
+			assert.equal(ac.sensibo.on, false)
+			assert.equal(ac.sensibo.smartMode.enabled, false)
+			assert.equal(ac.acSends().length + ac.climateReactSends().length, sends)
+			assert.equal(await homeKitGet(ac.ac, 'ACActive'), 0)
+		})
+	}
+
+	test('switched on again, the stored range applies', async () => {
+		const ac = await offInAuto()
+
+		// 21 °C is inside 20-26: switched on, nothing starts
+		await homeKitSet(ac.ac, 'HeatingThresholdTemperature', 20)
+		await settle()
+		await homeKitSet(ac.ac, 'ACActive', 1)
+		await flushCommands()
+		await run(ac, 3, 0)
+
+		assert.equal(ac.auto.state.active, true)
+		assert.equal(ac.sensibo.on, false, JSON.stringify(ac.acSends()))
+		assert.equal(ac.sensibo.smartMode.enabled, true)
+		assert.equal(ac.sensibo.smartMode.lowTemperatureThreshold, 20)
+	})
+
+	test('manual HEAT off: a target write still switches it on (upstream behavior, kept)', async () => {
+		const ac = autoAc({}, {
+			on: false,
+			mode: 'heat',
+			room: 21
+		})
+
+		await pressMode(ac.ac, TargetHeaterCoolerState.HEAT)
+		await flushCommands()
+		await homeKitSet(ac.ac, 'ACActive', 0)
+		await flushCommands()
+		assert.equal(ac.ac.state.active, false)
+
+		await homeKitSet(ac.ac, 'HeatingThresholdTemperature', 23)
+		await flushCommands()
+
+		assert.equal(ac.ac.state.active, true)
+		assert.equal(ac.sensibo.on, true)
+		assert.equal(ac.sensibo.mode, 'heat')
+	})
+})

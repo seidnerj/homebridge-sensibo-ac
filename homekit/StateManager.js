@@ -632,6 +632,12 @@ export default (device, platform) => {
 					device.state.targetTemperature = targetTemp
 				}
 
+				// Climate React as auto with the HeaterCooler off: AUTO's range is stored (writeHandle) and the AC stays off;
+				// the range applies when it is switched on
+				if (device.autoClimateReact && lastMode === 'AUTO' && !device.autoClimateReact.state.active && !device.state.active) {
+					return callback()
+				}
+
 				// TODO: Check on the below. It turns the unit ON if it's currently off. Maybe it's required by API?
 				log.easyDebug(device.name, '(SET) - HeaterCooler State:', lastMode, '(' + lastModeValue + ')')
 
@@ -659,6 +665,12 @@ export default (device, platform) => {
 				} else {
 					device.autoClimateReact?.setHandle('heatTo', targetTemp)
 					device.state.targetTemperature = targetTemp
+				}
+
+				// Climate React as auto with the HeaterCooler off: AUTO's range is stored (writeHandle) and the AC stays off;
+				// the range applies when it is switched on
+				if (device.autoClimateReact && lastMode === 'AUTO' && !device.autoClimateReact.state.active && !device.state.active) {
+					return callback()
 				}
 
 				// TODO: Check on the below. It turns the unit ON if it's currently off. Maybe it's required by API?

@@ -105,6 +105,9 @@ documented in README.md and config.schema.json; this file covers how to work on 
 - brokenThermostat sends the AC its mode's extreme (lowest COOL, highest HEAT temperature) and relies on Climate React
   to stop it. HomeKit and the plugin's own logic always show and use the user's target, never the extreme.
 - In AUTO, never send the AC's own auto mode or auto fan. Pick a concrete fan level.
+- StateManager's threshold set handlers end with `setMode`, which switches the AC on (upstream behavior). In Climate
+  React as auto with the HeaterCooler off they stop before it: `writeHandle` stores the range and
+  `sendRangeDisabled` writes Climate React's new thresholds, still disabled. Manual COOL/HEAT keeps the upstream path.
 - HomeKit does not pick up a changed mode list (validValues) on an existing accessory, even across hub restarts; only a
   new accessory does. That is what `recreateAccessories` is for.
 - Config resolution checks for `null`/`undefined` (`??`), never truthiness, so `0` is a valid value.

@@ -2,7 +2,7 @@ import {
 	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, persistedMemory, resumeAfterOutage, step
 } from './autoPolicy.js'
 import {
-	climateReactThresholds, targetFromThresholds, thresholdSettings
+	climateReactThresholds, rangeThresholds, targetFromThresholds, thresholdSettings
 } from './climateReactThresholds.js'
 import {
 	sensiboFormattedACState, sensiboFormattedClimateReactState
@@ -553,7 +553,12 @@ export default class AutoClimateReact {
 			}
 
 			if (heatTo !== undefined || coolTo !== undefined) {
-				this.platform.log.info(`${this.device.name} - Auto: range set to ${this.state.heatTo}-${this.state.coolTo}`)
+				this.platform.log.info(`${this.device.name} - Auto: range set to ${this.state.heatTo}-${this.state.coolTo}${this.state.active ? '' : ' (the AC stays off)'}`)
+
+				// Active off: Sensibo's Climate React takes the new range, still disabled
+				if (!this.state.active) {
+					this.sendRangeDisabled()
+				}
 			}
 
 			this.stepNow()
@@ -1583,6 +1588,71 @@ export default class AutoClimateReact {
 				highTemperatureState: build(states.highState),
 				sync_with_ac_power: raw.smartMode?.sync_with_ac_power ?? false
 			}
+		})
+	}
+
+	/**
+	 * Active off and the range changed from HomeKit: Climate React in Sensibo gets the new range's thresholds for the side
+	 * AUTO holds, still disabled, so it shows the range and starts from it once the AC is switched on. Not before the
+	 * first refresh (the payload is built from Sensibo's report).
+	 * @returns {Promise<boolean>}  whether it landed
+	 */
+	sendRangeDisabled() {
+		const device = this.device
+
+		if (!this.raw || !this.reported) {
+			return Promise.resolve(false)
+		}
+
+		const side = this.memory.direction ?? (isDirection(this.state.lastMode) ? this.state.lastMode : 'HEAT')
+		const {
+			low, high
+		} = rangeThresholds(side, {
+			low: this.state.heatTo,
+			high: this.state.coolTo
+		}, thresholdSettings(this.platform, device))
+
+		return this.enqueue(async () => {
+			const payload = {
+				...this.climateReactPayload({
+					enabled: true,
+					direction: side,
+					stopOnly: false,
+					low,
+					high
+				}),
+				enabled: false
+			}
+
+			try {
+				await this.platform.sensiboApi.setDeviceClimateReactState(device.id, payload)
+			} catch (error) {
+				this.platform.log.warn(`${device.name} - Auto: sending Climate React's new range failed: ${error?.message ?? error}`)
+				this.recordSend('smartMode', payload, 'failed', error)
+
+				return false
+			}
+
+			this.recordSend('smartMode', payload, 'ok')
+			this.reported = {
+				...this.reported,
+				climateReact: {
+					enabled: false,
+					low,
+					high,
+					...climateReactStates({
+						enabled: true,
+						direction: side,
+						stopOnly: false,
+						low,
+						high
+					}),
+					direction: side
+				},
+				climateReactEnabled: false
+			}
+
+			return true
 		})
 	}
 
