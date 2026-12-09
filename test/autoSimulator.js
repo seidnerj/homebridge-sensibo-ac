@@ -176,6 +176,7 @@ export function prng(seed) {
  * @property {null|number[]}  targets    one per pod, instead of `target` for all
  * @property {number}    [rangeWidth]   cool-to is target + rangeWidth (default 2)
  * @property {number}    [switchDelay]  autoModeSwitchDelay, minutes (default 15)
+ * @property {boolean}   [stopInsideRange]  settings.stopInsideRange (autoStopInsideRange; default off)
  * @property {boolean}   usesFahrenheit
  * @property {boolean}   sharedOutdoorUnit  settings.sharedOutdoorUnit
  * @property {number}    seed
@@ -283,7 +284,8 @@ export function simulate(options) {
 		},
 		switchDelay: (options.switchDelay ?? 15) * MINUTE,
 		sharedOutdoorUnit: options.sharedOutdoorUnit,
-		armForces: options.armForces
+		armForces: options.armForces,
+		stopInsideRange: !!options.stopInsideRange
 	}
 	const width = options.rangeWidth ?? 2
 	/**
@@ -311,6 +313,8 @@ export function simulate(options) {
 			auto: true,
 			manualMode: null,
 			pendingUserTransition: true,
+			// The plugin's first step for this pod since it (re)started
+			firstStep: true,
 			// Rev 17 item 70: optionally from a stored state.direction and state.lastMode with no memory
 			memory: migrateMemory(null, options.legacy?.direction ?? null, options.legacy?.lastMode ?? null, START),
 			// state.lastMode, written on every 'lastMode' event (rev 17 item 66b)
@@ -808,6 +812,7 @@ export function simulate(options) {
 					// state.lastMode survives too (rev 17 item 66b)
 					each.memory = migrateMemory(memory, direction, each.lastMode, now + 2 * MINUTE)
 					each.skipUntil = now + 2 * MINUTE
+					each.firstStep = true
 					each.attempts = {
 						ac: null,
 						climateReact: null
@@ -928,6 +933,10 @@ export function simulate(options) {
 
 		pod.pendingUserTransition = false
 
+		const firstStep = pod.firstStep
+
+		pod.firstStep = false
+
 		if (userTransition) {
 			pod.userTransitions.push(now)
 		}
@@ -942,6 +951,7 @@ export function simulate(options) {
 				room: reading.value,
 				readingTime: reading.time,
 				userTransition,
+				firstStep,
 				// The Reported typedef: the setup Sensibo holds, with its real thresholds
 				reported: {
 					on: pod.sensibo.on,
@@ -1058,7 +1068,8 @@ export function simulate(options) {
 		})) {
 			observation = {
 				...observe(),
-				userTransition: false
+				userTransition: false,
+				firstStep: false
 			}
 			result = step(pod.memory, observation, settings, now)
 			pod.memory = result.memory

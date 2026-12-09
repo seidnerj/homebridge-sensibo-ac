@@ -1468,3 +1468,68 @@ describe('AUTO wiring: switching into AUTO with the room inside the range', () =
 		assert.equal(ac.sensibo.mode, 'heat')
 	})
 })
+
+describe('AUTO wiring: autoStopInsideRange', () => {
+	for (const enabled of [true, false]) {
+		test(`switching from manual HEAT into AUTO with the room inside the range ${enabled ? 'sends the AC off' : 'lets HEAT run on (setting off)'}`, async () => {
+			const ac = autoAc({ autoStopInsideRange: enabled }, {
+				on: true,
+				mode: 'heat',
+				room: 25
+			}, {
+				active: true,
+				auto: false,
+				manualMode: 'HEAT',
+				direction: 'HEAT',
+				heatTo: 24,
+				coolTo: 26
+			})
+
+			await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+			await flushCommands()
+			await run(ac, 6, 0)
+
+			assert.equal(ac.sensibo.on, !enabled, JSON.stringify(ac.acSends()))
+		})
+
+		test(`the plugin's start with AUTO on and HEAT running inside the range ${enabled ? 'sends the AC off' : 'lets HEAT run on (setting off)'}`, async () => {
+			const ac = autoAc({ autoStopInsideRange: enabled }, {
+				on: true,
+				mode: 'heat',
+				room: 25
+			}, {
+				active: true,
+				auto: true,
+				direction: 'HEAT',
+				heatTo: 24,
+				coolTo: 26
+			})
+
+			await run(ac, 6, 0)
+
+			assert.equal(ac.sensibo.on, !enabled, JSON.stringify(ac.acSends()))
+			assert.equal(ac.auto.firstStep, false)
+		})
+	}
+
+	test('a range moved under a HEAT run, the room still inside it, sends the AC off', async () => {
+		const ac = autoAc({ autoStopInsideRange: true }, {
+			on: false,
+			mode: 'heat',
+			room: 23
+		})
+
+		setRange(ac.auto, 24, 26)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await run(ac, 6, 0)
+		assert.equal(ac.sensibo.on, true)
+		// AUTO's own run, the room now inside the range: it runs on
+		ac.sensibo.room = 24.5
+		await run(ac, 6, 0)
+		assert.equal(ac.sensibo.on, true)
+
+		setRange(ac.auto, 23, 25)
+		await run(ac, 3, 0)
+		assert.equal(ac.sensibo.on, false, JSON.stringify(ac.acSends()))
+	})
+})

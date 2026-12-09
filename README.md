@@ -112,6 +112,7 @@ On a device with Homebridge already installled:
         "climateReactRestartDrift": 1,
         "climateReactAsAuto": false,
         "autoModeSwitchDelay": 15,
+        "autoStopInsideRange": false,
         "brokenThermostat": false,
         "enableRepeatClimateReactAction": false,
         "commandRepeatCount": 1,
@@ -163,6 +164,7 @@ See below the table for additional details on these settings.
 | `armForces` |  With `climateReactAsAuto`, which commands AUTO sends again when the AC seems to have missed one: `off` after a lost stop (the room keeps moving the way the AC pushed it after Sensibo reports it off), `start` after a lost start. Unsent ones are only logged. Must be an object with both keys, e.g. `{"off": true, "start": false}`  |          |  `{"off": true, "start": false}` |  Object  |
 | `autoFanSpeed` |  With `climateReactAsAuto`, the fan in AUTO: `manual` keeps your level, `quiet` always sends low, `fast` sends high when a run starts more than 2 °C outside the range, else low. An entry in `devices` overrides it for one AC. See below  |          |  `"manual"` |  String  |
 | `autoSwing` |  With `climateReactAsAuto`, `true` points the louver down when heating (`fixedBottom`) and up when cooling (`fixedTop`) in AUTO. An entry in `devices` overrides it for one AC. See below  |          |  `false` |  Boolean  |
+| `autoStopInsideRange` |  With `climateReactAsAuto`, when you switch to AUTO (from COOL, HEAT or Active off), change the range, or the plugin starts, and the AC is heating or cooling with the room inside the range, AUTO turns it off instead of letting it run on to the far end of the range. A run AUTO started itself under an unchanged range is not affected  |          |  `false` |  Boolean  |
 | `sharedOutdoorUnit` |  With `climateReactAsAuto`, for ACs on one outdoor unit: AUTO does not start one AC cooling or heating while another AC runs the opposite mode, and starts it once that AC stops (a mode picked by hand, and Climate React's own starts, are not limited)  |          |  `false` |  Boolean  |
 | `brokenThermostat` |  When set to `true`, always sends the AC its coldest setting in COOL and hottest in HEAT, so the AC never stops on its own. Something else (e.g. Climate React) must turn it off  |          |  `false` |  Boolean  |
 | `enableRepeatClimateReactAction` |  When set to `true`, re-sends the last Climate React action when nothing changed the AC since, in case the AC missed it. It looks at Sensibo's event log only when the AC's state changed, a look is due again, or every 10th refresh  |          |  `false` |  Boolean  |
@@ -292,6 +294,7 @@ Many ACs have no real auto mode, or a poor one. With `"climateReactAsAuto": true
   1. Room below 24: the AC heats (HomeKit stays in AUTO) until the room reaches 26, then it is off.
   2. Room above 26: the AC cools until the room reaches 24, then it is off.
   3. Room from 24 to 26: the AC is off. Crossing above 26 leads to rule 2, below 24 to rule 1.
+  A run already going when you switch to AUTO, change the range, or the plugin starts, with the room inside the range, runs on to the far end (heating to 26, cooling to 24); with `"autoStopInsideRange": true` it is turned off instead.
   4. After any run, the opposite mode waits until the AC has been off `autoModeSwitchDelay` minutes (default 15; the room coasts past where a run stops, and heating's stop is cooling's start line). This also applies after your own switch to AUTO or range change, and after a manual run. The mode that ran last never waits.
 - The plugin keeps the two ends at least 1 °C apart (2 °F on Fahrenheit ACs): moving one handle closer pushes the other away.
 - After upgrading from a version with a single AUTO target, that target becomes heat-to and cool-to sits 1 °C above it: set each room's range in the Home app.

@@ -96,9 +96,10 @@ function switchActions(season, seed) {
 /**
  * @param {Object} season
  * @param {number} seed
+ * @param {boolean} stopInsideRange  autoStopInsideRange
  * @returns {Object}
  */
-export function switchSim(season, seed) {
+export function switchSim(season, seed, stopInsideRange) {
 	return simulate({
 		bases: season.bases,
 		target: TARGET,
@@ -127,6 +128,7 @@ export function switchSim(season, seed) {
 		repeatClimateReactAction: 3,
 		coupling: null,
 		sharedOutdoorUnit: false,
+		stopInsideRange,
 		fan: {
 			autoFanSpeed: 'quiet',
 			userLevel: 'high'
@@ -214,7 +216,7 @@ export function switchOutcomes(sim) {
 		const until = Math.min(action.firedAt + OUTCOME, nextAction(sim, action.pod, action.firedAt))
 		const room = readingAt(pod, action.firedAt)?.value
 		const running = pod.starts.filter(start => {
-			return start.time <= action.firedAt
+			return start.time < action.firedAt
 		}).pop()
 		const runningMode = running && !pod.ends.some(end => {
 			return end.time > running.time && end.time <= action.firedAt
@@ -222,11 +224,11 @@ export function switchOutcomes(sim) {
 			? running.mode
 			: null
 		const start = pod.starts.find(entry => {
-			return entry.time > action.firedAt && entry.time < until
+			return entry.time >= action.firedAt && entry.time < until
 		})
 		const end = runningMode
 			? pod.ends.find(entry => {
-					return entry.time > action.firedAt && entry.time < until
+					return entry.time >= action.firedAt && entry.time < until
 				})
 			: undefined
 
@@ -236,6 +238,10 @@ export function switchOutcomes(sim) {
 			kind: action.action,
 			room,
 			inside: room >= TARGET - 1e-9 && room <= TARGET + WIDTH + 1e-9,
+			// Inside as the first step after the switch saw it (its reading is 1 to 3 minutes old)
+			stepInside: pod.wantedLog.some(logged => {
+				return logged.time >= action.firedAt && logged.userTransition && logged.room >= TARGET - 1e-9 && logged.room <= TARGET + WIDTH + 1e-9
+			}),
 			runningMode,
 			start,
 			end,

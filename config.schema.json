@@ -193,6 +193,13 @@
 				"minimum": 0,
 				"required": false
 			},
+			"autoStopInsideRange": {
+				"title": "Climate React As Auto: Stop A Run Found Inside The Range",
+				"description": "When you switch to AUTO, change the range, or the plugin starts, and the AC is heating or cooling with the room already inside the range, turn it off instead of letting it run on to the far end of the range. A run AUTO started itself under an unchanged range always runs to the far end",
+				"type": "boolean",
+				"default": false,
+				"required": false
+			},
 			"armForces": {
 				"title": "Climate React As Auto: Resend Missed Commands",
 				"description": "Which commands AUTO sends again when the AC seems to have missed one. Unchecked ones are only logged",

@@ -142,6 +142,7 @@ class SensiboACPlatform {
 		this.climateReactAsAuto = config['climateReactAsAuto'] ?? false
 		// AUTO's range model: after a run, the opposite mode waits until the AC has been off this many minutes
 		this.autoModeSwitchDelay = config['autoModeSwitchDelay'] ?? 15
+		this.autoStopInsideRange = config['autoStopInsideRange'] ?? false
 
 		// Gone with the range model: the Home app's two handles are AUTO's range
 		if (config['climateReactAutoWindow'] !== undefined) {

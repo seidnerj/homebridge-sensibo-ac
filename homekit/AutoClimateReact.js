@@ -250,6 +250,8 @@ export default class AutoClimateReact {
 		/** @type {null|Wanted} */
 		this.wanted = null
 		this.userTransition = false
+		// The next step is the plugin's first for this pod since it started (autoStopInsideRange)
+		this.firstStep = true
 		/** @type {null|number} */
 		this.armedPass = null
 		/** @type {null|'COOL'|'HEAT'} */
@@ -925,7 +927,8 @@ export default class AutoClimateReact {
 			thresholds: thresholdSettings(this.platform, this.device),
 			switchDelay: Math.max(0, delay) * MINUTE,
 			sharedOutdoorUnit: !!this.platform.sharedOutdoorUnit,
-			armForces: this.platform.armForces ?? { ...ARM_FORCES_DEFAULT }
+			armForces: this.platform.armForces ?? { ...ARM_FORCES_DEFAULT },
+			stopInsideRange: !!this.platform.autoStopInsideRange
 		}
 	}
 
@@ -954,10 +957,12 @@ export default class AutoClimateReact {
 			readingTime,
 			reported: this.reported,
 			userTransition,
-			otherPods: this.otherPods(pass)
+			otherPods: this.otherPods(pass),
+			firstStep: this.firstStep
 		}, this.settings(), now)
 
 		this.userTransition = false
+		this.firstStep = false
 		this.memory = result.memory
 		this.wanted = result.wanted
 		this.armedPass = pass
@@ -1063,6 +1068,7 @@ export default class AutoClimateReact {
 					log.warn(text)
 					break
 				case 'side':
+				case 'stop':
 				case 'wouldForce':
 					log.info(text)
 					break

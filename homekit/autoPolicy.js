@@ -105,6 +105,7 @@ const SIDE_HYSTERESIS = 0.3
  * @property {boolean}           userTransition  since the last step: the range changed from HomeKit, Active false ->
  *   true, or AUTO entered from another mode (logged; it does not skip the wait)
  * @property {OtherPod[]}        otherPods
+ * @property {boolean}           [firstStep]     the plugin's first step for this pod since it started (a restart)
  *
  * @typedef {Object} Settings
  * @property {{usesFahrenheit: boolean, offset: number}} thresholds  as for rangeThresholds (overshoot and restart
@@ -113,6 +114,9 @@ const SIDE_HYSTERESIS = 0.3
  *   before the opposite mode starts
  * @property {boolean}  sharedOutdoorUnit  no start against another pod running the other mode
  * @property {{off: boolean, start: boolean}}  armForces  which force-sends are sent; the others only log "would force"
+ * @property {boolean}  [stopInsideRange]  autoStopInsideRange: a HEAT or COOL run found with the room inside the range
+ *   when the user switches into AUTO, the range changes, or the plugin starts is turned off instead of running on to its
+ *   far line
  *
  * @typedef {Object} AcRun  the AC running as Sensibo reports it
  * @property {Direction}  mode
@@ -147,6 +151,10 @@ const SIDE_HYSTERESIS = 0.3
  * @property {null|AcRun}                       acRun
  * @property {null|Stop}                        lastStop
  * @property {null|number}                      lastForcedOff   the last (would-be) force-off
+ * @property {boolean}                          stopPending     stopInsideRange: a switch into AUTO, a range change or a
+ *   start was seen; the next step with a usable reading decides whether the run is stopped
+ * @property {null|Direction}                   stopRun         stopInsideRange: the run being turned off (until Sensibo
+ *   reports it off, or the room leaves the range past that mode's own line)
  *
  * @typedef {Object} WantedClimateReact
  * @property {boolean}         enabled
@@ -217,7 +225,9 @@ export function initialMemory(direction) {
 		readings: [],
 		acRun: null,
 		lastStop: null,
-		lastForcedOff: null
+		lastForcedOff: null,
+		stopPending: false,
+		stopRun: null
 	}
 }
 
@@ -306,7 +316,9 @@ export function migrateMemory(stored, legacyDirection, lastMode, now) {
 					temperature: stop.temperature
 				}
 			: null,
-		lastForcedOff: timer(saved.lastForcedOff)
+		lastForcedOff: timer(saved.lastForcedOff),
+		stopPending: !!saved.stopPending,
+		stopRun: isDirection(saved.stopRun) ? saved.stopRun : null
 	}
 }
 
@@ -699,6 +711,48 @@ function sideClimateReact(side, range, settings) {
 }
 
 /**
+ * autoStopInsideRange: once a switch into AUTO, a range change or the plugin's start was seen (memory.stopPending), the
+ * first step with a usable reading turns a HEAT or COOL run off if the room is inside the range (on a line counts as
+ * inside); a run with the room past its own start line goes on (rules 1 and 2). The stop holds until Sensibo reports
+ * the AC no longer running that mode, or the room falls past that mode's start line. Off: nothing is kept.
+ * @param {Memory}          memory   changed in place
+ * @param {null|Direction}  running
+ * @param {boolean}         usable   the reading is valid and Sensibo did not change the AC after it
+ * @param {number}          room
+ * @param {{low: number, high: number}}  lines
+ * @param {Settings}        settings
+ * @param {PolicyEvent[]}   events
+ */
+function stopInsideRange(memory, running, usable, room, lines, settings, events) {
+	if (!settings.stopInsideRange) {
+		memory.stopPending = false
+		memory.stopRun = null
+
+		return
+	}
+
+	const inside = room >= lines.low - 1e-9 && room <= lines.high + 1e-9
+
+	if (memory.stopPending && usable) {
+		memory.stopPending = false
+
+		if (running && inside && memory.stopRun !== running) {
+			memory.stopRun = running
+			events.push({
+				type: 'stop',
+				reason: `${running} run found with the room inside the range (autoStopInsideRange)`
+			})
+		}
+	}
+
+	const pastOwnLine = memory.stopRun === 'HEAT' ? room < lines.low - 1e-9 : room > lines.high + 1e-9
+
+	if (memory.stopRun && (running !== memory.stopRun || (usable && pastOwnLine))) {
+		memory.stopRun = null
+	}
+}
+
+/**
  * What the AC and Climate React should be doing, and any (would-be) force-send for a missed IR command
  * @param   {Memory}        memory
  * @param   {Observation}   observation
@@ -817,15 +871,20 @@ function wantedState(memory, observation, settings, missedStop, valid, now, even
 	}
 
 	const climateReact = sideClimateReact(side, observation.range, settings)
+	// Sensibo's AC changed after the reading (Climate React acted on a newer one): no start or stop until a newer reading
+	const behind = reported.changedAt !== null && reported.changedAt !== undefined && reported.changedAt > observation.readingTime
+
+	stopInsideRange(memory, running, valid && !behind, room, lines, settings, events)
+
 	/** @type {null|Direction} */
 	let on = null
 
 	if (running === 'HEAT') {
 		// Rule 1: heats until the room reaches the top
-		on = room < lines.high - 1e-9 ? 'HEAT' : null
+		on = room < lines.high - 1e-9 && memory.stopRun !== 'HEAT' ? 'HEAT' : null
 	} else if (running === 'COOL') {
 		// Rule 2: cools until the room reaches the bottom
-		on = room > lines.low + 1e-9 ? 'COOL' : null
+		on = room > lines.low + 1e-9 && memory.stopRun !== 'COOL' ? 'COOL' : null
 	} else if (due) {
 		// A start in a mode only once Sensibo holds its Climate React (or none enabled): a setup for the other side would
 		// still act on its own lines
@@ -851,8 +910,6 @@ function wantedState(memory, observation, settings, missedStop, valid, now, even
 		force: null,
 		climateReactEveryRefresh: false
 	}
-	// Sensibo's AC changed after the reading (Climate React acted on a newer one): no start or stop until a newer reading
-	const behind = reported.changedAt !== null && reported.changedAt !== undefined && reported.changedAt > observation.readingTime
 
 	if (behind && valid) {
 		events.push({
@@ -960,6 +1017,12 @@ export function step(memory, observation, settings, now) {
 
 	if (next.offLatch && (observation.active || (!observation.reported.on && !observation.reported.climateReactEnabled))) {
 		next.offLatch = false
+	}
+
+	// autoStopInsideRange: a switch into AUTO (or a range change, or Active on) or the plugin's start makes the next
+	// usable step look at a run going with the room inside the range
+	if (settings.stopInsideRange && observation.active && observation.auto && (observation.userTransition || observation.firstStep)) {
+		next.stopPending = true
 	}
 
 	const missedStop = valid && missedStopDue(next, observation, now)

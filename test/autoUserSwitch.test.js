@@ -20,14 +20,16 @@ import {
 	onWhileActiveOff, SEASONS, SEEDS, switchOutcomes, switchSim, TARGET, WIDTH
 } from './userSwitch.js'
 
-for (const season of SEASONS) {
-	test(`users switch the house's rooms into AUTO (${season.name}, ${SEEDS.length} seeds)`, t => {
+for (const [season, stopInsideRange] of SEASONS.flatMap(each => {
+	return [[each, false], [each, true]]
+})) {
+	test(`users switch the house's rooms into AUTO (${season.name}, autoStopInsideRange ${stopInsideRange ? 'on' : 'off'}, ${SEEDS.length} seeds)`, t => {
 		const failures = []
 		const outcomes = []
 		const cost = emptyCost()
 
 		for (const seed of SEEDS) {
-			const sim = switchSim(season, seed)
+			const sim = switchSim(season, seed, stopInsideRange)
 
 			try {
 				assertRangeModel(sim, `seed ${seed}`)
@@ -42,15 +44,24 @@ for (const season of SEASONS) {
 			}
 
 			const seedOutcomes = switchOutcomes(sim)
-			// A run going when AUTO is picked inside the range is not stopped short of its far line
-			const cutShort = seedOutcomes.filter(outcome => {
-				return outcome.inside && outcome.runningMode && outcome.end && outcome.end.time < outcome.nextAt
+			// A run going when AUTO is picked inside the range is not stopped short of its far line; with
+			// autoStopInsideRange it is stopped within two refreshes (readings are seen up to 3 minutes late)
+			const wrongEnd = seedOutcomes.filter(outcome => {
+				if (!outcome.inside || !outcome.runningMode) {
+					return false
+				}
+
+				if (stopInsideRange) {
+					return outcome.stepInside && outcome.nextAt > outcome.time + 5 * MINUTE && (!outcome.end || outcome.end.time > outcome.time + 5 * MINUTE)
+				}
+
+				return outcome.end && outcome.end.time < outcome.nextAt
 					&& (outcome.runningMode === 'HEAT' ? outcome.endRoom < TARGET + WIDTH - 1e-9 : outcome.endRoom > TARGET + 1e-9)
 			})
 
-			if (cutShort.length) {
-				failures.push(`seed ${seed}: a run stopped short of its far line after AUTO was picked ${JSON.stringify(cutShort.map(outcome => {
-					return `pod ${outcome.pod} ${outcome.runningMode} at ${((outcome.end.time - START) / MINUTE).toFixed(1)}m room ${outcome.endRoom}`
+			if (wrongEnd.length) {
+				failures.push(`seed ${seed}: a run going when AUTO was picked inside the range ${stopInsideRange ? 'was not stopped within 5 minutes' : 'stopped short of its far line'} ${JSON.stringify(wrongEnd.map(outcome => {
+					return `pod ${outcome.pod} ${outcome.runningMode} switched at ${((outcome.time - START) / MINUTE).toFixed(1)}m, ended ${outcome.end ? `${((outcome.end.time - START) / MINUTE).toFixed(1)}m room ${outcome.endRoom}` : 'no'}`
 				}))}`)
 			}
 

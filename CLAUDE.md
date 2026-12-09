@@ -38,8 +38,11 @@ documented in README.md and config.schema.json; this file covers how to work on 
   is off; after a run the opposite mode waits `settings.switchDelay` (`autoModeSwitchDelay`), the mode that ran last
   never does. Climate React holds one side (`memory.direction`): the mode that runs, else with the AC idle inside the
   range the end the room is nearer (`SIDE_HYSTERESIS` past the middle; not a side whose mode is in the wait), else the
-  side held; the plugin itself starts the other side once the room is past its line, after switching Climate React. Unit tests and the simulator
-  drive it directly. Behavior changes to AUTO belong here first.
+  side held; the plugin itself starts the other side once the room is past its line, after switching Climate React.
+  `settings.stopInsideRange` (`autoStopInsideRange`, off by default): a user transition or the controller's first step
+  after a start (`observation.firstStep`) sets `memory.stopPending`, and the next usable step turns a HEAT or COOL run
+  with the room inside the range off (`memory.stopRun`, held until Sensibo reports it stopped). Unit tests and the
+  simulator drive it directly. Behavior changes to AUTO belong here first.
 - `homekit/climateReactThresholds.js`: the one place Climate React thresholds are built: `climateReactThresholds` for
   manual COOL/HEAT (target, overshoot, restart drift, offset), `rangeThresholds` for AUTO's range (offset). Do not
   compute thresholds anywhere else.
@@ -79,7 +82,7 @@ documented in README.md and config.schema.json; this file covers how to work on 
   off, no plugin start against the shared outdoor unit, no auto mode or fan, nothing sent while a pod is away),
   `falseStartForces`, and the per-run costs reported as diagnostics (`addCost`/`costLine`: starts, AC-on and idle
   minutes outside the range, side flips, writes, how far past a line the room got, opposite starts within 3 h).
-  `test/settingsMatrix.js` runs nine settings (range width, wait, sharedOutdoorUnit, fan, force-off, force-start,
+  `test/settingsMatrix.js` runs ten settings (range width, wait, sharedOutdoorUnit, autoStopInsideRange, fan, force-off, force-start,
   repeats, brokenThermostat, Fahrenheit) over nine scenario families (abstract rooms, house winter/summer/mild, sun and
   neighbors, disturbances, user actions, API failures and restarts, pod outages), 3 seeds each: the full combination
   of width x wait x sharedOutdoorUnit and every one-setting change of the live config, plus a greedy pairwise covering

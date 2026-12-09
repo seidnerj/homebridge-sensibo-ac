@@ -7,7 +7,7 @@
  *
  * Full cells: every combination of the three settings the range model itself reads (range width x autoModeSwitchDelay
  * x sharedOutdoorUnit) with the rest live, and every one-setting change of the live config for the rest. Pairwise
- * cells: every pair of values of all nine settings in some cell (a greedy covering array, the full cells counted).
+ * cells: every pair of values of all ten settings in some cell (a greedy covering array, the full cells counted).
  * Every cell runs every family with SEEDS. Split over autoSettingsMatrix1-4.test.js so they run in parallel; each
  * cell's costs go out as diagnostics.
  *
@@ -30,6 +30,7 @@ export const FACTORS = {
 	rangeWidth: [2, 1, 3],
 	switchDelay: [15, 0, 30],
 	sharedOutdoorUnit: [false, true],
+	stopInsideRange: [false, true],
 	fan: ['quiet', 'manual low', 'manual high', 'fast'],
 	forceOff: [true, false],
 	forceStart: [false, true],
@@ -83,7 +84,7 @@ export const LIVE = liveCell()
  * @returns {string}
  */
 export function cellLabel(cell) {
-	return `width ${cell.rangeWidth}, wait ${cell.switchDelay}, shared ${cell.sharedOutdoorUnit ? 'on' : 'off'}, fan ${cell.fan}, force-off ${cell.forceOff ? 'armed' : 'log'}, force-start ${cell.forceStart ? 'armed' : 'log'}, repeats ${cell.repeats}, brokenThermostat ${cell.brokenThermostat === true ? 'on' : `off (AC sensor +${cell.brokenThermostat} °C)`}, ${cell.usesFahrenheit ? '°F' : '°C'}`
+	return `width ${cell.rangeWidth}, wait ${cell.switchDelay}, shared ${cell.sharedOutdoorUnit ? 'on' : 'off'}, stop inside ${cell.stopInsideRange ? 'on' : 'off'}, fan ${cell.fan}, force-off ${cell.forceOff ? 'armed' : 'log'}, force-start ${cell.forceStart ? 'armed' : 'log'}, repeats ${cell.repeats}, brokenThermostat ${cell.brokenThermostat === true ? 'on' : `off (AC sensor +${cell.brokenThermostat} °C)`}, ${cell.usesFahrenheit ? '°F' : '°C'}`
 }
 
 /**
@@ -239,6 +240,7 @@ function cellOptions(cell, seed, overrides) {
 		targets: null,
 		rangeWidth: cell.rangeWidth,
 		switchDelay: cell.switchDelay,
+		stopInsideRange: cell.stopInsideRange,
 		usesFahrenheit: cell.usesFahrenheit,
 		sharedOutdoorUnit: cell.sharedOutdoorUnit,
 		seed,

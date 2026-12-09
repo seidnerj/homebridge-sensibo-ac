@@ -1,4 +1,6 @@
-import { test } from 'node:test'
+import {
+	describe, test
+} from 'node:test'
 import assert from 'node:assert/strict'
 import {
 	climateReactMatches, climateReactStates, initialMemory, lastMode, legacyDirection, migrateMemory, resumeAfterOutage, startAllowed, step
@@ -1100,4 +1102,208 @@ test('Active off: the AC is wanted off whatever it runs, and Climate React disab
 		}, mode)
 		assert.equal(results[1].wanted.climateReact.enabled, false)
 	}
+})
+
+describe('autoStopInsideRange', () => {
+	const stopping = {
+		...settings,
+		stopInsideRange: true
+	}
+	const heating = {
+		on: true,
+		mode: 'HEAT',
+		climateReact: null
+	}
+	const cases = /** @type {const} */ ([
+		['the user switches into AUTO', { userTransition: true }],
+		['the range changes during the run', {
+			userTransition: true,
+			range: {
+				low: 23,
+				high: 25.5
+			}
+		}],
+		['the plugin\'s first step after a start', { firstStep: true }]
+	])
+
+	for (const [name, trigger] of cases) {
+		test(`${name}: on, a HEAT run with the room inside the range is turned off; off, it runs on`, () => {
+			const script = [[0, {
+				room: 24.8,
+				reported: heating,
+				...trigger
+			}], [1.5, {
+				room: 24.9,
+				reported: heating,
+				...(trigger.range ? { range: trigger.range } : {})
+			}]]
+			const on = run(initialMemory('HEAT'), script, stopping)
+			const off = run(initialMemory('HEAT'), script)
+
+			assert.deepEqual(on[0].wanted.ac, {
+				on: false,
+				mode: null
+			})
+			assert.ok(on[0].events.some(event => {
+				return event.type === 'stop'
+			}))
+			// Held while Sensibo still reports the run
+			assert.deepEqual(on[1].wanted.ac, {
+				on: false,
+				mode: null
+			})
+			assert.deepEqual(off.map(result => {
+				return result.wanted.ac
+			}), [{
+				on: true,
+				mode: 'HEAT'
+			}, {
+				on: true,
+				mode: 'HEAT'
+			}])
+		})
+	}
+
+	test('a COOL run is turned off the same way, on a line too', () => {
+		const [result] = run(initialMemory('COOL'), [[0, {
+			room: 26,
+			userTransition: true,
+			reported: {
+				on: true,
+				mode: 'COOL',
+				climateReact: null
+			}
+		}]], stopping)
+
+		assert.deepEqual(result.wanted.ac, {
+			on: false,
+			mode: null
+		})
+	})
+
+	test('a run AUTO started itself under an unchanged range runs on to the far end', () => {
+		const results = run(initialMemory('HEAT'), [[0, {
+			room: 23.8,
+			reported: ac(false, 'HEAT', 'HEAT')
+		}], [1.5, {
+			room: 24.5,
+			reported: ac(true, 'HEAT', 'HEAT')
+		}], [3, {
+			room: 25.5,
+			reported: ac(true, 'HEAT', 'HEAT')
+		}], [4.5, {
+			room: 26,
+			reported: ac(true, 'HEAT', 'HEAT')
+		}]], stopping)
+
+		assert.deepEqual(results.map(result => {
+			return result.wanted.ac.on
+		}), [true, true, true, false])
+	})
+
+	test('a run with the room past its own start line goes on (rule 1), and is not stopped later inside the range', () => {
+		const results = run(initialMemory('HEAT'), [[0, {
+			room: 23.5,
+			userTransition: true,
+			reported: heating
+		}], [1.5, {
+			room: 24.5,
+			reported: heating
+		}]], stopping)
+
+		assert.deepEqual(results.map(result => {
+			return result.wanted.ac
+		}), [{
+			on: true,
+			mode: 'HEAT'
+		}, {
+			on: true,
+			mode: 'HEAT'
+		}])
+	})
+
+	test('the stop ends once Sensibo reports the AC off; the room falling below the range then heats again', () => {
+		const results = run(initialMemory('HEAT'), [[0, {
+			room: 24.8,
+			userTransition: true,
+			reported: heating
+		}], [1.5, {
+			room: 24.6,
+			reported: {
+				on: false,
+				mode: 'HEAT',
+				climateReact: null
+			}
+		}], [20, {
+			room: 23.8,
+			reported: {
+				on: false,
+				mode: 'HEAT',
+				climateReact: null
+			}
+		}]], stopping)
+
+		assert.equal(results[0].wanted.ac.on, false)
+		assert.equal(results[1].memory.stopRun, null)
+		assert.deepEqual(results[2].wanted.ac, {
+			on: true,
+			mode: 'HEAT'
+		})
+	})
+
+	test('a switch seen with a stale reading is decided at the next usable one', () => {
+		const results = run(initialMemory('HEAT'), [[0, {
+			room: 24.8,
+			readingTime: NOW - 20 * MINUTE,
+			userTransition: true,
+			reported: heating
+		}], [1.5, {
+			room: 24.8,
+			reported: heating
+		}]], stopping)
+
+		assert.deepEqual(results[0].wanted.ac, {
+			on: true,
+			mode: 'HEAT'
+		}, 'left as reported')
+		assert.equal(results[0].memory.stopPending, true)
+		assert.equal(results[1].wanted.ac.on, false)
+	})
+
+	test('off (missing or false) is today\'s behavior exactly, and keeps nothing in memory', () => {
+		const script = [[0, {
+			room: 24.8,
+			userTransition: true,
+			firstStep: true,
+			reported: heating
+		}], [1.5, {
+			room: 25.5,
+			reported: heating
+		}], [3, {
+			room: 26,
+			reported: heating
+		}]]
+		const missing = run(initialMemory('HEAT'), script)
+		const disabled = run(initialMemory('HEAT'), script, {
+			...settings,
+			stopInsideRange: false
+		})
+
+		assert.deepEqual(disabled, missing)
+		assert.deepEqual(missing.map(result => {
+			return [result.wanted.ac.on, result.memory.stopPending, result.memory.stopRun]
+		}), [[true, false, null], [true, false, null], [false, false, null]])
+	})
+
+	test('the stop and its pending switch survive a save and restore', () => {
+		const [stopped] = run(initialMemory('HEAT'), [[0, {
+			room: 24.8,
+			userTransition: true,
+			reported: heating
+		}]], stopping)
+		const restored = migrateMemory(JSON.parse(JSON.stringify(stopped.memory)), 'HEAT', 'HEAT', NOW + MINUTE)
+
+		assert.equal(restored.stopRun, 'HEAT')
+		assert.equal(restored.stopPending, false)
+	})
 })
