@@ -2,7 +2,7 @@
   "displayName": "Sensibo for Homebridge",
   "name": "homebridge-sensibo-ac",
   "private": true,
-  "version": "3.0.2-alpha.34",
+  "version": "3.0.2-alpha.35",
   "config": {
     "pluginName": "homebridge-sensibo-ac",
     "platformName": "SensiboAC"
