@@ -72,9 +72,21 @@ documented in README.md and config.schema.json; this file covers how to work on 
   range is `[target, target + rangeWidth]`; `switchDelay` is the wait. Rooms are either abstract (`wallHours`) or
   `HOUSE_ROOMS`, the house's five rooms fitted to its Eve history (`test/houseRooms.test.js` holds them to it).
   The AC's power scales with its fan level (low 0.6, medium 0.8, high 1.0 of full power, an assumption), and AUTO's
-  fan comes from `fanSwing.js`'s `autoFanLevel`, the function the plugin ships. `test/autoSimulation.test.js` runs
-  every scenario family under the range model's pass/fail (`startsInsideRange`, `gapViolations`, `lateStarts`, no
-  sends after Active off), with range width (1, 2, 3) x wait (0, 15, 30 min) on the abstract rooms.
+  fan comes from `fanSwing.js`'s `autoFanLevel`, the function the plugin ships. `acThermostat` models brokenThermostat
+  off (the AC's own thermostat holds the stop line AUTO sends, its sensor `bias` °C warm; an assumption).
+  `test/simulationChecks.js` holds the checks every simulation test shares: `assertRangeModel` (the design's
+  pass/fail: no start inside the range, no opposite start within the wait, `lateStarts`, plus no sends after Active
+  off, no plugin start against the shared outdoor unit, no auto mode or fan, nothing sent while a pod is away),
+  `falseStartForces`, and the per-run costs reported as diagnostics (`addCost`/`costLine`: starts, AC-on and idle
+  minutes outside the range, side flips, writes, how far past a line the room got, opposite starts within 3 h).
+  `test/settingsMatrix.js` runs nine settings (range width, wait, sharedOutdoorUnit, fan, force-off, force-start,
+  repeats, brokenThermostat, Fahrenheit) over nine scenario families (abstract rooms, house winter/summer/mild, sun and
+  neighbors, disturbances, user actions, API failures and restarts, pod outages), 3 seeds each: the full combination
+  of width x wait x sharedOutdoorUnit and every one-setting change of the live config, plus a greedy pairwise covering
+  array; split over `test/autoSettingsMatrix1-4.test.js`. A false missed-start detection is a todo subtest with its
+  count. `test/autoSimulation.test.js` keeps the 48-hour scenarios; `test/autoUserSwitch.test.js` (with
+  `test/userSwitch.js`) has users switching rooms into AUTO, `test/autoPodOutage.test.js` outages with the settle
+  window.
   `test/helpers.js` has the fake API and platform; `test/autoWiring.test.js` has a scripted adapter for controller
   tests.
 
