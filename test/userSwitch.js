@@ -97,9 +97,10 @@ function switchActions(season, seed) {
  * @param {Object} season
  * @param {number} seed
  * @param {boolean} stopInsideRange  autoStopInsideRange
+ * @param {boolean} sharedOutdoorUnit
  * @returns {Object}
  */
-export function switchSim(season, seed, stopInsideRange) {
+export function switchSim(season, seed, stopInsideRange, sharedOutdoorUnit) {
 	return simulate({
 		bases: season.bases,
 		target: TARGET,
@@ -127,7 +128,7 @@ export function switchSim(season, seed, stopInsideRange) {
 		actions: switchActions(season, seed),
 		repeatClimateReactAction: 3,
 		coupling: null,
-		sharedOutdoorUnit: false,
+		sharedOutdoorUnit,
 		stopInsideRange,
 		fan: {
 			autoFanSpeed: 'quiet',

@@ -79,7 +79,8 @@ documented in README.md and config.schema.json; this file covers how to work on 
   `test/simulationChecks.js` holds the checks every simulation test shares: `assertRangeModel` (the design's
   pass/fail: no start inside the range, no opposite start within the wait, `lateStarts`, plus no sends after Active
   off, no plugin start against the shared outdoor unit and no Climate React start in a mode the pod's last step saw blocked
-  and still wanted startable, no auto mode or fan, nothing sent while a pod is away),
+  and still wanted startable, no manual start against it and a held manual room started on release, no auto mode or
+  fan, nothing sent while a pod is away),
   `falseStartForces`, and the per-run costs reported as diagnostics (`addCost`/`costLine`: starts, AC-on and idle
   minutes outside the range, minutes the outdoor unit served the other mode, side flips, writes, how far past a line the
   room got, opposite starts within 3 h).
@@ -114,7 +115,11 @@ documented in README.md and config.schema.json; this file covers how to work on 
 - Config resolution checks for `null`/`undefined` (`??`), never truthiness, so `0` is a valid value.
 - Repeated commands are scheduled up front at `k * delay`, not chained.
 - Opposite modes on ACs that share one outdoor unit can leave some idle. This is a documented limitation (README,
-  Known limitations); `sharedOutdoorUnit` guards AUTO's own starts and holds a blocked side's Climate React stop-only.
+  Known limitations). With `sharedOutdoorUnit`, `autoPolicy.startBlocked` is the one place that decides whether a start
+  is held. AUTO holds the start and its side's Climate React stop-only. Manual COOL/HEAT holds it in the policy
+  (`memory.manualHold`, `manualWanted`, which also starts the AC on release), and `StateManager.updateClimateReact`
+  then writes Climate React without its start side. Every AC command goes through `sensiboFormattedACState`, which
+  sends a held start as off in that mode, so HomeKit keeps the mode.
 - Sensibo acts on a Climate React write at once: written with the room already past a threshold, it applies that
   side's state the same second (seen live 9 Dec). The simulator models it (`climateReactOnWrite`).
 - A Homebridge child bridge restarted by a SIGTERM to its process (log: `Got SIGTERM` then `Child bridge ended (code

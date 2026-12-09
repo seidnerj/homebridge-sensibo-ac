@@ -11,7 +11,7 @@
 
 import {
 	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, opposite, persistedMemory, resumeAfterOutage, startAllowed,
-	step
+	startBlocked, step
 } from '../homekit/autoPolicy.js'
 import {
 	climateReactThresholds, rangeThresholds
@@ -326,6 +326,14 @@ export function simulate(options) {
 			blockedSeen: new Set(),
 			// An enabled Climate React write landed in this refresh (Sensibo acts on it, see climateReactOnWrite)
 			climateReactWritten: false,
+			// Manual COOL/HEAT's target (heat-to or cool-to when it was picked)
+			manualTarget: null,
+			// sharedOutdoorUnit in manual COOL/HEAT: the mode's start was blocked at the last refresh (as the pods are)
+			manualBlocked: false,
+			// Releases after which a manual room still past its start was not started within the refresh
+			lateReleases: [],
+			// Steps that held a start for the shared outdoor unit (AUTO's group events and manual holds)
+			heldSteps: 0,
 			saved: null,
 			sensibo: {
 				on: false,
@@ -580,14 +588,46 @@ export function simulate(options) {
 		return rate > 0 && failRandom() < rate
 	}
 	/**
+	 * The other pods as the plugin sees them (OtherPod)
+	 * @param {Object} pod
+	 * @returns {Object[]}
+	 */
+	const othersOf = pod => {
+		return pods.filter(other => {
+			return other !== pod
+		}).map(other => {
+			return {
+				name: `pod ${other.index}`,
+				on: other.sensibo.on,
+				mode: other.sensibo.mode,
+				climateReact: other.sensibo.climateReact,
+				armed: other.active && other.auto ? other.memory.direction : null
+			}
+		})
+	}
+	/**
+	 * Manual COOL/HEAT's Climate React as StateManager.updateClimateReact writes it: pinned to the mode at the target,
+	 * without its start side while the policy holds the mode (sharedOutdoorUnit)
+	 * @param {Object} pod
+	 * @returns {Object}  a WantedClimateReact
+	 */
+	const manualClimateReact = pod => {
+		return {
+			enabled: true,
+			direction: pod.manualMode,
+			stopOnly: pod.memory.manualHold === pod.manualMode,
+			...climateReactThresholds(pod.manualMode, pod.manualTarget, settings.thresholds)
+		}
+	}
+	/**
 	 * The modes a step saw blocked by another pod running the opposite one (sharedOutdoorUnit) while it wanted a Climate
 	 * React setup able to start them
 	 * @param   {Object}  observation
 	 * @param   {Object}  wanted
 	 * @returns {Set<string>}
 	 */
-	const blockedModes = (observation, wanted) => {
-		const setup = wanted.climateReact
+	const blockedModes = (observation, wanted, pod) => {
+		const setup = wanted.climateReact ?? (pod.active && !pod.auto && pod.manualMode ? manualClimateReact(pod) : null)
 
 		return new Set(!settings.sharedOutdoorUnit || !setup?.enabled || setup.stopOnly
 			? []
@@ -799,32 +839,33 @@ export function simulate(options) {
 			} else if (action.action === 'manual') {
 				// As shipped: the AC on in the mode, Climate React pinned to it at the pod's target; either can fail
 				// HEAT starts from heat-to, COOL from cool-to (AutoClimateReact.selectManual)
-				const {
-					low, high
-				} = climateReactThresholds(action.value, action.value === 'HEAT' ? rangeOf(pod).low : rangeOf(pod).high, settings.thresholds)
+				const running = pod.sensibo.on ? pod.sensibo.mode : null
+				// sharedOutdoorUnit: the plugin steps at once (stepNow) and holds the start; StateHandler's command goes out
+				// as off in the mode
+				const held = startBlocked(action.value, running, othersOf(pod), settings.sharedOutdoorUnit)
 
 				pod.auto = false
 				pod.manualMode = action.value
+				pod.manualTarget = action.value === 'HEAT' ? rangeOf(pod).low : rangeOf(pod).high
+				pod.memory = {
+					...pod.memory,
+					manualHold: held ? action.value : null
+				}
+				pod.manualBlocked = held
 				// The user's own pick: exempt from the gap like a user transition
 				pod.userTransitions.push(now)
 
 				if (!fails(pod, 'climateReact', now)) {
 					pod.sensibo = {
 						...pod.sensibo,
-						climateReact: climateReactSetup(pod, {
-							enabled: true,
-							direction: action.value,
-							stopOnly: false,
-							low,
-							high
-						}, () => {
+						climateReact: climateReactSetup(pod, manualClimateReact(pod), () => {
 							return null
 						})
 					}
 				}
 
-				if (!fails(pod, 'ac', now)) {
-					setAc(pod, true, action.value, 'user', now, null)
+				if ((!held || pod.sensibo.on) && !fails(pod, 'ac', now)) {
+					setAc(pod, !held, action.value, 'user', now, null)
 				}
 			} else if (action.action === 'auto') {
 				pod.auto = true
@@ -995,6 +1036,7 @@ export function simulate(options) {
 				active: pod.active,
 				auto: pod.auto,
 				manualMode: pod.manualMode,
+				manualTarget: pod.manualTarget,
 				range: rangeOf(pod),
 				room: reading.value,
 				readingTime: reading.time,
@@ -1009,16 +1051,7 @@ export function simulate(options) {
 					changedAt: pod.sensibo.changedAt ?? null
 				},
 				// Pods refresh 15 s apart in one 90 s cycle: the others' latest step counts as earlier in this pass
-				otherPods: pods.filter(other => {
-					return other !== pod
-				}).map(other => {
-					return {
-						on: other.sensibo.on,
-						mode: other.sensibo.mode,
-						climateReact: other.sensibo.climateReact,
-						armed: other.active && other.auto ? other.memory.direction : null
-					}
-				})
+				otherPods: othersOf(pod)
 			}
 		}
 		let observation = observe()
@@ -1026,7 +1059,7 @@ export function simulate(options) {
 		const runningBefore = pod.memory.acRun?.mode ?? null
 		let result = step(pod.memory, observation, settings, now)
 
-		pod.blockedSeen = blockedModes(observation, result.wanted)
+		pod.blockedSeen = blockedModes(observation, result.wanted, pod)
 
 		pod.memory = result.memory
 
@@ -1109,8 +1142,67 @@ export function simulate(options) {
 
 			return pod.fanChoice[mode]
 		}
+		const manual = pod.active && !pod.auto && pod.manualMode ? pod.manualMode : null
+
+		if (result.events.some(event => {
+			return event.type === 'group' || event.type === 'hold'
+		}) || (manual && pod.memory.manualHold === manual)) {
+			pod.heldSteps++
+		}
+
+		// Manual COOL/HEAT: Climate React written again (StateManager.updateClimateReact) on a hold or release, or while
+		// Sensibo does not have it (resendClimateReactIfNeeded, every 3 minutes)
+		if (manual && !climateReactMatches(pod.sensibo.climateReact, manualClimateReact(pod), settings.thresholds.usesFahrenheit)) {
+			const wantedSetup = manualClimateReact(pod)
+			const holdChanged = result.events.some(event => {
+				return event.type === 'hold' || event.type === 'release'
+			})
+
+			if (holdChanged || due(pod, 'climateReact', JSON.stringify(wantedSetup), now)) {
+				const ok = !fails(pod, 'climateReact', now)
+
+				pod.sends.push({
+					time: now,
+					what: `climateReact ${manual} manual${wantedSetup.stopOnly ? ' stop-only' : ''}`,
+					ok,
+					latched: false
+				})
+
+				if (ok) {
+					pod.sensibo = {
+						...pod.sensibo,
+						climateReact: climateReactSetup(pod, wantedSetup, () => {
+							return null
+						})
+					}
+					pod.climateReactWritten = true
+				}
+			}
+		}
 
 		send(pod, result.wanted, now, fanFor)
+
+		// sharedOutdoorUnit in manual COOL/HEAT: once the other pods no longer run the opposite mode, a room still short of
+		// its stop line is started in this refresh (unless the command failed)
+		const blockedNow = !!manual && startBlocked(manual, pod.sensibo.on ? pod.sensibo.mode : null, othersOf(pod), settings.sharedOutdoorUnit)
+
+		if (manual && pod.manualBlocked && !blockedNow && !(pod.sensibo.on && pod.sensibo.mode === manual)) {
+			const stop = climateReactThresholds(manual, pod.manualTarget, settings.thresholds).stop
+			const short = manual === 'HEAT' ? reading.value < stop - 1e-9 : reading.value > stop + 1e-9
+			const failed = pod.sends.slice(sentBefore).some(sent => {
+				return !sent.ok
+			})
+
+			if (short && !failed && now - reading.time <= 10 * MINUTE) {
+				pod.lateReleases.push({
+					time: now,
+					mode: manual,
+					room: reading.value
+				})
+			}
+		}
+
+		pod.manualBlocked = blockedNow
 
 		// AutoClimateReact.onRefresh: a write that landed is assumed in Sensibo's report and the policy steps once more
 		if (pod.sends.slice(sentBefore).some(sent => {
@@ -1122,7 +1214,7 @@ export function simulate(options) {
 				firstStep: false
 			}
 			result = step(pod.memory, observation, settings, now)
-			pod.blockedSeen = blockedModes(observation, result.wanted)
+			pod.blockedSeen = blockedModes(observation, result.wanted, pod)
 			pod.memory = result.memory
 			send(pod, result.wanted, now, fanFor)
 		}

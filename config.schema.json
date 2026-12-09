@@ -243,7 +243,7 @@
 			},
 			"sharedOutdoorUnit": {
 				"title": "Climate React As Auto: ACs Share One Outdoor Unit",
-				"description": "AUTO does not start one AC cooling or heating while another AC runs the opposite mode, and holds that AC's Climate React to its stop side until the other AC stops. Modes picked by hand are not limited",
+				"description": "An AC never starts cooling or heating while another AC runs the opposite mode, whether AUTO, HEAT or COOL picked in HomeKit, or Climate React asks; it starts once that AC stops. An AC already running is not stopped",
 				"type": "boolean",
 				"default": false,
 				"required": false

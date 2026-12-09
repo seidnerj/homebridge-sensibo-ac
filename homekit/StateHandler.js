@@ -50,6 +50,13 @@ export function sensiboFormattedACState(device, state, brokenThermostat) {
 	// Only swing positions this AC takes in the mode (verticalSwing, horizontalSwing in the config)
 	gateSwingFields(device, mode, acState)
 
+	// sharedOutdoorUnit: a start against another pod running the opposite mode goes out as off in the mode, so the AC
+	// does not start and HomeKit keeps the chosen mode; AutoClimateReact starts it once released
+	if (acState.on && device.autoClimateReact?.startHeld(mode)) {
+		device.log.easyDebug(`${device.name} - ${mode} start held for the shared outdoor unit, sent as off`)
+		acState.on = false
+	}
+
 	// device.log.easyDebug(`${device.name} -> sensiboFormattedACState acState: ${JSON.stringify(acState, null, 4)}`)
 
 	return acState

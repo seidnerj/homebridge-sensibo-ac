@@ -3,7 +3,7 @@ import {
 } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-	climateReactMatches, climateReactStates, initialMemory, lastMode, legacyDirection, migrateMemory, resumeAfterOutage, startAllowed, step
+	climateReactMatches, climateReactStates, initialMemory, lastMode, legacyDirection, migrateMemory, resumeAfterOutage, startAllowed, startBlocked, step
 } from '../homekit/autoPolicy.js'
 import { rangeThresholds } from '../homekit/climateReactThresholds.js'
 
@@ -17,6 +17,8 @@ const RANGE = {
 const settings = {
 	thresholds: {
 		usesFahrenheit: false,
+		overshoot: 1,
+		restartDrift: 1,
 		offset: 0
 	},
 	switchDelay: 15 * MINUTE,
@@ -707,6 +709,162 @@ test('sharedOutdoorUnit: a side whose mode is blocked is held stop-only, so Clim
 		otherPods: heating,
 		reported: ac(false, 'COOL', 'COOL')
 	}]])[0].wanted.climateReact.stopOnly, false)
+})
+
+describe('sharedOutdoorUnit: startBlocked decides whether a start in a mode is held', () => {
+	const heating = {
+		name: 'Master Bedroom',
+		on: true,
+		mode: 'HEAT',
+		climateReact: null,
+		armed: null
+	}
+
+	test('held: another pod runs the opposite mode', () => {
+		assert.equal(startBlocked('COOL', null, [heating], true), true)
+	})
+
+	test('never held: the setting off, the same mode, a pod off or in FAN or DRY, or this AC already running the mode', () => {
+		assert.equal(startBlocked('COOL', null, [heating], false), false)
+		assert.equal(startBlocked('HEAT', null, [heating], true), false)
+		assert.equal(startBlocked('COOL', null, [{
+			...heating,
+			on: false
+		}], true), false)
+
+		for (const mode of ['FAN', 'DRY']) {
+			assert.equal(startBlocked('COOL', null, [{
+				...heating,
+				mode
+			}], true), false, mode)
+			assert.equal(startBlocked('HEAT', null, [{
+				...heating,
+				mode
+			}], true), false, mode)
+		}
+
+		assert.equal(startBlocked('COOL', 'COOL', [heating], true), false)
+		assert.equal(startBlocked('FAN', null, [heating], true), false)
+	})
+})
+
+describe('sharedOutdoorUnit: manual COOL/HEAT', () => {
+	const heating = {
+		name: 'Master Bedroom',
+		on: true,
+		mode: 'HEAT',
+		climateReact: null,
+		armed: null
+	}
+	const manualCool = {
+		auto: false,
+		manualMode: 'COOL',
+		manualTarget: 24,
+		reported: {
+			on: false,
+			mode: 'COOL'
+		}
+	}
+
+	test('a COOL start against a heating pod is held once, and released with a start while the room is above the stop line', () => {
+		const results = run(initialMemory(null), [
+			[0, {
+				...manualCool,
+				room: 26,
+				otherPods: [heating]
+			}],
+			[1.5, {
+				...manualCool,
+				room: 26,
+				otherPods: [heating]
+			}],
+			[3, {
+				...manualCool,
+				room: 26,
+				otherPods: [{
+					...heating,
+					on: false
+				}]
+			}]
+		], shared)
+
+		assert.deepEqual(results[0].events.filter(event => {
+			return event.type === 'hold'
+		}), [{
+			type: 'hold',
+			reason: 'COOL held, Master Bedroom is heating on the shared outdoor unit'
+		}])
+		assert.equal(results[0].memory.manualHold, 'COOL')
+		assert.equal(results[0].wanted.ac, null, 'the hold sends nothing itself')
+		assert.equal(results[0].wanted.climateReact, null)
+		assert.deepEqual(results[1].events, [], 'logged once per hold')
+		assert.deepEqual(results[2].events, [{
+			type: 'release',
+			reason: 'COOL no longer held'
+		}])
+		assert.equal(results[2].memory.manualHold, null)
+		assert.deepEqual(results[2].wanted.ac, {
+			on: true,
+			mode: 'COOL'
+		})
+	})
+
+	test('released with the room already past the stop line: no start, Climate React starts it when the room rises', () => {
+		const results = run(initialMemory(null), [
+			[0, {
+				...manualCool,
+				room: 22.5,
+				otherPods: [heating]
+			}],
+			[1.5, {
+				...manualCool,
+				room: 22.5,
+				otherPods: []
+			}]
+		], shared)
+
+		assert.equal(results[0].memory.manualHold, 'COOL')
+		assert.equal(results[1].memory.manualHold, null)
+		assert.equal(results[1].wanted.ac, null)
+	})
+
+	test('never held: the AC already cooling, the setting off, or the user leaving the mode', () => {
+		const running = run(initialMemory(null), [[0, {
+			...manualCool,
+			room: 26,
+			otherPods: [heating],
+			reported: {
+				on: true,
+				mode: 'COOL'
+			}
+		}]], shared)[0]
+
+		assert.equal(running.memory.manualHold, null)
+		assert.equal(running.wanted.ac, null)
+		assert.equal(run(initialMemory(null), [[0, {
+			...manualCool,
+			room: 26,
+			otherPods: [heating]
+		}]])[0].memory.manualHold, null)
+
+		const left = run(initialMemory(null), [
+			[0, {
+				...manualCool,
+				room: 26,
+				otherPods: [heating]
+			}],
+			[1.5, {
+				auto: true,
+				room: 26,
+				otherPods: []
+			}]
+		], shared)[1]
+
+		assert.equal(left.memory.manualHold, null)
+		assert.ok(!left.events.some(event => {
+			return event.type === 'release'
+		}), 'leaving the mode is no release')
+	})
 })
 
 test('manual COOL/HEAT: nothing is AUTO\'s to set', () => {

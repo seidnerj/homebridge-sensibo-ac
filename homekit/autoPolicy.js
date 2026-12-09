@@ -17,7 +17,9 @@
  * Climate React to that side first.
  */
 
-import { rangeThresholds } from './climateReactThresholds.js'
+import {
+	climateReactThresholds, rangeThresholds
+} from './climateReactThresholds.js'
 
 const MINUTE = 60 * 1000
 const HOUR = 60 * MINUTE
@@ -79,6 +81,7 @@ const MEMORY_VERSION = 2
  *
  * @typedef {Object} OtherPod  another pod on the same account (outdoor unit); a start queued earlier in this pass
  *   counts as on
+ * @property {string}                  [name]  for the log
  * @property {boolean}                 on
  * @property {null|string}             mode
  * @property {null|ClimateReactSetup}  climateReact
@@ -93,6 +96,8 @@ const MEMORY_VERSION = 2
  * @property {boolean}           active          HomeKit Active
  * @property {boolean}           auto            AUTO selected; false with active is manual COOL/HEAT
  * @property {null|Direction}    manualMode      the manual mode, when not auto
+ * @property {null|number}       [manualTarget]  the manual mode's target, °C (sharedOutdoorUnit: where a held start
+ *   would stop)
  * @property {Range}             range
  * @property {number}            room            latest reading, °C
  * @property {number}            readingTime     epoch milliseconds of that reading
@@ -103,8 +108,8 @@ const MEMORY_VERSION = 2
  * @property {boolean}           [firstStep]     the plugin's first step for this pod since it started (a restart)
  *
  * @typedef {Object} Settings
- * @property {{usesFahrenheit: boolean, offset: number}} thresholds  as for rangeThresholds (overshoot and restart
- *   drift are manual COOL/HEAT's)
+ * @property {{usesFahrenheit: boolean, offset: number, overshoot?: number, restartDrift?: number}} thresholds  as for
+ *   rangeThresholds; overshoot and restart drift are manual COOL/HEAT's (climateReactThresholds)
  * @property {number}   switchDelay        autoModeSwitchDelay, milliseconds: how long the AC must be off after a run
  *   before the opposite mode starts
  * @property {boolean}  sharedOutdoorUnit  no start against another pod running the other mode
@@ -150,6 +155,7 @@ const MEMORY_VERSION = 2
  *   start was seen; the next step with a usable reading decides whether the run is stopped
  * @property {null|Direction}                   stopRun         stopInsideRange: the run being turned off (until Sensibo
  *   reports it off, or the room leaves the range past that mode's own line)
+ * @property {null|Direction}                   manualHold      sharedOutdoorUnit: the manual mode whose start is held
  *
  * @typedef {Object} WantedClimateReact
  * @property {boolean}         enabled
@@ -183,6 +189,25 @@ export function opposite(direction) {
  */
 function isDirection(value) {
 	return value === 'COOL' || value === 'HEAT'
+}
+
+/**
+ * sharedOutdoorUnit: whether a start in `mode` is held now. Held: another pod runs the opposite mode (Sensibo reports
+ * it on in HEAT or COOL) and this AC does not already run `mode`. Never held: the setting off, FAN, DRY, off.
+ * @param   {string}          mode     the mode to start
+ * @param   {null|string}     running  the mode this AC runs, null when off
+ * @param   {OtherPod[]}      otherPods
+ * @param   {boolean}         sharedOutdoorUnit
+ * @returns {boolean}
+ */
+export function startBlocked(mode, running, otherPods, sharedOutdoorUnit) {
+	if (!sharedOutdoorUnit || !isDirection(mode) || running === mode) {
+		return false
+	}
+
+	return otherPods.some(pod => {
+		return pod.on && pod.mode === opposite(mode)
+	})
 }
 
 /**
@@ -222,7 +247,8 @@ export function initialMemory(direction) {
 		lastStop: null,
 		lastForcedOff: null,
 		stopPending: false,
-		stopRun: null
+		stopRun: null,
+		manualHold: null
 	}
 }
 
@@ -313,7 +339,8 @@ export function migrateMemory(stored, legacyDirection, lastMode, now) {
 			: null,
 		lastForcedOff: timer(saved.lastForcedOff),
 		stopPending: !!saved.stopPending,
-		stopRun: isDirection(saved.stopRun) ? saved.stopRun : null
+		stopRun: isDirection(saved.stopRun) ? saved.stopRun : null,
+		manualHold: isDirection(saved.manualHold) ? saved.manualHold : null
 	}
 }
 
@@ -749,6 +776,68 @@ function stopInsideRange(memory, running, usable, room, lines, settings, events)
 }
 
 /**
+ * Manual COOL/HEAT: StateHandler and Climate React run the AC as shipped; AUTO sets nothing. With sharedOutdoorUnit the
+ * mode's start is held while another pod runs the opposite one (logged once; the caller writes Climate React without
+ * its start side and StateHandler's sends go out off). When it is released, the AC is started if the room has not
+ * reached the mode's stop line (what the user's pick would have done), and Climate React gets its start side back.
+ * Leaving the mode ends a hold without a start.
+ * @param   {Memory}          memory    changed in place
+ * @param   {Observation}     observation
+ * @param   {null|Direction}  running
+ * @param   {Settings}        settings
+ * @param   {boolean}         valid     the reading can be acted on
+ * @param   {PolicyEvent[]}   events
+ * @returns {Wanted}
+ */
+function manualWanted(memory, observation, running, settings, valid, events) {
+	const mode = observation.manualMode
+	const held = mode !== null && startBlocked(mode, running, observation.otherPods, settings.sharedOutdoorUnit) ? mode : null
+	/** @type {Wanted} */
+	const wanted = {
+		ac: null,
+		climateReact: null,
+		force: null,
+		climateReactEveryRefresh: false
+	}
+
+	if (held !== null && memory.manualHold !== held) {
+		const other = observation.otherPods.find(pod => {
+			return pod.on && pod.mode === opposite(held)
+		})
+
+		events.push({
+			type: 'hold',
+			reason: `${held} held, ${other?.name ?? 'another AC'} is ${held === 'COOL' ? 'heating' : 'cooling'} on the shared outdoor unit`
+		})
+	} else if (held === null && mode !== null && memory.manualHold === mode) {
+		events.push({
+			type: 'release',
+			reason: `${mode} no longer held`
+		})
+
+		const target = observation.manualTarget
+		const thresholds = {
+			usesFahrenheit: settings.thresholds.usesFahrenheit,
+			overshoot: settings.thresholds.overshoot ?? 0,
+			restartDrift: settings.thresholds.restartDrift ?? 0,
+			offset: settings.thresholds.offset
+		}
+		const stop = Number.isFinite(target) ? climateReactThresholds(mode, target, thresholds).stop : null
+
+		if (valid && running === null && stop !== null && (mode === 'HEAT' ? observation.room < stop - 1e-9 : observation.room > stop + 1e-9)) {
+			wanted.ac = {
+				on: true,
+				mode
+			}
+		}
+	}
+
+	memory.manualHold = held
+
+	return wanted
+}
+
+/**
  * What the AC and Climate React should be doing, and any (would-be) force-send for a missed IR command
  * @param   {Memory}        memory
  * @param   {Observation}   observation
@@ -768,6 +857,11 @@ function wantedState(memory, observation, settings, missedStop, valid, now, even
 		high: null
 	}
 	const { reported } = observation
+
+	// A manual hold ends with the manual mode (see manualWanted)
+	if (!observation.active || observation.auto) {
+		memory.manualHold = null
+	}
 
 	// Not active: the AC is left alone, except that the user's Active off holds it off until Sensibo reports it off with
 	// Climate React disabled; for 45 minutes after that stop, a lost stop is looked for
@@ -793,26 +887,20 @@ function wantedState(memory, observation, settings, missedStop, valid, now, even
 		return left
 	}
 
+	/** @type {null|Direction} */
+	const running = reported.on && isDirection(reported.mode) ? reported.mode : null
+
 	if (!observation.auto) {
-		return {
-			ac: null,
-			climateReact: null,
-			force: null,
-			climateReactEveryRefresh: false
-		}
+		return manualWanted(memory, observation, running, settings, valid, events)
 	}
 
 	const { room } = observation
-	/** @type {null|Direction} */
-	const running = reported.on && isDirection(reported.mode) ? reported.mode : null
 	const lines = rangeThresholds('HEAT', observation.range, settings.thresholds)
 	// Rules 1-3: a mode is wanted when the room is past its line; on a line nothing starts
 	/** @type {null|Direction} */
 	const past = !valid ? null : room < lines.low - 1e-9 ? 'HEAT' : room > lines.high + 1e-9 ? 'COOL' : null
 	const blocked = /** @param {Direction} mode */ mode => {
-		return settings.sharedOutdoorUnit && observation.otherPods.some(pod => {
-			return pod.on && pod.mode === opposite(mode)
-		})
+		return startBlocked(mode, running, observation.otherPods, settings.sharedOutdoorUnit)
 	}
 	/** @type {null|Direction} */
 	let due = null

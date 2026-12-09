@@ -1,5 +1,5 @@
 import {
-	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, persistedMemory, resumeAfterOutage, step
+	climateReactMatches, climateReactStates, legacyDirection, migrateMemory, persistedMemory, resumeAfterOutage, startBlocked, step
 } from './autoPolicy.js'
 import {
 	climateReactThresholds, rangeThresholds, targetFromThresholds, thresholdSettings
@@ -898,6 +898,7 @@ export default class AutoClimateReact {
 		}
 
 		return {
+			name: this.device.name,
 			on: this.reported.on,
 			mode: this.reported.mode,
 			climateReact: this.reported.climateReact,
@@ -920,6 +921,28 @@ export default class AutoClimateReact {
 			.filter(pod => {
 				return pod !== null
 			})
+	}
+
+	/**
+	 * sharedOutdoorUnit: whether a start of this AC in `mode` is held now (autoPolicy.startBlocked, against the other
+	 * pods as last reported)
+	 * @param   {string}  mode
+	 * @returns {boolean}
+	 */
+	startHeld(mode) {
+		const running = this.reported?.on ? this.reported.mode : null
+
+		return startBlocked(mode, running, this.otherPods(null), !!this.platform.sharedOutdoorUnit)
+	}
+
+	/**
+	 * Manual COOL/HEAT's target, °C, from the plugin's cached copy of the device (not the proxy, which would refresh)
+	 * @returns {null|number}
+	 */
+	manualTarget() {
+		const target = this.platform.cachedState.devices?.[this.device.id]?.targetTemperature
+
+		return Number.isFinite(target) ? target : null
 	}
 
 	/**
@@ -954,6 +977,7 @@ export default class AutoClimateReact {
 			active: this.state.active,
 			auto: this.state.auto,
 			manualMode: !this.state.auto && isDirection(manualMode) ? manualMode : null,
+			manualTarget: this.manualTarget(),
 			range: {
 				low: this.state.heatTo,
 				high: this.state.coolTo
@@ -1044,7 +1068,10 @@ export default class AutoClimateReact {
 			].filter(part => {
 				return part !== null
 			})
-			const text = `${prefix} ${event.type}${parts.length ? `: ${parts.join(', ')}` : ''}`
+			// A sharedOutdoorUnit hold and its release read as a sentence
+			const text = event.type === 'hold' || event.type === 'release'
+				? `${prefix} ${event.reason}`
+				: `${prefix} ${event.type}${parts.length ? `: ${parts.join(', ')}` : ''}`
 
 			if (DEDUPED_EVENTS.has(event.type)) {
 				present.add(event.type)
@@ -1075,6 +1102,8 @@ export default class AutoClimateReact {
 				case 'side':
 				case 'stop':
 				case 'wouldForce':
+				case 'hold':
+				case 'release':
 					log.info(text)
 					break
 				default:
@@ -1141,7 +1170,14 @@ export default class AutoClimateReact {
 			this.resendClimateReactIfNeeded(now)
 		}
 
+		const holdBefore = this.memory.manualHold
+
 		this.runStep(now, pass)
+
+		// sharedOutdoorUnit in manual COOL/HEAT: a hold writes Climate React without its start side, a release with it
+		if (this.memory.manualHold !== holdBefore && this.state.active && !this.state.auto) {
+			this.device.stateManager.updateClimateReact()
+		}
 
 		if (await this.deliver(now)) {
 			this.runStep(Date.now(), pass)
@@ -1393,7 +1429,8 @@ export default class AutoClimateReact {
 			...current,
 			active: on,
 			mode: sendMode,
-			targetTemperature: isDirection(sendMode) ? this.stopLine(sendMode) : current.targetTemperature
+			// Manual COOL/HEAT (a start after a sharedOutdoorUnit hold): the user's target
+			targetTemperature: !this.state.auto ? this.manualTarget() ?? current.targetTemperature : isDirection(sendMode) ? this.stopLine(sendMode) : current.targetTemperature
 		}
 	}
 
@@ -1422,6 +1459,11 @@ export default class AutoClimateReact {
 			}
 
 			if (!ac.force && (this.stateHandlerSends !== stamp || !this.wanted?.ac || acKey(this.wanted.ac) !== ac.key)) {
+				return false
+			}
+
+			// sharedOutdoorUnit: another pod started the opposite mode since the step
+			if (ac.on && this.startHeld(ac.mode)) {
 				return false
 			}
 
@@ -1752,6 +1794,11 @@ export default class AutoClimateReact {
 
 		if (Math.abs(smartMode.lowTemperatureThreshold - low) > 0.1 || Math.abs(smartMode.highTemperatureThreshold - high) > 0.1) {
 			return `thresholds ${smartMode.lowTemperatureThreshold}-${smartMode.highTemperatureThreshold}, expected ${low}-${high}`
+		}
+
+		// sharedOutdoorUnit: while the mode is held, Climate React has no start side
+		if (this.memory.manualHold === mode) {
+			return starting?.on ? `it can start the AC in ${mode}, which is held` : null
 		}
 
 		if (!starting?.on || starting.mode !== mode.toLowerCase()) {

@@ -20,16 +20,17 @@ import {
 	onWhileActiveOff, SEASONS, SEEDS, switchOutcomes, switchSim, TARGET, WIDTH
 } from './userSwitch.js'
 
-for (const [season, stopInsideRange] of SEASONS.flatMap(each => {
-	return [[each, false], [each, true]]
+// sharedOutdoorUnit on as in the house, and off once
+for (const [season, stopInsideRange, sharedOutdoorUnit] of SEASONS.flatMap(each => {
+	return [[each, false, true], [each, true, true], [each, false, false]]
 })) {
-	test(`users switch the house's rooms into AUTO (${season.name}, autoStopInsideRange ${stopInsideRange ? 'on' : 'off'}, ${SEEDS.length} seeds)`, t => {
+	test(`users switch the house's rooms into AUTO (${season.name}, autoStopInsideRange ${stopInsideRange ? 'on' : 'off'}, sharedOutdoorUnit ${sharedOutdoorUnit ? 'on' : 'off'}, ${SEEDS.length} seeds)`, t => {
 		const failures = []
 		const outcomes = []
 		const cost = emptyCost()
 
 		for (const seed of SEEDS) {
-			const sim = switchSim(season, seed, stopInsideRange)
+			const sim = switchSim(season, seed, stopInsideRange, sharedOutdoorUnit)
 
 			try {
 				assertRangeModel(sim, `seed ${seed}`)

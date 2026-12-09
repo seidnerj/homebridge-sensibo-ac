@@ -1641,7 +1641,8 @@ describe('AUTO wiring: sharedOutdoorUnit across two pods', () => {
 				on: true,
 				mode
 			}),
-			id: 'pod2'
+			id: 'pod2',
+			room: { name: 'Master Bedroom' }
 		}
 		const neighbor = new AirConditioner(raw, ac.platform)
 
@@ -1755,5 +1756,103 @@ describe('AUTO wiring: sharedOutdoorUnit across two pods', () => {
 		assert.equal(startingSetups(ac.climateReactSends().slice(before), 'cool').length, 1)
 		assert.equal(ac.sensibo.on, true)
 		assert.equal(ac.sensibo.mode, 'cool')
+	})
+
+	test('manual COOL picked while another pod heats: no AC start, Climate React without its start side, one log line; the start follows the release', async () => {
+		const ac = autoAc({ sharedOutdoorUnit: true }, {
+			on: false,
+			mode: 'cool',
+			room: 26
+		})
+		const logged = []
+
+		ac.platform.log.info = message => {
+			logged.push(message)
+		}
+		await ac.refresh()
+
+		const neighbor = neighborRunning(ac, 'heat')
+
+		await pressMode(ac.ac, TargetHeaterCoolerState.COOL)
+		await flushCommands()
+		await ac.auto.queue
+		await settle()
+
+		const held = ac.climateReactSends().at(-1)
+
+		assert.deepEqual(ac.acSends().filter(send => {
+			return send.on
+		}), [])
+		assert.equal(ac.sensibo.on, false)
+		assert.equal(ac.sensibo.mode, 'cool', 'the off carries the chosen mode, so HomeKit keeps showing it')
+		assert.equal(held.enabled, true)
+		assert.equal(held.highTemperatureState, null, 'no start side')
+		assert.equal(held.lowTemperatureState.on, false)
+		assert.equal(held.lowTemperatureState.mode, 'cool')
+		assert.equal(ac.ac.HeaterCoolerService.getCharacteristic(TargetHeaterCoolerState).value, TargetHeaterCoolerState.COOL)
+
+		// Refreshes while held: no start, no second log line, and Climate React is not sent its start side again
+		await run(ac, 6, 0)
+		assert.deepEqual(ac.acSends().filter(send => {
+			return send.on
+		}), [])
+		assert.deepEqual(startingSetups(ac.climateReactSends(), 'cool'), [])
+		assert.deepEqual(logged.filter(message => {
+			return message.includes('held')
+		}), ['Study AC - Auto: COOL held, Master Bedroom AC is heating on the shared outdoor unit'])
+
+		// A target change and a repeat of a Climate React action while held go out as off too
+		await homeKitSet(ac.ac, 'CoolingThresholdTemperature', 23)
+		await flushCommands()
+		ac.ac.state._ = {
+			active: true,
+			mode: 'COOL'
+		}
+		await settle()
+		assert.deepEqual(ac.acSends().filter(send => {
+			return send.on
+		}), [])
+		assert.equal(ac.climateReactSends().at(-1).highTemperatureState, null)
+		assert.equal(ac.climateReactSends().at(-1).lowTemperatureThreshold, 22)
+
+		// The other pod stops: Climate React gets its start side back, then the AC starts (the room is above the stop line)
+		neighbor.autoClimateReact.observe({
+			...acDevice({
+				on: false,
+				mode: 'heat'
+			}),
+			id: 'pod2',
+			room: { name: 'Master Bedroom' }
+		})
+		mock.timers.tick(1.5 * MINUTE)
+		await ac.refresh()
+		await ac.auto.queue
+		await settle()
+
+		assert.equal(startingSetups(ac.climateReactSends(), 'cool').length, 1)
+		assert.equal(ac.sensibo.on, true)
+		assert.equal(ac.sensibo.mode, 'cool')
+		assert.ok(logged.includes('Study AC - Auto: COOL no longer held'))
+	})
+
+	test('manual HEAT running is never stopped by a later COOL elsewhere, and COOL picked next to a cooling pod is not held', async () => {
+		const ac = autoAc({ sharedOutdoorUnit: true }, {
+			on: true,
+			mode: 'heat',
+			room: 20
+		})
+
+		await pressMode(ac.ac, TargetHeaterCoolerState.HEAT)
+		await flushCommands()
+		await ac.refresh()
+		neighborRunning(ac, 'cool')
+		await run(ac, 3, 0)
+		assert.equal(ac.sensibo.on, true)
+		assert.equal(ac.auto.memory.manualHold, null)
+
+		// Switched to COOL by the user while the other pod cools: COOL is not held (same mode)
+		await pressMode(ac.ac, TargetHeaterCoolerState.COOL)
+		await flushCommands()
+		assert.equal(ac.auto.memory.manualHold, null)
 	})
 })

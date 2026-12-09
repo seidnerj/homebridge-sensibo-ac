@@ -136,6 +136,15 @@ function updateClimateReact(device, enableClimateReactAutoSetup) {
 	Object.assign(smartModeState.highTemperatureState, swingModes)
 	Object.assign(smartModeState.lowTemperatureState, swingModes)
 
+	// sharedOutdoorUnit: while the mode's start is held, Climate React only stops the AC (no start side)
+	if (device.autoClimateReact?.memory.manualHold === device.state.mode) {
+		if (device.state.mode === 'COOL') {
+			smartModeState.highTemperatureState = null
+		} else {
+			smartModeState.lowTemperatureState = null
+		}
+	}
+
 	// StateHandler is invoked as a Proxy, and therefore overwrites/intercepts the default get()/set() commands [traps]
 	// https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Proxy
 
