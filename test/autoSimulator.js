@@ -1210,8 +1210,8 @@ export function simulate(options) {
 }
 
 /**
- * Starts in one mode while AUTO is on within switchDelay of a run in the other ending (rule 4: the user's own changes
- * do not skip it)
+ * Starts in one mode while AUTO is on within switchDelay of a run in the other ending, with no run in the same mode
+ * between them (rule 4: the user's own changes do not skip it)
  * @param {Object} pod
  * @param {string[]} sources  which starts count: 'plugin', 'climateReact'
  * @param {number} switchDelay  milliseconds
@@ -1221,6 +1221,9 @@ export function gapViolations(pod, sources, switchDelay) {
 	return pod.starts.filter(start => {
 		return start.auto && sources.includes(start.source) && pod.ends.some(end => {
 			return end.mode === opposite(start.mode) && end.time <= start.time && start.time - end.time < switchDelay
+				&& !pod.ends.some(between => {
+					return between.mode === start.mode && between.time >= end.time && between.time <= start.time
+				})
 		})
 	})
 }

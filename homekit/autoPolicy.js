@@ -428,8 +428,8 @@ export function lastMode(memory) {
 }
 
 /**
- * Rule 4: `mode` may start unless the AC runs the opposite mode now, or a run in it ended less than switchDelay ago
- * (the user's own changes do not skip it). The same mode never waits.
+ * Rule 4: `mode` may start unless the AC runs the opposite mode now, or the last run was in the opposite mode and ended
+ * less than switchDelay ago (the user's own changes do not skip it). The mode that ran last never waits.
  * @param   {Memory}     memory
  * @param   {Direction}  mode
  * @param   {Reported}   reported
@@ -443,8 +443,9 @@ export function startAllowed(memory, mode, reported, switchDelay, now) {
 	}
 
 	const end = memory.lastRunEnd[opposite(mode)]
+	const own = memory.lastRunEnd[mode]
 
-	return end === null || end > now || now - end >= switchDelay
+	return end === null || end > now || (own !== null && own >= end) || now - end >= switchDelay
 }
 
 /**

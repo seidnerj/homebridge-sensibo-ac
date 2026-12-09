@@ -451,6 +451,42 @@ test('a manual run counts for the wait: AUTO after manual HEAT does not cool wit
 	assert.equal(results[2].wanted.climateReact.direction, 'HEAT', 'Climate React on the side that may start')
 })
 
+test('a manual HEAT run right after COOL: HEAT, which ran last, does not wait, and Climate React stays on its side', () => {
+	const results = run(initialMemory('COOL'), [
+		[0, {
+			room: 24.5,
+			reported: ac(true, 'COOL', 'COOL')
+		}],
+		[1.5, {
+			auto: false,
+			manualMode: 'HEAT',
+			room: 24,
+			reported: ac(true, 'HEAT', 'HEAT')
+		}],
+		[3, {
+			room: 24.1,
+			userTransition: true,
+			reported: ac(false, 'HEAT', 'HEAT')
+		}],
+		[4.5, {
+			room: 23.9,
+			reported: ac(false, 'HEAT', 'HEAT')
+		}],
+		[6, {
+			room: 23.9,
+			reported: ac(false, 'HEAT', 'HEAT')
+		}]
+	])
+
+	assert.deepEqual(results.slice(2).map(result => {
+		return result.wanted.climateReact.direction
+	}), ['HEAT', 'HEAT', 'HEAT'], 'no flip-flop')
+	assert.deepEqual(results[3].wanted.ac, {
+		on: true,
+		mode: 'HEAT'
+	})
+})
+
 test('switchDelay 0: the opposite mode starts at the next step', () => {
 	const zero = {
 		...settings,
