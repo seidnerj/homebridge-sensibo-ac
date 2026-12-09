@@ -614,6 +614,101 @@ test('Review Focus 5: a start opposite to another pod\'s running mode is held, a
 	}]])[0].wanted.ac.on, true)
 })
 
+test('sharedOutdoorUnit, live 9 Dec: past the top while another pod heats, the side stays HEAT and nothing can start COOL', () => {
+	const heating = [{
+		on: true,
+		mode: 'HEAT',
+		climateReact: null,
+		armed: null
+	}]
+	const [result] = run(initialMemory('HEAT'), [[0, {
+		room: 26.8,
+		otherPods: heating,
+		reported: ac(false, 'HEAT', 'HEAT')
+	}]], shared)
+	const climateReact = result.wanted.climateReact
+
+	assert.equal(result.wanted.ac.on, false)
+	assert.equal(result.memory.direction, 'HEAT', 'the side is not switched to the blocked mode')
+	assert.ok(!result.events.some(event => {
+		return event.type === 'side'
+	}))
+	assert.ok(result.events.some(event => {
+		return event.type === 'group' && event.reason === 'another pod runs HEAT: no COOL start'
+	}))
+	assert.ok(!(climateReact.enabled && climateReact.direction === 'COOL' && !climateReact.stopOnly), 'no Climate React setup that starts COOL')
+})
+
+test('sharedOutdoorUnit: a side whose mode is blocked is held stop-only, so Climate React cannot start it by itself', () => {
+	const heating = [{
+		on: true,
+		mode: 'HEAT',
+		climateReact: null,
+		armed: null
+	}]
+	const lines = rangeThresholds('COOL', RANGE, settings.thresholds)
+	const results = run(initialMemory('COOL'), [
+		// Inside the range, then past the top: the COOL side stays, its start side empty
+		[0, {
+			room: 25,
+			otherPods: heating,
+			reported: ac(false, 'COOL', 'COOL')
+		}],
+		[1.5, {
+			room: 26.8,
+			otherPods: heating,
+			reported: ac(false, 'COOL', 'COOL')
+		}],
+		// The other pod stopped: the full COOL setup again, the start once Sensibo holds it
+		[3, {
+			room: 26.8,
+			otherPods: [{
+				...heating[0],
+				on: false
+			}],
+			reported: ac(false, 'COOL', 'COOL')
+		}]
+	], shared)
+	const stopOnly = {
+		enabled: true,
+		direction: 'COOL',
+		stopOnly: true,
+		low: lines.low,
+		high: lines.high
+	}
+
+	assert.deepEqual(results[0].wanted.climateReact, stopOnly)
+	assert.equal(results[0].wanted.ac.on, false)
+	assert.deepEqual(results[1].wanted.climateReact, stopOnly)
+	assert.equal(results[1].wanted.ac.on, false)
+	assert.equal(results[1].memory.direction, 'COOL')
+	assert.ok(results[1].events.some(event => {
+		return event.type === 'group'
+	}))
+	assert.deepEqual(results[2].wanted.climateReact, {
+		...stopOnly,
+		stopOnly: false
+	})
+	assert.deepEqual(results[2].wanted.ac, {
+		on: true,
+		mode: 'COOL'
+	})
+
+	// A run in the blocked mode keeps its full setup (Climate React stops it), and without the setting nothing changes
+	const running = run(initialMemory('COOL'), [[0, {
+		room: 26.8,
+		otherPods: heating,
+		reported: ac(true, 'COOL', 'COOL')
+	}]], shared)[0]
+
+	assert.equal(running.wanted.climateReact.stopOnly, false)
+	assert.equal(run(initialMemory('COOL'), [[0, {
+		room: 25,
+		otherPods: heating,
+		reported: ac(false, 'COOL', 'COOL')
+	}]])[0].wanted.climateReact.stopOnly, false)
+})
+
 test('manual COOL/HEAT: nothing is AUTO\'s to set', () => {
 	const [result] = run(initialMemory('HEAT'), [[0, {
 		auto: false,

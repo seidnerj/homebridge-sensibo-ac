@@ -3,6 +3,7 @@ import {
 } from 'node:test'
 import assert from 'node:assert/strict'
 import * as hap from 'hap-nodejs'
+import AirConditioner from '../homekit/AirConditioner.js'
 import axios, { AxiosError } from 'axios'
 import AutoClimateReact, {
 	climateReactSetupFrom, parseArmForces
@@ -1624,5 +1625,135 @@ describe('AUTO wiring: a range written while the HeaterCooler is off', () => {
 		assert.equal(ac.ac.state.active, true)
 		assert.equal(ac.sensibo.on, true)
 		assert.equal(ac.sensibo.mode, 'heat')
+	})
+})
+
+describe('AUTO wiring: sharedOutdoorUnit across two pods', () => {
+	/**
+	 * A second AC in AUTO's platform, observed running `mode` as Sensibo reports it
+	 * @param   {Object}  ac    from autoAc
+	 * @param   {string}  mode  Sensibo's mode, lower case
+	 * @returns {AirConditioner}
+	 */
+	function neighborRunning(ac, mode) {
+		const raw = {
+			...acDevice({
+				on: true,
+				mode
+			}),
+			id: 'pod2'
+		}
+		const neighbor = new AirConditioner(raw, ac.platform)
+
+		ac.platform.activeAccessories.push(neighbor)
+		neighbor.autoClimateReact.observe(raw)
+
+		return neighbor
+	}
+
+	/**
+	 * The Climate React writes that would start `mode` by themselves: enabled with that mode's on state
+	 * @param   {Object[]}  sends
+	 * @param   {string}    mode  lower case
+	 * @returns {Object[]}
+	 */
+	function startingSetups(sends, mode) {
+		return sends.filter(send => {
+			return send.enabled && [send.lowTemperatureState, send.highTemperatureState].some(state => {
+				return state?.on && state.mode === mode
+			})
+		})
+	}
+
+	test('live 9 Dec: past the top while another pod heats, no COOL start and no Climate React setup that starts COOL', async () => {
+		const ac = autoAc({ sharedOutdoorUnit: true }, {
+			on: false,
+			mode: 'heat',
+			room: 22
+		})
+
+		setRange(ac.auto, 23, 24)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await ac.refresh()
+		assert.equal(ac.sensibo.on, true, 'heats below the range')
+
+		// Heated to the top and stopped, then the room rests inside the range past the switch delay
+		ac.sensibo.room = 24
+		mock.timers.tick(1.5 * MINUTE)
+		await ac.refresh()
+		assert.equal(ac.sensibo.on, false)
+		ac.sensibo.room = 23.8
+		await run(ac, 18, 0)
+		assert.equal(ac.auto.memory.direction, 'HEAT')
+
+		neighborRunning(ac, 'heat')
+
+		const acBefore = ac.acSends().length
+		const climateReactBefore = ac.climateReactSends().length
+
+		ac.sensibo.room = 24.8
+		mock.timers.tick(1.5 * MINUTE)
+		await ac.refresh()
+		await run(ac, 6, 0)
+
+		assert.deepEqual(ac.acSends().slice(acBefore).filter(send => {
+			return send.on
+		}), [])
+		assert.deepEqual(startingSetups(ac.climateReactSends().slice(climateReactBefore), 'cool'), [])
+		assert.equal(ac.auto.memory.direction, 'HEAT', 'the side is not switched to the blocked mode')
+	})
+
+	test('a COOL side held while another pod heats is written stop-only, and the full setup and the start follow once it stops', async () => {
+		const ac = autoAc({ sharedOutdoorUnit: true }, {
+			on: false,
+			mode: 'cool',
+			room: 25
+		})
+
+		setRange(ac.auto, 23, 24)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await ac.refresh()
+		assert.equal(ac.sensibo.on, true, 'cools above the range')
+
+		// Cooled to the bottom and stopped: the COOL side is held, enabled
+		ac.sensibo.room = 22.8
+		mock.timers.tick(1.5 * MINUTE)
+		await ac.refresh()
+		assert.equal(ac.sensibo.on, false)
+		assert.equal(ac.auto.memory.direction, 'COOL')
+
+		const neighbor = neighborRunning(ac, 'heat')
+		const before = ac.climateReactSends().length
+
+		ac.sensibo.room = 23.5
+		mock.timers.tick(1.5 * MINUTE)
+		await ac.refresh()
+
+		const held = ac.climateReactSends().slice(before)
+
+		assert.equal(held.length, 1, JSON.stringify(held))
+		assert.equal(held[0].enabled, true)
+		assert.equal(held[0].highTemperatureState, null, 'no start side')
+		assert.equal(held[0].lowTemperatureState.on, false)
+		assert.equal(held[0].lowTemperatureState.mode, 'cool')
+
+		// Past the top: still no start, and nothing written that could start COOL
+		ac.sensibo.room = 24.8
+		await run(ac, 6, 0)
+		assert.equal(ac.sensibo.on, false)
+		assert.deepEqual(startingSetups(ac.climateReactSends().slice(before), 'cool'), [])
+
+		// The other pod stops: the full COOL setup, then the start
+		neighbor.autoClimateReact.observe({
+			...acDevice({
+				on: false,
+				mode: 'heat'
+			}),
+			id: 'pod2'
+		})
+		await run(ac, 3, 0)
+		assert.equal(startingSetups(ac.climateReactSends().slice(before), 'cool').length, 1)
+		assert.equal(ac.sensibo.on, true)
+		assert.equal(ac.sensibo.mode, 'cool')
 	})
 })

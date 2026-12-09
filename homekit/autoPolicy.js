@@ -154,7 +154,7 @@ const MEMORY_VERSION = 2
  * @typedef {Object} WantedClimateReact
  * @property {boolean}         enabled
  * @property {null|Direction}  direction
- * @property {boolean}         stopOnly  always false in the range model (kept for the setup's shape)
+ * @property {boolean}         stopOnly  no start side: only while sharedOutdoorUnit blocks the side's mode
  * @property {null|number}     low   °C
  * @property {null|number}     high  °C
  *
@@ -685,13 +685,14 @@ function detected(wanted, force, settings, events) {
 
 /**
  * The Climate React setup for one side of the range: HEAT starts below the bottom and stops above the top, COOL the
- * other way round
+ * other way round; stop-only leaves the start side empty
  * @param   {Direction}  side
  * @param   {Range}      range
  * @param   {Settings}   settings
+ * @param   {boolean}    stopOnly
  * @returns {WantedClimateReact}
  */
-function sideClimateReact(side, range, settings) {
+function sideClimateReact(side, range, settings, stopOnly) {
 	const {
 		low, high
 	} = rangeThresholds(side, range, settings.thresholds)
@@ -699,7 +700,7 @@ function sideClimateReact(side, range, settings) {
 	return {
 		enabled: true,
 		direction: side,
-		stopOnly: false,
+		stopOnly,
 		low,
 		high
 	}
@@ -851,7 +852,10 @@ function wantedState(memory, observation, settings, missedStop, valid, now, even
 		memory.direction = side
 	}
 
-	const climateReact = sideClimateReact(side, observation.range, settings)
+	// sharedOutdoorUnit: while another pod runs the opposite mode, a side the AC does not run is held stop-only. Climate
+	// React would otherwise start the blocked mode by itself, on a crossing or as soon as its setup is written with the
+	// room already past the line (Sensibo acts on the write, seen live on 9 Dec)
+	const climateReact = sideClimateReact(side, observation.range, settings, side !== running && blocked(side))
 	// Sensibo's AC changed after the reading (Climate React acted on a newer one): no start or stop until a newer reading
 	const behind = reported.changedAt !== null && reported.changedAt !== undefined && reported.changedAt > observation.readingTime
 
