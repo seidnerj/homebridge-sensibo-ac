@@ -12,9 +12,11 @@
  *    latch, the missed stop (force-off) and missed start checks. An offline or settling pod is not stepped (the caller).
  *
  * Climate React holds one side at a time: HEAT side = on in HEAT below low, off above high; COOL side = on in COOL above
- * high, off below low. Its lines act only on crossings, so the side is the mode that runs or ran last (which never
- * waits), and the plugin itself starts the other mode when the room is past its line and the wait is over, switching
- * Climate React to that side first.
+ * high, off below low. Its lines act only on crossings, so the side is the mode that runs; with the AC idle inside the
+ * range, the end the room is nearer (0.3 °C past the middle, a quarter of the range at most; near the middle the side
+ * held stays), so Climate React itself starts that mode at the crossing; a side whose mode is in the wait is not taken.
+ * The plugin starts a mode itself when the room is past its line and the wait is over, switching Climate React to that
+ * side first.
  */
 
 import { rangeThresholds } from './climateReactThresholds.js'
@@ -52,6 +54,9 @@ const READINGS_KEPT_MILLISECONDS = 30 * MINUTE
 // The room at a stop is read from this long of readings before it
 const STOP_READINGS_MILLISECONDS = 5 * MINUTE
 const MEMORY_VERSION = 2
+// With the AC idle inside the range, Climate React's side follows the nearer end once the room is this far past the
+// middle (°C; at most a quarter of the range)
+const SIDE_HYSTERESIS = 0.3
 
 /**
  * @typedef {'COOL'|'HEAT'} Direction
@@ -778,10 +783,18 @@ function wantedState(memory, observation, settings, missedStop, valid, now, even
 		}
 	}
 
-	// Climate React's side: the mode that runs, else the mode due to start, else the side it holds while that side may
-	// start (its own mode never waits), else the mode that ran last
+	// Climate React's side: the mode that runs, else the mode due to start, else (the AC idle inside the range) the end
+	// the room is nearer, so Climate React itself starts that mode the moment the room crosses its line. Near the middle
+	// the side held is kept, else the mode that ran last. A side whose mode may not start yet (the wait) is not taken.
+	const middle = (lines.low + lines.high) / 2
+	// The room must be this far past the middle (a quarter of the range at most, so a narrow range still switches before
+	// a line) before the side follows it: a steady room's readings spread about +/-0.15 °C (0.1 °C jitter, 0.1 rounding)
+	const hysteresis = Math.min(SIDE_HYSTERESIS, (lines.high - lines.low) / 4)
+	/** @type {null|Direction} */
+	const nearer = running || due || !valid ? null : room < middle - hysteresis - 1e-9 ? 'HEAT' : room > middle + hysteresis + 1e-9 ? 'COOL' : null
+	const nearerAllowed = nearer !== null && startAllowed(memory, nearer, reported, settings.switchDelay, now)
 	/** @type {Direction} */
-	let side = running ?? due ?? memory.direction ?? lastMode(memory) ?? (valid && room < (lines.low + lines.high) / 2 ? 'HEAT' : 'COOL')
+	let side = running ?? due ?? (nearerAllowed ? nearer : null) ?? memory.direction ?? lastMode(memory) ?? (valid && room < middle ? 'HEAT' : 'COOL')
 
 	if (!running && !due && !startAllowed(memory, side, reported, settings.switchDelay, now)) {
 		side = opposite(side)
@@ -792,7 +805,13 @@ function wantedState(memory, observation, settings, missedStop, valid, now, even
 			type: 'side',
 			from: memory.direction,
 			to: side,
-			reason: due === side ? `room past the ${side === 'HEAT' ? 'bottom' : 'top'} of the range` : running === side ? `the AC runs ${side}` : 'the mode that ran last'
+			reason: due === side
+				? `room past the ${side === 'HEAT' ? 'bottom' : 'top'} of the range`
+				: running === side
+					? `the AC runs ${side}`
+					: nearerAllowed && nearer === side
+						? `room nearer the ${side === 'HEAT' ? 'bottom' : 'top'} of the range`
+						: 'the mode that ran last'
 		})
 		memory.direction = side
 	}

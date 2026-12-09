@@ -144,9 +144,9 @@ test('rule 2: above the top cools at once', () => {
 	assert.equal(result.wanted.climateReact.direction, 'COOL')
 })
 
-test('rule 3: inside the range nothing starts, and the side set up stays armed for its own mode', () => {
+test('rule 3: inside the range nothing starts; Climate React takes the side of the nearer end, and keeps its side near the middle', () => {
 	for (const side of /** @type {const} */ (['HEAT', 'COOL'])) {
-		for (const room of [24, 24.5, 25.9, 26]) {
+		for (const [room, expected] of /** @type {const} */ ([[24, 'HEAT'], [24.5, 'HEAT'], [24.8, side], [25, side], [25.2, side], [25.9, 'COOL'], [26, 'COOL']])) {
 			const [result] = run(initialMemory(side), [[0, {
 				room,
 				reported: ac(false, side, side)
@@ -157,9 +157,93 @@ test('rule 3: inside the range nothing starts, and the side set up stays armed f
 				mode: null
 			}, `${side} at ${room}`)
 			assert.equal(result.wanted.climateReact.enabled, true)
-			assert.equal(result.wanted.climateReact.direction, side)
+			assert.equal(result.wanted.climateReact.direction, expected, `${side} side, room ${room}`)
 		}
 	}
+})
+
+test('the nearer end: readings jittering around the middle never move the side; 0.3 °C past it does, with a reason', () => {
+	const jitter = [24.9, 25.1, 24.8, 25.2, 25, 24.7, 25.3, 24.9].map((room, index) => {
+		return [index * 1.5, {
+			room,
+			reported: ac(false, 'COOL', 'COOL')
+		}]
+	})
+	const results = run(initialMemory('COOL'), jitter)
+
+	assert.deepEqual(results.flatMap(result => {
+		return result.events.filter(event => {
+			return event.type === 'side'
+		})
+	}), [])
+	assert.ok(results.every(result => {
+		return result.wanted.climateReact.direction === 'COOL'
+	}))
+
+	const [moved] = run(results.at(-1).memory, [[13.5, {
+		room: 24.6,
+		reported: ac(false, 'COOL', 'COOL')
+	}]])
+
+	assert.equal(moved.wanted.climateReact.direction, 'HEAT')
+	assert.deepEqual(moved.events.filter(event => {
+		return event.type === 'side'
+	}), [{
+		type: 'side',
+		from: 'COOL',
+		to: 'HEAT',
+		reason: 'room nearer the bottom of the range'
+	}])
+})
+
+test('the nearer end on a 1 °C range switches a quarter of the range from the middle, still before the line', () => {
+	const narrow = {
+		low: 24,
+		high: 25
+	}
+	const [kept] = run(initialMemory('COOL'), [[0, {
+		room: 24.3,
+		range: narrow,
+		reported: ac(false, 'COOL', 'COOL')
+	}]])
+	const [moved] = run(initialMemory('COOL'), [[0, {
+		room: 24.2,
+		range: narrow,
+		reported: ac(false, 'COOL', 'COOL')
+	}]])
+
+	assert.equal(kept.wanted.climateReact.direction, 'COOL')
+	assert.equal(moved.wanted.climateReact.direction, 'HEAT')
+	assert.equal(moved.wanted.ac.on, false)
+})
+
+test('the nearer end is not taken while its mode waits after the other mode\'s run, and is taken once the wait is over', () => {
+	const results = run(initialMemory('COOL'), [
+		[0, {
+			room: 24.3,
+			reported: ac(true, 'COOL', 'COOL')
+		}],
+		// COOL stopped at the bottom; the room sits near it
+		[1.5, {
+			room: 24.1,
+			reported: ac(false, 'COOL', 'COOL')
+		}],
+		[10, {
+			room: 24.2,
+			reported: ac(false, 'COOL', 'COOL')
+		}],
+		[17, {
+			room: 24.3,
+			reported: ac(false, 'COOL', 'COOL')
+		}]
+	])
+
+	assert.equal(results[1].wanted.climateReact.direction, 'COOL', 'HEAT waits after COOL')
+	assert.equal(results[2].wanted.climateReact.direction, 'COOL', 'HEAT still waits after COOL')
+	assert.equal(results[3].wanted.climateReact.direction, 'HEAT', 'the wait is over')
+	assert.ok(results.every(result => {
+		return !result.wanted.ac.on || result.wanted.ac.mode === 'COOL'
+	}))
 })
 
 test('Review Focus 3: on a line nothing starts, and a running HEAT stops at exactly the top', () => {
@@ -262,14 +346,15 @@ test('rule 4: after a HEAT run COOL waits switchDelay from the AC going off, the
 		mode: 'COOL'
 	})
 
-	// Back inside the range by the end of the wait: nothing starts
+	// Back inside the range by the end of the wait: nothing starts, and Climate React takes the COOL side, the end the
+	// room is nearer
 	const [inside] = run(results[2].memory, [[17, {
 		room: 25.9,
 		reported: ac(false, 'HEAT', 'HEAT')
 	}]])
 
 	assert.equal(inside.wanted.ac.on, false)
-	assert.equal(inside.wanted.climateReact.direction, 'HEAT')
+	assert.equal(inside.wanted.climateReact.direction, 'COOL')
 })
 
 test('HEAT side armed and the room above the top: Climate React turns the AC off, the plugin starts COOL after the wait', () => {
