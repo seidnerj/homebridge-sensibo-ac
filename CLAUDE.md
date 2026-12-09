@@ -119,7 +119,8 @@ documented in README.md and config.schema.json; this file covers how to work on 
   is held. AUTO holds the start and its side's Climate React stop-only. Manual COOL/HEAT holds it in the policy
   (`memory.manualHold`, `manualWanted`, which also starts the AC on release), and `StateManager.updateClimateReact`
   then writes Climate React without its start side. Every AC command goes through `sensiboFormattedACState`, which
-  sends a held start as off in that mode, so HomeKit keeps the mode.
+  sends a held start as off in that mode, so HomeKit keeps the mode. Two opposite runs started before the plugin saw
+  either: `ranFirst` (by `changedAt`, tie by pod id, unknown never stopped) turns the later one off and holds it.
 - Sensibo acts on a Climate React write at once: written with the room already past a threshold, it applies that
   side's state the same second (seen live 9 Dec). The simulator models it (`climateReactOnWrite`).
 - A Homebridge child bridge restarted by a SIGTERM to its process (log: `Got SIGTERM` then `Child bridge ended (code

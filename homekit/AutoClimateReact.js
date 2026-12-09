@@ -898,9 +898,11 @@ export default class AutoClimateReact {
 		}
 
 		return {
+			id: this.device.id,
 			name: this.device.name,
 			on: this.reported.on,
 			mode: this.reported.mode,
+			changedAt: this.reported.changedAt,
 			climateReact: this.reported.climateReact,
 			armed: pass !== null && this.armedPass === pass ? this.armedDirection : null
 		}
@@ -974,6 +976,7 @@ export default class AutoClimateReact {
 		const userTransition = this.userTransition
 		const wasOn = this.memory.lastStep === null ? null : this.lastStepOn
 		const result = step(this.memory, {
+			podId: this.device.id,
 			active: this.state.active,
 			auto: this.state.auto,
 			manualMode: !this.state.auto && isDirection(manualMode) ? manualMode : null,

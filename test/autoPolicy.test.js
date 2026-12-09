@@ -867,6 +867,101 @@ describe('sharedOutdoorUnit: manual COOL/HEAT', () => {
 	})
 })
 
+describe('sharedOutdoorUnit: two pods started opposite modes within one refresh, the later run is turned off', () => {
+	/**
+	 * Another pod heating since `changedAt`
+	 * @param {null|number} changedAt
+	 * @param {string} id
+	 * @returns {Object}
+	 */
+	const heatingSince = (changedAt, id) => {
+		return {
+			id,
+			name: 'Master Bedroom',
+			on: true,
+			mode: 'HEAT',
+			climateReact: null,
+			armed: null,
+			changedAt
+		}
+	}
+
+	test('AUTO: a COOL run that started after the other pod\'s HEAT is turned off and its side held stop-only', () => {
+		const [result] = run(initialMemory('COOL'), [[0, {
+			podId: 'pod1',
+			room: 26.8,
+			otherPods: [heatingSince(NOW - 60 * 1000, 'pod2')],
+			reported: {
+				...ac(true, 'COOL', 'COOL'),
+				changedAt: NOW - 30 * 1000
+			},
+			readingTime: NOW
+		}]], shared)
+
+		assert.deepEqual(result.wanted.ac, {
+			on: false,
+			mode: null
+		})
+		assert.equal(result.wanted.climateReact.stopOnly, true)
+		assert.ok(result.events.some(event => {
+			return event.type === 'group' && event.reason === 'Master Bedroom started HEAT first: COOL stopped'
+		}))
+	})
+
+	test('AUTO: the run that started first goes on; a tie goes to the lower pod id; an unknown start or the setting off stops nothing', () => {
+		const step0 = (changedAt, otherChangedAt, podId, otherId, using) => {
+			return run(initialMemory('COOL'), [[0, {
+				podId,
+				room: 26.8,
+				otherPods: [heatingSince(otherChangedAt, otherId)],
+				reported: {
+					...ac(true, 'COOL', 'COOL'),
+					changedAt
+				}
+			}]], using)[0].wanted.ac
+		}
+		const on = {
+			on: true,
+			mode: 'COOL'
+		}
+
+		assert.deepEqual(step0(NOW - 90 * 1000, NOW - 60 * 1000, 'pod1', 'pod2', shared), on)
+		assert.deepEqual(step0(NOW - 60 * 1000, NOW - 60 * 1000, 'pod1', 'pod2', shared), on)
+		assert.equal(step0(NOW - 60 * 1000, NOW - 60 * 1000, 'pod2', 'pod1', shared).on, false)
+		assert.deepEqual(step0(null, NOW - 60 * 1000, 'pod2', 'pod1', shared), on, 'not known when this run started')
+		assert.deepEqual(step0(NOW - 30 * 1000, null, 'pod2', 'pod1', shared), on, 'not known when the other run started')
+		assert.deepEqual(step0(NOW - 30 * 1000, NOW - 60 * 1000, 'pod1', 'pod2', settings), on)
+	})
+
+	test('manual COOL running after the other pod\'s HEAT is turned off and held', () => {
+		const [result] = run(initialMemory(null), [[0, {
+			podId: 'pod1',
+			auto: false,
+			manualMode: 'COOL',
+			manualTarget: 24,
+			room: 26,
+			otherPods: [heatingSince(NOW - 60 * 1000, 'pod2')],
+			reported: {
+				on: true,
+				mode: 'COOL',
+				changedAt: NOW - 30 * 1000
+			}
+		}]], shared)
+
+		assert.deepEqual(result.wanted.ac, {
+			on: false,
+			mode: null
+		})
+		assert.equal(result.memory.manualHold, 'COOL')
+		assert.deepEqual(result.events.filter(event => {
+			return event.type === 'hold'
+		}), [{
+			type: 'hold',
+			reason: 'COOL stopped and held, Master Bedroom started heating first on the shared outdoor unit'
+		}])
+	})
+})
+
 test('manual COOL/HEAT: nothing is AUTO\'s to set', () => {
 	const [result] = run(initialMemory('HEAT'), [[0, {
 		auto: false,

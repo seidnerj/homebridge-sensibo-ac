@@ -1630,7 +1630,7 @@ describe('AUTO wiring: a range written while the HeaterCooler is off', () => {
 
 describe('AUTO wiring: sharedOutdoorUnit across two pods', () => {
 	/**
-	 * A second AC in AUTO's platform, observed running `mode` as Sensibo reports it
+	 * A second AC in AUTO's platform, observed running `mode` as Sensibo reports it, since a minute ago
 	 * @param   {Object}  ac    from autoAc
 	 * @param   {string}  mode  Sensibo's mode, lower case
 	 * @returns {AirConditioner}
@@ -1642,7 +1642,8 @@ describe('AUTO wiring: sharedOutdoorUnit across two pods', () => {
 				mode
 			}),
 			id: 'pod2',
-			room: { name: 'Master Bedroom' }
+			room: { name: 'Master Bedroom' },
+			lastStateChange: { time: new Date(Date.now() - MINUTE).toISOString() }
 		}
 		const neighbor = new AirConditioner(raw, ac.platform)
 
@@ -1854,5 +1855,45 @@ describe('AUTO wiring: sharedOutdoorUnit across two pods', () => {
 		await pressMode(ac.ac, TargetHeaterCoolerState.COOL)
 		await flushCommands()
 		assert.equal(ac.auto.memory.manualHold, null)
+	})
+
+	test('a COOL run Climate React started after the other pod\'s HEAT run is turned off, held stop-only, and started again once that pod stops', async () => {
+		const ac = autoAc({ sharedOutdoorUnit: true }, {
+			on: false,
+			mode: 'cool',
+			room: 23.5
+		})
+
+		setRange(ac.auto, 23, 24)
+		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
+		await ac.refresh()
+		await run(ac, 18, 0)
+
+		// The other pod heats since before the refresh; Climate React started this one cooling just now
+		const neighbor = neighborRunning(ac, 'heat')
+
+		ac.sensibo.room = 24.8
+		ac.sensibo.on = true
+		ac.sensibo.mode = 'cool'
+		ac.sensibo.changed = Date.now()
+		mock.timers.tick(1.5 * MINUTE)
+		await ac.refresh()
+		await ac.auto.queue
+		await settle()
+
+		assert.equal(ac.sensibo.on, false, 'the later run is turned off')
+		assert.equal(ac.climateReactSends().at(-1).highTemperatureState, null, 'its side held stop-only')
+
+		neighbor.autoClimateReact.observe({
+			...acDevice({
+				on: false,
+				mode: 'heat'
+			}),
+			id: 'pod2',
+			room: { name: 'Master Bedroom' }
+		})
+		await run(ac, 3, 0)
+		assert.equal(ac.sensibo.on, true)
+		assert.equal(ac.sensibo.mode, 'cool')
 	})
 })

@@ -15,6 +15,8 @@ const READING_MINUTES = 1.5
 const SETTLE_WINDOW = 60 * MINUTE
 // An opposite start this soon after a run ended is counted
 const OPPOSITE_WINDOW = 3 * HOUR
+// sharedOutdoorUnit: two opposite runs on managed pods may overlap this long (the refresh that sees it, and the off)
+const RACE_WINDOW = 3 * MINUTE
 
 /**
  * @param {Object[]} entries  starts, sends or late starts
@@ -49,7 +51,8 @@ export function away(sim, pod, time) {
  * - with sharedOutdoorUnit, no plugin start against another pod running the other mode, and no Climate React start in
  *   a mode the pod's last step already saw blocked that way (a setup it left able to start that mode); in manual
  *   COOL/HEAT no start by the user's pick or the plugin against such a pod either, and a held room still short of its
- *   stop line is started in the refresh that sees the other pod stop
+ *   stop line is started in the refresh that sees the other pod stop; two opposite runs started before the plugin saw
+ *   either overlap at most RACE_WINDOW (the later one is turned off)
  * - no plugin AC start in a mode other than COOL or HEAT, or on the auto fan
  * - nothing sent to a pod while it is offline or settling (other than the settle pause's own disable)
  * A (would-be) force-start with no start lost is checked apart (falseStartForces): the matrix finds some (see
@@ -77,6 +80,32 @@ export function assertRangeModel(sim, name) {
 					return start.source === 'climateReact' && start.opposed && start.blockedSeen
 				})
 			: []
+		// Two runs started opposite modes before the plugin saw either: the later one ends within RACE_WINDOW (unless
+		// the other ended first, a command failed or the plugin was down meanwhile)
+		const raceOverlaps = sim.settings.sharedOutdoorUnit
+			? pod.starts.filter(start => {
+					return start.opposed && start.managed
+				}).filter(start => {
+					const deadline = start.time + RACE_WINDOW
+					const ended = (entries, mode) => {
+						return entries.find(end => {
+							return end.time >= start.time && end.mode === mode
+						})?.time ?? Infinity
+					}
+					const otherEnds = start.opposedBy.map(index => {
+						return ended(sim.pods[index].ends, opposite(start.mode))
+					})
+					const failed = pod.sends.some(send => {
+						return !send.ok && send.time >= start.time && send.time <= deadline
+					})
+					// The plugin down (options.outages) cannot turn anything off
+					const pluginDown = (sim.options.outages ?? []).some(outage => {
+						return outage.from <= deadline && outage.to >= start.time
+					})
+
+					return Math.min(ended(pod.ends, start.mode), Math.max(...otherEnds)) > deadline && !failed && !pluginDown && !away(sim, pod, deadline)
+				})
+			: []
 		const manualOpposed = sim.settings.sharedOutdoorUnit
 			? pod.starts.filter(start => {
 					return !start.auto && (start.source === 'user' || start.source === 'plugin') && start.opposed
@@ -97,6 +126,7 @@ export function assertRangeModel(sim, name) {
 		assert.deepEqual(climateReactOpposed, [], `${label}: Climate React started against another pod's opposite mode the plugin had seen ${minutes(climateReactOpposed)}`)
 		assert.deepEqual(manualOpposed, [], `${label}: manual mode started against another pod's opposite mode ${minutes(manualOpposed)}`)
 		assert.deepEqual(pod.lateReleases, [], `${label}: a held manual room not started once released ${minutes(pod.lateReleases)}`)
+		assert.deepEqual(raceOverlaps, [], `${label}: a run started after another pod's opposite run was not turned off ${minutes(raceOverlaps)}`)
 		assert.deepEqual(badStarts, [], `${label}: started in a mode or fan AUTO never sends ${minutes(badStarts)}`)
 		assert.deepEqual(sentAway, [], `${label}: sent while offline or settling ${minutes(sentAway)}`)
 	}

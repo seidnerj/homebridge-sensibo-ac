@@ -81,12 +81,14 @@ const MEMORY_VERSION = 2
  *
  * @typedef {Object} OtherPod  another pod on the same account (outdoor unit); a start queued earlier in this pass
  *   counts as on
+ * @property {string}                  [id]    the pod id (sharedOutdoorUnit: breaks a tie in who ran first)
  * @property {string}                  [name]  for the log
  * @property {boolean}                 on
  * @property {null|string}             mode
  * @property {null|ClimateReactSetup}  climateReact
  * @property {null|Direction}          armed  the side AUTO set its Climate React for, when it was stepped earlier in
  *   this pass; null otherwise
+ * @property {null|number}             [changedAt]  its Reported.changedAt (sharedOutdoorUnit: which run started first)
  *
  * @typedef {Object} Range  °C, low < high
  * @property {number}  low   heat-to
@@ -95,6 +97,7 @@ const MEMORY_VERSION = 2
  * @typedef {Object} Observation
  * @property {boolean}           active          HomeKit Active
  * @property {boolean}           auto            AUTO selected; false with active is manual COOL/HEAT
+ * @property {string}            [podId]         this pod's id (sharedOutdoorUnit: breaks a tie in who ran first)
  * @property {null|Direction}    manualMode      the manual mode, when not auto
  * @property {null|number}       [manualTarget]  the manual mode's target, °C (sharedOutdoorUnit: where a held start
  *   would stop)
@@ -207,6 +210,36 @@ export function startBlocked(mode, running, otherPods, sharedOutdoorUnit) {
 
 	return otherPods.some(pod => {
 		return pod.on && pod.mode === opposite(mode)
+	})
+}
+
+/**
+ * sharedOutdoorUnit: the pod running the opposite of this AC's run that started first (two runs started within one
+ * refresh, before either pod saw the other), or undefined. Earlier means an earlier Sensibo change (lastStateChange); a
+ * tie goes to the lower pod id, and a run whose start is not known is never stopped. That pod's run wins; this one is
+ * turned off and held.
+ * @param   {null|Direction}  running
+ * @param   {Observation}     observation
+ * @param   {boolean}         sharedOutdoorUnit
+ * @returns {undefined|OtherPod}
+ */
+function ranFirst(running, observation, sharedOutdoorUnit) {
+	if (!sharedOutdoorUnit || running === null) {
+		return undefined
+	}
+
+	const mine = observation.reported.changedAt
+
+	// Not known when either run started: neither is stopped on a guess
+	if (!Number.isFinite(mine)) {
+		return undefined
+	}
+
+	return observation.otherPods.find(pod => {
+		const theirs = pod.changedAt
+
+		return pod.on && pod.mode === opposite(running) && Number.isFinite(theirs)
+			&& (theirs < mine || (theirs === mine && String(pod.id ?? '') < String(observation.podId ?? '')))
 	})
 }
 
@@ -778,7 +811,8 @@ function stopInsideRange(memory, running, usable, room, lines, settings, events)
 /**
  * Manual COOL/HEAT: StateHandler and Climate React run the AC as shipped; AUTO sets nothing. With sharedOutdoorUnit the
  * mode's start is held while another pod runs the opposite one (logged once; the caller writes Climate React without
- * its start side and StateHandler's sends go out off). When it is released, the AC is started if the room has not
+ * its start side and StateHandler's sends go out off); a run in the mode that started after the other pod's (see
+ * ranFirst) is turned off and held. When it is released, the AC is started if the room has not
  * reached the mode's stop line (what the user's pick would have done), and Climate React gets its start side back.
  * Leaving the mode ends a hold without a start.
  * @param   {Memory}          memory    changed in place
@@ -791,23 +825,33 @@ function stopInsideRange(memory, running, usable, room, lines, settings, events)
  */
 function manualWanted(memory, observation, running, settings, valid, events) {
 	const mode = observation.manualMode
-	const held = mode !== null && startBlocked(mode, running, observation.otherPods, settings.sharedOutdoorUnit) ? mode : null
+	// Another pod's opposite run started first: this run in the manual mode is turned off and held
+	const first = running === mode ? ranFirst(running, observation, settings.sharedOutdoorUnit) : undefined
+	const held = mode !== null && (first || startBlocked(mode, running, observation.otherPods, settings.sharedOutdoorUnit)) ? mode : null
 	/** @type {Wanted} */
 	const wanted = {
-		ac: null,
+		ac: first
+			? {
+					on: false,
+					mode: null
+				}
+			: null,
 		climateReact: null,
 		force: null,
 		climateReactEveryRefresh: false
 	}
 
 	if (held !== null && memory.manualHold !== held) {
-		const other = observation.otherPods.find(pod => {
+		const other = first ?? observation.otherPods.find(pod => {
 			return pod.on && pod.mode === opposite(held)
 		})
+		const doing = held === 'COOL' ? 'heating' : 'cooling'
 
 		events.push({
 			type: 'hold',
-			reason: `${held} held, ${other?.name ?? 'another AC'} is ${held === 'COOL' ? 'heating' : 'cooling'} on the shared outdoor unit`
+			reason: first
+				? `${held} stopped and held, ${other?.name ?? 'another AC'} started ${doing} first on the shared outdoor unit`
+				: `${held} held, ${other?.name ?? 'another AC'} is ${doing} on the shared outdoor unit`
 		})
 	} else if (held === null && mode !== null && memory.manualHold === mode) {
 		events.push({
@@ -888,10 +932,22 @@ function wantedState(memory, observation, settings, missedStop, valid, now, even
 	}
 
 	/** @type {null|Direction} */
-	const running = reported.on && isDirection(reported.mode) ? reported.mode : null
+	let running = reported.on && isDirection(reported.mode) ? reported.mode : null
 
 	if (!observation.auto) {
 		return manualWanted(memory, observation, running, settings, valid, events)
+	}
+
+	// sharedOutdoorUnit: another pod's opposite run started first; this run is turned off and decided on as off
+	const first = ranFirst(running, observation, settings.sharedOutdoorUnit)
+	const lost = first ? running : null
+
+	if (first) {
+		events.push({
+			type: 'group',
+			reason: `${first.name ?? 'another AC'} started ${first.mode} first: ${running} stopped`
+		})
+		running = null
 	}
 
 	const { room } = observation
@@ -991,8 +1047,8 @@ function wantedState(memory, observation, settings, missedStop, valid, now, even
 		})
 	}
 
-	// An invalid or outrun reading: the AC is wanted as Sensibo reports it
-	if (!valid || behind) {
+	// An invalid or outrun reading: the AC is wanted as Sensibo reports it, unless another pod's opposite run came first
+	if ((!valid || behind) && lost === null) {
 		wanted.ac = {
 			on: reported.on,
 			mode: reported.on && isDirection(reported.mode) ? reported.mode : null

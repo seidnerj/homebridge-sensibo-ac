@@ -507,6 +507,14 @@ export function simulate(options) {
 				opposed: pods.some(other => {
 					return other !== pod && other.sensibo.on && other.sensibo.mode === opposite(newMode)
 				}),
+				// Those pods
+				opposedBy: pods.filter(other => {
+					return other !== pod && other.sensibo.on && other.sensibo.mode === opposite(newMode)
+				}).map(other => {
+					return other.index
+				}),
+				// The plugin runs this pod (AUTO or manual COOL/HEAT)
+				managed: pod.active && (pod.auto || !!pod.manualMode),
 				// A Climate React start in a mode this pod's last step already saw blocked by another pod (sharedOutdoorUnit)
 				// while wanting a setup able to start it (a write that failed or a plugin outage is not the plugin's choice)
 				blockedSeen: source === 'climateReact' && pod.blockedSeen.has(newMode)
@@ -597,9 +605,11 @@ export function simulate(options) {
 			return other !== pod
 		}).map(other => {
 			return {
+				id: `pod${other.index}`,
 				name: `pod ${other.index}`,
 				on: other.sensibo.on,
 				mode: other.sensibo.mode,
+				changedAt: other.sensibo.changedAt ?? null,
 				climateReact: other.sensibo.climateReact,
 				armed: other.active && other.auto ? other.memory.direction : null
 			}
@@ -1035,6 +1045,7 @@ export function simulate(options) {
 			return {
 				active: pod.active,
 				auto: pod.auto,
+				podId: `pod${pod.index}`,
 				manualMode: pod.manualMode,
 				manualTarget: pod.manualTarget,
 				range: rangeOf(pod),
