@@ -7,9 +7,8 @@ documented in README.md and config.schema.json; this file covers how to work on 
 
 ## Commands
 
-- `npm test` runs `node --test 'test/**/*.test.js'`. The full suite takes about 1.5 minutes on an idle machine (76 s on an 8-core M3),
-  almost all of it in `test/autoSimulation.test.js` and the four `test/autoSettingsMatrix*.test.js` files, which the
-  runner runs in parallel (with `--test-concurrency=2` it takes about twice as long). While iterating, run one file: `node --test test/<name>.test.js`.
+- `npm test` runs `node --test 'test/**/*.test.js'`. The full suite takes under 10 seconds. While iterating, run one
+  file: `node --test test/<name>.test.js`.
 - `npm run lint` (ESLint flat config: tabs, single quotes, no semicolons, no trailing commas).
 - `npx tsc -p . --noEmit` type-checks the JavaScript through JSDoc (`checkJs`, not strict). Keep JSDoc types accurate;
   shared types live in `types.d.ts`.
@@ -33,18 +32,24 @@ documented in README.md and config.schema.json; this file covers how to work on 
   differs from Sensibo's report, payload recomputed at fire time from the controller's own state (never through the
   accessory proxy, which would start a refresh), a fire-time guard that drops a delayed send once anything else was
   sent to that pod, re-sends while Sensibo does not have what was asked, and sends to different pods spaced apart.
-- `homekit/autoPolicy.js`: AUTO's decision core, pure. `step(memory, observation, settings, now)` returns
-  `{memory, wanted, events}`; no I/O, every timer an absolute epoch-millisecond timestamp. Unit tests and the
-  simulator drive it directly. Behavior changes to AUTO belong here first.
-- `homekit/baseTemperature.js`: estimates where a room settles with the AC off (Newton cooling, a per-room time constant learned from
-  long AC-off stretches with 3 h until learned, slope clamp). AUTO compares that base with the target to choose HEAT, COOL or rest.
-- `homekit/climateReactThresholds.js`: the one place Climate React start and stop thresholds are built from target,
-  overshoot, restart drift and offset. Do not compute thresholds anywhere else.
+- `homekit/autoPolicy.js`: AUTO's decision core, pure: the range model. `step(memory, observation, settings, now)`
+  returns `{memory, wanted, events}`; no I/O, every timer an absolute epoch-millisecond timestamp. Below the range
+  (heat-to, `observation.range.low`) it heats to the top, above it (cool-to) it cools to the bottom, inside it the AC
+  is off; after a run the opposite mode waits `settings.switchDelay` (`autoModeSwitchDelay`), the mode that ran last
+  never does. Climate React holds one side (`memory.direction`): the mode that runs or ran last; the plugin itself
+  starts the other side once the room is past its line, after switching Climate React. Unit tests and the simulator
+  drive it directly. Behavior changes to AUTO belong here first.
+- `homekit/climateReactThresholds.js`: the one place Climate React thresholds are built: `climateReactThresholds` for
+  manual COOL/HEAT (target, overshoot, restart drift, offset), `rangeThresholds` for AUTO's range (offset). Do not
+  compute thresholds anywhere else.
+- AUTO's range is `state.heatTo`/`state.coolTo` (°C, whole degrees of the AC's unit, at least 1 °C apart, inside the
+  HEAT and COOL ranges), kept valid by `AutoClimateReact.clampRange`; the handle written stays, the other is pushed.
+  State without a range (alpha.34's single `target`) takes the target as heat-to.
 - History (`enableHistoryStorage`): `sensibo/history.js` appends JSON lines per pod per month under
   `sensibo-persist/history/` and gzips past months; `sensibo/historyRecorder.js` decides what to write (each refresh's
   measurements, which also feed Eve; acState and smartMode changes; Sensibo's `/events` copied as is with the requested
   target, deduped by `sensibo/sensiboEvents.js`; connection (offline ones keep Sensibo's `lastSeen` and
-  `deadReasons`), HomeKit, AUTO, learned, send, apiError and start records). Every recorder entry point is synchronous
+  `deadReasons`), HomeKit, AUTO, learned (the last mode), send, apiError and start records). Every recorder entry point is synchronous
   and never throws: history must not slow or break the refresh, a send or a HomeKit set. Homebridge does not await
   shutdown, so `flushSync` writes the queued lines and then `historyLast` synchronously (node-persist's own file
   format), the cursor only when every line is on disk. The event log is fetched only on a seen change (or reused from the Climate React repeat's fetch).
@@ -55,21 +60,20 @@ documented in README.md and config.schema.json; this file covers how to work on 
   An offline pod reports nothing to HomeKit (No Response, not frozen values) and AUTO pauses for it; on recovery one
   command is sent. A reconnected pod stays hidden the same way for `SETTLE_MILLISECONDS` (60 min, saved in
   `cachedState.settleUntil` so a restart keeps it; `podOffline()` covers both), and when it ends AUTO's memory goes
-  through `resumeAfterOutage` (the room rule then reads no drift for 30 minutes).
+  through `resumeAfterOutage` (its readings and last stop are dropped).
 - `sensibo/fanSwing.js`: what AUTO picks for fan and vertical swing, and `gateSwingFields`, which every outgoing
   command passes so no command carries a swing position the config says that AC lacks.
 - `sensibo/temperatureRanges.js`: per-mode range lists in interval notation; overlapping or invalid ranges stop the
   plugin at startup; HomeKit gets the longest continuous range, the rest is logged.
 - `test/autoSimulator.js`: closed-loop simulation of five rooms on one shared outdoor unit (2-node thermal model,
   quantized and jittered pod readings, late refreshes, failed sends, restarts, pod outages whose readings come back low
-  and settle) with `autoPolicy.step` in the loop; `test/autoPodOutage.test.js` measures the settle window on them, and
-  `test/autoWrongRun.test.js` a run that leaves the room far on the other side of the target (the opposite-mode memory).
-  Rooms are either abstract (`wallHours`) or `HOUSE_ROOMS`, the house's five rooms fitted to its Eve history
-  (`test/houseRooms.test.js` holds them to it); the MG, X, F2 and F4 matrix families run both.
+  and settle) with `autoPolicy.step` in the loop, re-stepped after a landed write as the controller does. Each pod's
+  range is `[target, target + rangeWidth]`; `switchDelay` is the wait. Rooms are either abstract (`wallHours`) or
+  `HOUSE_ROOMS`, the house's five rooms fitted to its Eve history (`test/houseRooms.test.js` holds them to it).
   The AC's power scales with its fan level (low 0.6, medium 0.8, high 1.0 of full power, an assumption), and AUTO's
-  fan comes from `fanSwing.js`'s `autoFanLevel`, the function the plugin ships. `test/simulationChecks.js` holds the
-  checks the simulation tests share; `test/settingsMatrix.js` runs the settings matrix (split over
-  `test/autoSettingsMatrix1-4.test.js` so they run in parallel; each cell's numbers and the table are diagnostics).
+  fan comes from `fanSwing.js`'s `autoFanLevel`, the function the plugin ships. `test/autoSimulation.test.js` runs
+  every scenario family under the range model's pass/fail (`startsInsideRange`, `gapViolations`, `lateStarts`, no
+  sends after Active off), with range width (1, 2, 3) x wait (0, 15, 30 min) on the abstract rooms.
   `test/helpers.js` has the fake API and platform; `test/autoWiring.test.js` has a scripted adapter for controller
   tests.
 
@@ -95,7 +99,7 @@ documented in README.md and config.schema.json; this file covers how to work on 
 
 ## Simulation rule (AUTO and anything that changes AC behavior)
 
-- Every setting that affects or could affect behavior (fan speed, restart drift, overshoot, sharedOutdoorUnit,
+- Every setting that affects or could affect behavior (range width, autoModeSwitchDelay, fan speed, sharedOutdoorUnit,
   armForces, repeats, ...) is modeled in the simulator and run in combination: the full matrix around the
   recommended configuration, pairwise for the rest. A shipped setting the simulator never modeled makes its verdict
   meaningless.
