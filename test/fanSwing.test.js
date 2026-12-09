@@ -516,7 +516,7 @@ describe('automatic fan and swing in AUTO', () => {
 		assert.equal(ac.auto.state.fanSwing.HEAT, undefined)
 		ac.sensibo.room = 29.5
 		ac.auto.observe(ac.device())
-		assert.deepEqual(ac.auto.runFanSwing('COOL'), {
+		assert.deepEqual(ac.auto.runFanSwing('COOL', 'ac'), {
 			fanLevel: 'high',
 			swing: 'fixedTop'
 		})
@@ -566,7 +566,7 @@ describe('automatic fan and swing in AUTO', () => {
 		await homeKitSet(ac.ac, 'ACActive', 1)
 		await flushCommands()
 		assert.deepEqual(ac.auto.state.fanSwingOverride, {})
-		assert.deepEqual(ac.auto.runFanSwing('HEAT'), {
+		assert.deepEqual(ac.auto.runFanSwing('HEAT', 'ac'), {
 			fanLevel: 'low',
 			swing: 'fixedBottom'
 		})
@@ -620,7 +620,7 @@ describe('automatic fan and swing in AUTO', () => {
 		})
 
 		assert.deepEqual(restarted.state.fanSwingOverride, { swing: true })
-		assert.deepEqual(restarted.runFanSwing('HEAT'), {
+		assert.deepEqual(restarted.runFanSwing('HEAT', 'ac'), {
 			fanLevel: 'high',
 			swing: null
 		})
@@ -718,5 +718,67 @@ describe('an AC configured without louvers gets no swing field in any command', 
 		assert.equal(ac.HorizontalSwingSwitchService, undefined)
 		assert.equal(withLouvers.HeaterCoolerService.testCharacteristic(hap.Characteristic.SwingMode), true)
 		assert.ok(withLouvers.HorizontalSwingSwitchService)
+	})
+})
+
+describe('the fan and swing log line says what was written', () => {
+	/**
+	 * Starts AUTO on a fan-and-swing AC with the room at `room` and the range 25-27, collecting the info lines
+	 * @param   {number}  room
+	 * @returns {Promise<{ac: Object, lines: string[]}>}
+	 */
+	async function autoWithLog(room) {
+		const ac = fanSwingAc({
+			global: {
+				autoFanSpeed: 'quiet',
+				autoSwing: true
+			}
+		}, {
+			on: false,
+			mode: 'cool',
+			room
+		})
+		const lines = []
+
+		ac.platform.log.info = message => {
+			lines.push(String(message))
+		}
+		await enterAuto(ac, 25)
+
+		return {
+			ac,
+			lines
+		}
+	}
+
+	test('the room inside the range with the AC off: Climate React set for a side, no run', async () => {
+		const {
+			ac, lines
+		} = await autoWithLog(26)
+		const side = ac.auto.memory.direction
+
+		assert.deepEqual(ac.acSends().filter(acState => {
+			return acState.on
+		}), [])
+		assert.ok(lines.some(line => {
+			return line.includes(`Auto: Climate React set for the ${side} side (fan low, swing `)
+		}), JSON.stringify(lines))
+		assert.ok(lines.every(line => {
+			return !line.includes(' run with ')
+		}), JSON.stringify(lines))
+	})
+
+	test('a cold room: Climate React set for the HEAT side, and the AC on in HEAT logged by the send', async () => {
+		const {
+			ac, lines
+		} = await autoWithLog(20)
+
+		assert.equal(ac.sensibo.acState.on, true)
+		assert.ok(lines.some(line => {
+			return line.includes('Auto: Climate React set for the HEAT side (fan low, swing ')
+		}), JSON.stringify(lines))
+		assert.ok(lines.some(line => {
+			return line.includes('Auto: AC on in HEAT')
+		}), JSON.stringify(lines))
 	})
 })

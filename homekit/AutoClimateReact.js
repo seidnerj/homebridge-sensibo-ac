@@ -618,11 +618,13 @@ export default class AutoClimateReact {
 	/**
 	 * AUTO's fan level and vertical swing for a run in `mode` (autoFanSpeed, autoSwing): low, or with "fast" high when the
 	 * room is more than 2 °C outside the range on the mode's side; down when heating, up when cooling. Null leaves that
-	 * part as it is.
-	 * @param   {'COOL'|'HEAT'}  mode
+	 * part as it is. Logged with what is being written: a Climate React setup for that side (with the AC possibly off),
+	 * or an AC command in that mode (sendAc logs whether it turns the AC on or off).
+	 * @param   {'COOL'|'HEAT'}         mode
+	 * @param   {'climateReact'|'ac'}   writing  what the choice is first made for
 	 * @returns {{fanLevel: null|string, swing: null|string}}
 	 */
-	chooseFanSwing(mode) {
+	chooseFanSwing(mode, writing) {
 		const device = this.device
 		const settings = device.fanSwing
 		const fanSpeeds = device.capabilities[mode]?.fanSpeeds
@@ -638,7 +640,11 @@ export default class AutoClimateReact {
 		}
 
 		if (fanLevel !== null || swing !== null) {
-			this.platform.log.info(`${device.name} - Auto: ${mode} run with fan ${fanLevel ?? 'as set'}, swing ${swing ?? 'as set'}`)
+			const chosen = `fan ${fanLevel ?? 'as set'}, swing ${swing ?? 'as set'}`
+
+			this.platform.log.info(writing === 'climateReact'
+				? `${device.name} - Auto: Climate React set for the ${mode} side (${chosen})`
+				: `${device.name} - Auto: ${chosen} for the AC in ${mode}`)
 		}
 
 		return {
@@ -650,10 +656,11 @@ export default class AutoClimateReact {
 	/**
 	 * AUTO's fan and swing for a run in `mode`, chosen once when the run starts (see chooseFanSwing) and kept until the
 	 * run in that mode ends, so every write of the run carries the same ones. A part the user changed in AUTO is null.
-	 * @param   {string}  mode
+	 * @param   {string}                mode
+	 * @param   {'climateReact'|'ac'}   writing  what is being written (see chooseFanSwing)
 	 * @returns {{fanLevel: null|string, swing: null|string}}
 	 */
-	runFanSwing(mode) {
+	runFanSwing(mode, writing) {
 		if (!this.autoActive() || !isDirection(mode)) {
 			return {
 				fanLevel: null,
@@ -666,7 +673,7 @@ export default class AutoClimateReact {
 		let chosen = this.state.fanSwing[mode]
 
 		if (!chosen) {
-			chosen = this.state.fanSwing[mode] = this.chooseFanSwing(mode)
+			chosen = this.state.fanSwing[mode] = this.chooseFanSwing(mode, writing)
 			this.save()
 		}
 
@@ -680,13 +687,14 @@ export default class AutoClimateReact {
 
 	/**
 	 * Puts AUTO's fan and swing for this run into an AC command or a Climate React state, in Sensibo's terms
-	 * @param {Object} fields  changed in place
-	 * @param {string} mode    the mode it runs the AC in
+	 * @param {Object}                fields   changed in place
+	 * @param {string}                mode     the mode it runs the AC in
+	 * @param {'climateReact'|'ac'}   writing  a Climate React state or an AC command
 	 */
-	applyRunFanSwing(fields, mode) {
+	applyRunFanSwing(fields, mode, writing) {
 		const {
 			fanLevel, swing
-		} = this.runFanSwing(String(mode).toUpperCase())
+		} = this.runFanSwing(String(mode).toUpperCase(), writing)
 
 		if (fanLevel !== null) {
 			fields.fanLevel = fanLevel
@@ -1554,7 +1562,7 @@ export default class AutoClimateReact {
 
 			Object.assign(built, device.Utils.sensiboFormattedSwingModes(capabilities, current))
 			// AUTO's fan and swing for this run, the same as its AC writes carry
-			this.applyRunFanSwing(built, mode)
+			this.applyRunFanSwing(built, mode, 'climateReact')
 
 			return built
 		}

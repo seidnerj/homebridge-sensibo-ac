@@ -44,7 +44,7 @@ export function sensiboFormattedACState(device, state, brokenThermostat) {
 
 	// AUTO's fan and swing for this run (autoFanSpeed, autoSwing), unless the user changed them in AUTO
 	if (auto && state.active) {
-		auto.applyRunFanSwing(acState, mode)
+		auto.applyRunFanSwing(acState, mode, 'ac')
 	}
 
 	// Only swing positions this AC takes in the mode (verticalSwing, horizontalSwing in the config)
