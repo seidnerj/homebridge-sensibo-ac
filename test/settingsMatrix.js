@@ -29,7 +29,7 @@ import {
 export const FACTORS = {
 	rangeWidth: [2, 1, 3],
 	switchDelay: [15, 0, 30],
-	sharedOutdoorUnit: [false, true],
+	sharedOutdoorUnit: [true, false],
 	stopInsideRange: [false, true],
 	fan: ['quiet', 'manual low', 'manual high', 'fast'],
 	forceOff: [true, false],
