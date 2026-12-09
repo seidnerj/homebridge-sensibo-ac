@@ -146,6 +146,8 @@ const SLOW_OUTAGE_BIAS = -4.8
 // settleWindow: the plugin leaves a pod back from an outage alone this long (sensibo/podConnection.js
 // SETTLE_MILLISECONDS)
 const SETTLE_WINDOW = 60 * MINUTE
+// acThermostat: the AC's compressor idles this far past its setpoint and runs again this far back on the other side, °C
+const AC_HYSTERESIS = 0.5
 
 /**
  * Mulberry32, a small seeded PRNG
@@ -229,6 +231,12 @@ export function prng(seed) {
  *   setting, and the level the user left the AC at (what "manual" keeps, and what HomeKit's own commands carry). The
  *   fan level scales the AC's power (FAN_POWER); AUTO's choice comes from fanSwing.js's autoFanLevel
  * @property {number}    [overshoot]  settings.thresholds.overshoot (default 1, as shipped)
+ * @property {null|{bias: number}}  [acThermostat]  brokenThermostat off: the AC's own thermostat works. It holds the
+ *   temperature the plugin sends (AutoClimateReact.stopLine in AUTO: HEAT the top of the range, COOL the bottom; the
+ *   pod's heat-to or cool-to in manual HEAT or COOL), sensing the air plus `bias` °C (an assumption: a wall unit's
+ *   sensor sits in warmer air near the ceiling), and idles its compressor from AC_HYSTERESIS past it until it is
+ *   AC_HYSTERESIS back on the other side, while Sensibo still reports it on. Null or missing: brokenThermostat on, the
+ *   AC runs at its fan level's power whenever it is on (it is sent its mode's extreme)
  */
 
 /**
@@ -325,6 +333,8 @@ export function simulate(options) {
 			// that mode, forgotten when the run ends (endFanSwingRuns) and when AUTO is picked or switched on again
 			fanChoice: {},
 			readings: [],
+			// acThermostat: the AC's own thermostat has idled its compressor
+			compressorIdle: false,
 			skipUntil: 0,
 			// The last Climate React change, for repeatClimateReactAction
 			climateReactChange: null,
@@ -344,6 +354,7 @@ export function simulate(options) {
 			flips: [],
 			wantedLog: [],
 			lateStarts: [],
+			lateStops: [],
 			forces: [],
 			wouldForces: [],
 			restarts: [],
@@ -474,7 +485,11 @@ export function simulate(options) {
 				// The reading the start acted on: Climate React's crossing, or the plugin's step
 				room: source === 'climateReact' ? pod.readings[pod.readings.length - 1]?.value : pod.stepRoom,
 				range: rangeOf(pod),
-				auto: pod.active && pod.auto
+				auto: pod.active && pod.auto,
+				// Another pod ran the opposite mode, as Sensibo reports it, when this one started
+				opposed: pods.some(other => {
+					return other !== pod && other.sensibo.on && other.sensibo.mode === opposite(newMode)
+				})
 			})
 			pod.runStart = now
 		}
@@ -1080,6 +1095,20 @@ export function simulate(options) {
 				})
 			}
 		}
+
+		// Rules 1 and 2: a run in AUTO is asked to stop once the room reaches its far line (unless Sensibo changed the AC
+		// after the reading)
+		const runningMode = pod.sensibo.on && (pod.sensibo.mode === 'HEAT' || pod.sensibo.mode === 'COOL') ? pod.sensibo.mode : null
+		const reached = runningMode === 'HEAT' ? reading.value >= lines.high - 1e-9 : runningMode === 'COOL' ? reading.value <= lines.low + 1e-9 : false
+		const behindStop = observation.reported.changedAt !== null && observation.reported.changedAt > reading.time
+
+		if (reached && pod.active && pod.auto && !behindStop && result.wanted.ac?.on) {
+			pod.lateStops.push({
+				time: now,
+				mode: runningMode,
+				room: reading.value
+			})
+		}
 	}
 	const end = START + options.hours * HOUR
 
@@ -1119,8 +1148,26 @@ export function simulate(options) {
 		})
 
 		for (const pod of pods) {
-			const served = pod.physical.on && pod.physical.mode === outdoorMode
-			const power = served ? (pod.physical.mode === 'HEAT' ? 1 : -1) * pod.room.power * FAN_POWER[pod.physical.fanLevel] : 0
+			const heatingMode = pod.physical.mode === 'HEAT'
+
+			// brokenThermostat off: the AC's own thermostat idles the compressor around its setpoint
+			if (options.acThermostat && pod.physical.on && (heatingMode || pod.physical.mode === 'COOL')) {
+				const setpoint = pod.active && pod.auto
+					? heatingMode ? rangeOf(pod).high : rangeOf(pod).low
+					: heatingMode ? rangeOf(pod).low : rangeOf(pod).high
+				const past = (heatingMode ? 1 : -1) * (pod.air + options.acThermostat.bias - setpoint)
+
+				if (past >= AC_HYSTERESIS) {
+					pod.compressorIdle = true
+				} else if (past <= -AC_HYSTERESIS) {
+					pod.compressorIdle = false
+				}
+			} else {
+				pod.compressorIdle = false
+			}
+
+			const served = pod.physical.on && pod.physical.mode === outdoorMode && !pod.compressorIdle
+			const power = served ? (heatingMode ? 1 : -1) * pod.room.power * FAN_POWER[pod.physical.fanLevel] : 0
 			// A pulse's rate is set for the abstract room. Sun and AC both heat the air, so a room converts it by its own
 			// air's heat per °C, which its AC power carries: the same sun is the same share of the AC in every room
 			const pulse = options.pulses.filter(entry => {
@@ -1169,6 +1216,8 @@ export function simulate(options) {
 				value,
 				air: pod.air,
 				on: pod.physical.on,
+				mode: pod.physical.mode,
+				compressorIdle: pod.compressorIdle,
 				fanLevel: pod.physical.fanLevel,
 				target: pod.target,
 				auto: pod.active && pod.auto

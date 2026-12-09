@@ -8,8 +8,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-	gapViolations, HOUR, HOUSE_ROOMS, MINUTE, sendsAfterActiveOff, simulate, START, startsInsideRange
+	HOUR, HOUSE_ROOMS, MINUTE, simulate, START
 } from './autoSimulator.js'
+import { assertRangeModel as assertDesign } from './simulationChecks.js'
 
 const BASES = [20, 22, 24.5, 27, 29]
 
@@ -53,43 +54,25 @@ function scenario(overrides) {
 }
 
 /**
- * @param {Object[]} starts
- * @returns {string}
- */
-function minutes(starts) {
-	return JSON.stringify(starts.map(start => {
-		return `${start.mode} ${start.source} at ${((start.time - START) / MINUTE).toFixed(1)}m room ${start.room ?? start.value}`
-	}))
-}
-
-/**
- * The design's pass/fail for every pod of a simulation
+ * The design's pass/fail (simulationChecks.js), and no missed-start detection in a pod with no lost IR start and no
+ * door (stricter than falseStartForces, which also lets a sensor dip or bump and the AC's own remote through)
  * @param {Object} sim
  * @param {string} name
  */
 function assertRangeModel(sim, name) {
-	const delay = sim.settings.switchDelay
+	assertDesign(sim, name)
 
 	for (const pod of sim.pods) {
-		const label = `${name}, pod ${pod.index}`
-		const inside = startsInsideRange(pod, ['plugin', 'climateReact'])
-		const gaps = gapViolations(pod, ['plugin', 'climateReact'], delay)
-		// A lost IR start, or an open door the run cannot beat, is a real reason a run does not move the room
 		const lostStart = sim.missed.some(entry => {
 			return entry.pod === pod.index && entry.lostAt !== undefined
 		}) || sim.options.doors.some(door => {
 			return door.pod === pod.index
 		})
 
-		assert.deepEqual(inside, [], `${label}: started inside the range ${minutes(inside)}`)
-		assert.deepEqual(gaps, [], `${label}: opposite mode within the wait ${minutes(gaps)}`)
-		assert.deepEqual(pod.lateStarts, [], `${label}: idle past a line ${minutes(pod.lateStarts)}`)
-		assert.deepEqual(sendsAfterActiveOff(pod), [], `${label}: sent after the user's Active off`)
-
 		if (!lostStart) {
 			assert.equal(pod.wouldForces.filter(force => {
 				return force.reason === 'missed start'
-			}).length, 0, `${label}: would force start with no loss injected`)
+			}).length, 0, `${name}, pod ${pod.index}: would force start with no loss injected`)
 		}
 	}
 }
