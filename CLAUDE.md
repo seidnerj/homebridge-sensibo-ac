@@ -7,7 +7,7 @@ documented in README.md and config.schema.json; this file covers how to work on 
 
 ## Commands
 
-- `npm test` runs `node --test 'test/**/*.test.js'`. The full suite takes about 2 to 3.5 minutes on an idle machine,
+- `npm test` runs `node --test 'test/**/*.test.js'`. The full suite takes about 1.5 minutes on an idle machine (76 s on an 8-core M3),
   almost all of it in `test/autoSimulation.test.js` and the four `test/autoSettingsMatrix*.test.js` files, which the
   runner runs in parallel (with `--test-concurrency=2` it takes about twice as long). While iterating, run one file: `node --test test/<name>.test.js`.
 - `npm run lint` (ESLint flat config: tabs, single quotes, no semicolons, no trailing commas).
