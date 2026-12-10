@@ -40,7 +40,9 @@ documented in README.md and config.schema.json; this file covers how to work on 
   starts the other side once the room is past its line, after switching Climate React.
   `settings.stopInsideRange` (`autoStopInsideRange`, off by default): a user transition or the controller's first step
   after a start (`observation.firstStep`) sets `memory.stopPending`, and the next usable step turns a HEAT or COOL run
-  with the room inside the range off (`memory.stopRun`, held until Sensibo reports it stopped). Unit tests and the
+  with the room inside the range off (`memory.stopRun`, held until Sensibo reports it stopped).
+  `observation.settling` (a pod back from an outage, its readings still low): no start, no side switch to start and
+  no missed-start force-start, one `wait` event instead; runs, stops, the off latch and force-off go on. Unit tests and the
   simulator drive it directly. Behavior changes to AUTO belong here first.
 - `homekit/climateReactThresholds.js`: the one place Climate React thresholds are built: `climateReactThresholds` for
   manual COOL/HEAT (target, overshoot, restart drift, offset), `rangeThresholds` for AUTO's range (offset). Do not

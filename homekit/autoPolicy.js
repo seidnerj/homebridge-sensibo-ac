@@ -9,7 +9,9 @@
  * 3. Room from low to high: the AC is off (a run already going continues to its stop line).
  * 4. After any run, the opposite mode waits until the AC has been off settings.switchDelay; the same mode never waits.
  * 5. Kept: the shared outdoor unit rule (no start against another pod running the other way), the user's Active off
- *    latch, the missed stop (force-off) and missed start checks. An offline or settling pod is not stepped (the caller).
+ *    latch, the missed stop (force-off) and missed start checks. An offline pod is not stepped (the caller).
+ * 6. A pod back from an outage whose readings still settle (they read low for a while): AUTO starts nothing by itself,
+ *    neither a start nor a side switch to start nor a missed-start force-start. Everything else goes on as usual.
  *
  * Climate React holds one side at a time: HEAT side = on in HEAT below low, off above high; COOL side = on in COOL above
  * high, off below low. Its lines act only on crossings, so the side is the mode that runs or ran last (which never
@@ -109,6 +111,8 @@ const MEMORY_VERSION = 2
  *   true, or AUTO entered from another mode (logged; it does not skip the wait)
  * @property {OtherPod[]}        otherPods
  * @property {boolean}           [firstStep]     the plugin's first step for this pod since it started (a restart)
+ * @property {boolean}           [settling]      the pod is back from an outage and its readings may still read low
+ *   (sensibo/podConnection.js): AUTO starts nothing by itself (rule 6)
  *
  * @typedef {Object} Settings
  * @property {{usesFahrenheit: boolean, offset: number, overshoot?: number, restartDrift?: number}} thresholds  as for
@@ -972,17 +976,23 @@ function wantedState(memory, observation, settings, missedStop, valid, now, even
 				type: 'group',
 				reason: `another pod runs ${opposite(past)}: no ${past} start`
 			})
+		} else if (observation.settling) {
+			// Rule 6
+			events.push({
+				type: 'wait',
+				reason: `no ${past} start until the pod's readings settle after it was offline`
+			})
 		} else {
 			due = past
 		}
 	}
 
 	// Climate React's side: the mode that runs, else the mode due to start, else the side it holds while that side may
-	// start (its own mode never waits), else the mode that ran last
+	// start (its own mode never waits), else the mode that ran last. While the readings settle it stays (rule 6).
 	/** @type {Direction} */
 	let side = running ?? due ?? memory.direction ?? lastMode(memory) ?? (valid && room < (lines.low + lines.high) / 2 ? 'HEAT' : 'COOL')
 
-	if (!running && !due && !startAllowed(memory, side, reported, settings.switchDelay, now)) {
+	if (!running && !due && !observation.settling && !startAllowed(memory, side, reported, settings.switchDelay, now)) {
 		side = opposite(side)
 	}
 
@@ -1057,7 +1067,7 @@ function wantedState(memory, observation, settings, missedStop, valid, now, even
 		return wanted
 	}
 
-	if (on && reported.on && missedStartDue(memory, observation, on, now)) {
+	if (on && reported.on && !observation.settling && missedStartDue(memory, observation, on, now)) {
 		detected(wanted, 'start', settings, events)
 	}
 

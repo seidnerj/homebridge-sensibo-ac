@@ -1151,6 +1151,203 @@ test('resumeAfterOutage drops the readings and the last stop, and keeps when eac
 	assert.equal(result.memory.readings.length, 1, 'not modified')
 })
 
+describe('a pod back from an outage, its readings still settling (observation.settling)', () => {
+	const settling = { settling: true }
+
+	test('below the range with the AC off: no start, one wait event saying why', () => {
+		const [result] = run(initialMemory('HEAT'), [[0, {
+			...settling,
+			room: 22,
+			reported: ac(false, 'HEAT', 'HEAT')
+		}]])
+
+		assert.deepEqual(result.wanted.ac, {
+			on: false,
+			mode: null
+		})
+		assert.deepEqual(result.events, [{
+			type: 'wait',
+			reason: 'no HEAT start until the pod\'s readings settle after it was offline'
+		}])
+		assert.equal(result.wanted.climateReact.direction, 'HEAT', 'Climate React keeps its side')
+	})
+
+	test('no side switch to start the other mode: Climate React stays on the side it holds', () => {
+		const memory = {
+			...initialMemory('COOL'),
+			lastRunEnd: {
+				COOL: NOW - 2 * HOUR,
+				HEAT: null
+			},
+			lastRan: {
+				COOL: NOW - 2 * HOUR,
+				HEAT: null
+			}
+		}
+		const [held] = run(memory, [[0, {
+			...settling,
+			room: 22,
+			reported: ac(false, 'COOL', 'COOL')
+		}]])
+		const [online] = run(memory, [[0, {
+			room: 22,
+			reported: ac(false, 'COOL', 'COOL')
+		}]])
+
+		assert.equal(held.wanted.climateReact.direction, 'COOL')
+		assert.equal(held.memory.direction, 'COOL')
+		assert.equal(held.wanted.ac.on, false)
+		assert.equal(held.events.some(event => {
+			return event.type === 'side'
+		}), false)
+		assert.equal(online.wanted.climateReact.direction, 'HEAT', 'online, the side switches to start HEAT')
+	})
+
+	test('a HEAT run already going continues, and is stopped at the top', () => {
+		const results = run(initialMemory('HEAT'), [[0, {
+			...settling,
+			room: 25,
+			reported: ac(true, 'HEAT', 'HEAT')
+		}], [1.5, {
+			...settling,
+			room: 26,
+			reported: ac(true, 'HEAT', 'HEAT')
+		}]])
+
+		assert.deepEqual(results[0].wanted.ac, {
+			on: true,
+			mode: 'HEAT'
+		})
+		assert.deepEqual(results[1].wanted.ac, {
+			on: false,
+			mode: null
+		})
+	})
+
+	test('once the readings have settled the start follows', () => {
+		const results = run(initialMemory('HEAT'), [[0, {
+			...settling,
+			room: 22,
+			reported: ac(false, 'HEAT', 'HEAT')
+		}], [1.5, {
+			room: 22.5,
+			reported: ac(false, 'HEAT', 'HEAT')
+		}]])
+
+		assert.equal(results[0].wanted.ac.on, false)
+		assert.deepEqual(results[1].wanted.ac, {
+			on: true,
+			mode: 'HEAT'
+		})
+	})
+
+	test('the missed stop still force-sends off', () => {
+		const script = [[0, {
+			...settling,
+			room: 25.9,
+			reported: ac(true, 'HEAT', 'HEAT')
+		}]]
+
+		for (let minute = 1.5; minute <= 20; minute += 1.5) {
+			script.push([minute, {
+				...settling,
+				room: 26 + Math.max(0, minute - 9) * 0.05,
+				reported: ac(false, 'HEAT', 'HEAT')
+			}])
+		}
+
+		const forced = run(initialMemory('HEAT'), script).filter(result => {
+			return result.wanted.force === 'off'
+		})
+
+		assert.equal(forced.length, 1)
+	})
+
+	test('no missed-start force-start, even with force-starts armed', () => {
+		const script = []
+
+		for (let minute = 0; minute <= 18; minute += 1.5) {
+			script.push([minute, {
+				...settling,
+				room: 23 - minute * 0.01,
+				reported: ac(true, 'HEAT', 'HEAT')
+			}])
+		}
+
+		const results = run(initialMemory('HEAT'), script, {
+			...settings,
+			armForces: {
+				off: true,
+				start: true
+			}
+		})
+
+		assert.ok(results.every(result => {
+			return result.wanted.force === null && !result.events.some(event => {
+				return event.type === 'force' || event.type === 'wouldForce'
+			})
+		}))
+	})
+
+	test('the user\'s Active off is honored and latched', () => {
+		const [result] = run({
+			...initialMemory('HEAT'),
+			lastActive: true
+		}, [[0, {
+			...settling,
+			active: false,
+			room: 22,
+			reported: ac(true, 'HEAT', 'HEAT')
+		}]])
+
+		assert.deepEqual(result.wanted.ac, {
+			on: false,
+			mode: null
+		})
+		assert.equal(result.memory.offLatch, true)
+	})
+
+	test('manual COOL/HEAT is not affected: a held start is still started on release', () => {
+		const heating = {
+			name: 'Master Bedroom',
+			on: true,
+			mode: 'HEAT',
+			climateReact: null,
+			armed: null
+		}
+		const manualCool = {
+			auto: false,
+			manualMode: 'COOL',
+			manualTarget: 24,
+			room: 26,
+			reported: {
+				on: false,
+				mode: 'COOL'
+			}
+		}
+		const script = settle => {
+			return [[0, {
+				...manualCool,
+				settling: settle,
+				otherPods: [heating]
+			}], [1.5, {
+				...manualCool,
+				settling: settle,
+				otherPods: [{
+					...heating,
+					on: false
+				}]
+			}]]
+		}
+
+		assert.deepEqual(run(initialMemory(null), script(true), shared), run(initialMemory(null), script(false), shared))
+		assert.deepEqual(run(initialMemory(null), script(true), shared)[1].wanted.ac, {
+			on: true,
+			mode: 'COOL'
+		})
+	})
+})
+
 test('climateReactMatches: thresholds within tolerance, same direction and states', () => {
 	const wanted = {
 		enabled: true,
