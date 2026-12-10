@@ -62,10 +62,12 @@ documented in README.md and config.schema.json; this file covers how to work on 
   recorder's `historyLast`), `eve/` fakegato's files, `history/` the history. A start copies the pre-alpha.23 root
   files (again when a root file is newer than its copy), then `removeRootCopies` deletes each one whose copy is not older.
 - `sensibo/podConnection.js`: decides a pod is offline (Sensibo says not alive, or the reading is stale), debounced.
-  An offline pod reports nothing to HomeKit (No Response, not frozen values) and AUTO pauses for it; on recovery one
-  command is sent. A reconnected pod stays hidden the same way for `SETTLE_MILLISECONDS` (60 min, saved in
-  `cachedState.settleUntil` so a restart keeps it; `podOffline()` covers both), and when it ends AUTO's memory goes
-  through `resumeAfterOutage` (its readings and last stop are dropped).
+  An offline pod (`podOffline()`) reports nothing to HomeKit (No Response, not frozen values) and AUTO pauses for it; on
+  recovery one command is sent. A reconnected pod is settling (`podSettling()`) for `SETTLE_MILLISECONDS` (30 min,
+  saved in `cachedState.settleUntil` so a restart keeps it; a longer window an older version saved is cut to 30 min at
+  the first fetch): HomeKit shows it and its commands go out as online, only AUTO's own starts wait
+  (`observation.settling`). AUTO's memory goes through `resumeAfterOutage` (its readings and last stop are dropped) at
+  the reconnect and again when the window ends.
 - `sensibo/fanSwing.js`: what AUTO picks for fan and vertical swing, and `gateSwingFields`, which every outgoing
   command passes so no command carries a swing position the config says that AC lacks.
 - `sensibo/temperatureRanges.js`: per-mode range lists in interval notation; overlapping or invalid ranges stop the
@@ -82,7 +84,7 @@ documented in README.md and config.schema.json; this file covers how to work on 
   pass/fail: no start inside the range, no opposite start within the wait, `lateStarts`, plus no sends after Active
   off, no plugin start against the shared outdoor unit and no Climate React start in a mode the pod's last step saw blocked
   and still wanted startable, no manual start against it and a held manual room started on release, no auto mode or
-  fan, nothing sent while a pod is away),
+  fan, nothing sent while a pod is offline and no AUTO start by the plugin while it settles),
   `falseStartForces`, and the per-run costs reported as diagnostics (`addCost`/`costLine`: starts, AC-on and idle
   minutes outside the range, minutes the outdoor unit served the other mode, side flips, writes, how far past a line the
   room got, opposite starts within 3 h).

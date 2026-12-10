@@ -483,7 +483,7 @@ export const FAMILIES = {
 		})
 	},
 	// Pods offline for an hour or two, back reading low (December's reconnects, or 8 Dec's slower one on odd seeds),
-	// with the 60 minute settle window
+	// with the 30 minute settle window
 	'pod outages': (cell, seed) => {
 		return cellOptions(cell, seed, {
 			rooms: HOUSE_ROOMS,

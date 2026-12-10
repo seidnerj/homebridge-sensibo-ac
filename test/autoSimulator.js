@@ -17,6 +17,7 @@ import {
 	climateReactThresholds, rangeThresholds
 } from '../homekit/climateReactThresholds.js'
 import { autoFanLevel } from '../sensibo/fanSwing.js'
+import { SETTLE_MILLISECONDS } from '../sensibo/podConnection.js'
 
 export const MINUTE = 60 * 1000
 export const HOUR = 60 * MINUTE
@@ -143,9 +144,6 @@ const OUTAGE_SETTLE = 25 * MINUTE
 // outageTau: the Living Room's 8 Dec reconnect instead, whose error shrank exponentially: about 4.8 °C low at first,
 // 0.8 °C after 30 minutes, 0.3 °C after 50, true within about 75 (a time constant of 13-20 minutes, 15 used)
 const SLOW_OUTAGE_BIAS = -4.8
-// settleWindow: the plugin leaves a pod back from an outage alone this long (sensibo/podConnection.js
-// SETTLE_MILLISECONDS)
-const SETTLE_WINDOW = 60 * MINUTE
 // acThermostat: the AC's compressor idles this far past its setpoint and runs again this far back on the other side, °C
 const AC_HYSTERESIS = 0.5
 
@@ -203,11 +201,9 @@ export function prng(seed) {
  *   a reading taken after the return
  * @property {number}    [outageTau]  a pod back from an outage reads SLOW_OUTAGE_BIAS low, the error shrinking with
  *   this time constant (8 Dec), instead of OUTAGE_BIAS over OUTAGE_SETTLE
- * @property {boolean}   [settleWindow]  the plugin leaves a pod back from an outage alone for SETTLE_WINDOW, then resumes
- *   it with resumeAfterOutage's memory; off: it steps at once with the memory from before the outage
- * @property {boolean}   [settlePause]  with settleWindow: once the plugin sees the pod back it disables the pod's Climate
- *   React for the window (a send that can fail and is tried again after 3 minutes, like the others); at the window's end
- *   AUTO's own sender sets it up as AUTO wants
+ * @property {boolean}   [settleWindow]  as the plugin does: from the refresh that sees a pod back from an outage, it is
+ *   stepped with observation.settling for SETTLE_MILLISECONDS (AUTO starts nothing by itself), with resumeAfterOutage's
+ *   memory at that refresh and again once the window ends; off: it steps at once with the memory from before the outage
  * @property {boolean}   [rejectStopOnly]  Sensibo rejects a Climate React write whose start side is null (rev 16 item
  *   57): the write fails and Sensibo keeps what it held, and the sender tells the next step (rev 17 item 69)
  * @property {Object[]}  [readingOffsets]  {pod, from, to, size}: the pod's readings (not the room) move by size, °C
@@ -391,10 +387,12 @@ export function simulate(options) {
 	const missed = options.missed.map(entry => {
 		return { ...entry }
 	})
+	// backAt: the refresh that saw the pod back (the settle window starts there); settled: the window's end was seen
 	const podOutages = (options.podOutages ?? []).map(entry => {
 		return {
 			...entry,
-			resumed: false
+			backAt: null,
+			settled: false
 		}
 	})
 	/**
@@ -971,42 +969,6 @@ export function simulate(options) {
 		}
 	}
 	/**
-	 * settlePause: once a reading taken after the pod's return is visible (seen 2 minutes late, without a draw, so the
-	 * readings and lags stay those of the other variants), the plugin disables the pod's Climate React until Sensibo
-	 * reports it off
-	 * @param {Object} pod
-	 * @param {Object} outage
-	 * @param {number} now
-	 */
-	const pauseClimateReact = (pod, outage, now) => {
-		const back = pod.readings.some(reading => {
-			return reading.time >= outage.to && reading.time <= now - (MIN_LAG + MAX_LAG) / 2
-		})
-
-		if (!back || !pod.sensibo.climateReact?.enabled || !due(pod, 'climateReact', 'settle pause', now)) {
-			return
-		}
-
-		const ok = !fails(pod, 'climateReact', now)
-
-		pod.sends.push({
-			time: now,
-			what: 'climateReact off (settle)',
-			ok,
-			latched: false
-		})
-
-		if (ok) {
-			pod.sensibo = {
-				...pod.sensibo,
-				climateReact: {
-					...pod.sensibo.climateReact,
-					enabled: false
-				}
-			}
-		}
-	}
-	/**
 	 * One plugin refresh for a pod: observe, step, send
 	 * @param {Object} pod
 	 * @param {number} now
@@ -1023,8 +985,17 @@ export function simulate(options) {
 			return
 		}
 
-		if (outage && options.settleWindow && !outage.resumed) {
-			outage.resumed = true
+		// The plugin drops the readings and last stop from before the outage when it sees the pod back, and those of the
+		// window when it ends (AutoClimateReact.onRefresh)
+		if (outage && options.settleWindow && outage.backAt === null) {
+			outage.backAt = now
+			pod.memory = resumeAfterOutage(pod.memory, now)
+		}
+
+		const settling = !!outage && options.settleWindow && now < outage.backAt + SETTLE_MILLISECONDS
+
+		if (outage && options.settleWindow && !settling && !outage.settled) {
+			outage.settled = true
 			pod.memory = resumeAfterOutage(pod.memory, now)
 		}
 
@@ -1053,6 +1024,7 @@ export function simulate(options) {
 				readingTime: reading.time,
 				userTransition,
 				firstStep,
+				settling,
 				// The Reported typedef: the setup Sensibo holds, with its real thresholds
 				reported: {
 					on: pod.sensibo.on,
@@ -1246,8 +1218,8 @@ export function simulate(options) {
 		}
 
 		// The range model asks to start within one refresh once the room is past a line: unless the wait runs, Sensibo
-		// changed the AC after the reading, another pod runs the other way (sharedOutdoorUnit), or Climate React for that
-		// side has not landed (a failed write)
+		// changed the AC after the reading, another pod runs the other way (sharedOutdoorUnit), Climate React for that
+		// side has not landed (a failed write), or the pod's readings still settle after an outage (rule 6)
 		const lines = rangeThresholds('HEAT', rangeOf(pod), settings.thresholds)
 		const past = reading.value < lines.low - 1e-9 ? 'HEAT' : reading.value > lines.high + 1e-9 ? 'COOL' : null
 
@@ -1265,7 +1237,7 @@ export function simulate(options) {
 			}, settings.thresholds.usesFahrenheit)
 			const allowed = startAllowed(pod.memory, past, observation.reported, settings.switchDelay, now)
 
-			if (!behind && !outdoorBusy && setUp && allowed && !(result.wanted.ac?.on && result.wanted.ac.mode === past)) {
+			if (!behind && !outdoorBusy && setUp && allowed && !settling && !(result.wanted.ac?.on && result.wanted.ac.mode === past)) {
 				pod.lateStarts.push({
 					time: now,
 					room: reading.value
@@ -1415,14 +1387,9 @@ export function simulate(options) {
 			const outage = options.outages.some(entry => {
 				return now >= entry.from && now < entry.to
 			})
-			const podOutage = lastOutage(pod, now)
-			const away = podOutage !== undefined && now < podOutage.to + (options.settleWindow ? SETTLE_WINDOW : 0)
 
-			if (!outage && away && options.settlePause && now >= podOutage.to) {
-				pauseClimateReact(pod, podOutage, now)
-			}
-
-			if (!outage && !away && now >= pod.skipUntil) {
+			// An offline pod: refresh skips it until it sees a reading taken after its return
+			if (!outage && now >= pod.skipUntil) {
 				refresh(pod, now)
 			}
 		}
@@ -1432,6 +1399,7 @@ export function simulate(options) {
 		pods,
 		missed,
 		actions,
+		podOutages,
 		settings,
 		options
 	}

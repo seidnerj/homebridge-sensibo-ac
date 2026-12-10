@@ -262,6 +262,8 @@ export default class AutoClimateReact {
 		// When the pod was first seen offline: AUTO waits, and the re-send clocks stop (see onRefresh)
 		/** @type {null|number} */
 		this.offlineSince = null
+		// The pod's readings were settling at the last refresh (a restart keeps the window: see podConnection.js)
+		this.settling = device.podSettling()
 		this.resetClimateReactResend()
 	}
 
@@ -841,7 +843,7 @@ export default class AutoClimateReact {
 		const previous = this.state.reportedBefore
 		let changedAt = Number.isFinite(previous?.changedAt) ? previous.changedAt : null
 
-		// The first report after the pod was offline or settling: nothing saw what the AC did meanwhile (Climate React may
+		// The first report after the pod was offline: nothing saw what the AC did meanwhile (Climate React may
 		// have run it and stopped it again), so Sensibo's last change counts even when on and mode are as before
 		if (!previous || this.offlineSince !== null || previous.on !== on || previous.mode !== mode) {
 			const parsed = Date.parse(raw.lastStateChange?.time ?? '')
@@ -990,7 +992,8 @@ export default class AutoClimateReact {
 			reported: this.reported,
 			userTransition,
 			otherPods: this.otherPods(pass),
-			firstStep: this.firstStep
+			firstStep: this.firstStep,
+			settling: this.device.podSettling()
 		}, this.settings(), now)
 
 		this.userTransition = false
@@ -1160,6 +1163,15 @@ export default class AutoClimateReact {
 			this.resumeAfterOffline(now)
 		}
 
+		const settling = this.device.podSettling()
+
+		// The readings have settled: AUTO starts afresh from the readings from now on, not the low ones of the window
+		if (this.settling && !settling) {
+			this.resume(now)
+		}
+
+		this.settling = settling
+
 		if (raw && this.raw !== raw) {
 			this.observe(raw)
 		}
@@ -1189,8 +1201,8 @@ export default class AutoClimateReact {
 	}
 
 	/**
-	 * The pod is back and its readings have settled: the time it was offline does not count towards the re-send clocks,
-	 * and AUTO starts afresh from the readings from now on (resumeAfterOutage), keeping what it learned
+	 * The pod is back: the time it was offline does not count towards the re-send clocks, and AUTO starts afresh from the
+	 * readings from now on (resume)
 	 * @param {number} now
 	 */
 	resumeAfterOffline(now) {
@@ -1209,6 +1221,14 @@ export default class AutoClimateReact {
 		}
 
 		this.offlineSince = null
+		this.resume(now)
+	}
+
+	/**
+	 * AUTO drops the readings and the last stop it had (resumeAfterOutage), keeping what it learned
+	 * @param {number} now
+	 */
+	resume(now) {
 		this.memory = resumeAfterOutage(this.memory, now)
 		this.state.memory = persistedMemory(this.memory, now)
 		this.save()

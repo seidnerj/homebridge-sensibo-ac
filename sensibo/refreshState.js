@@ -1,7 +1,7 @@
 import eventKinds from './eventKinds.json' with { type: 'json' }
 import eventReasons from './eventReasons.json' with { type: 'json' }
 import {
-	podReadingsHidden, updatePodConnections
+	isPodOffline, updatePodConnections
 } from './podConnection.js'
 
 let log
@@ -371,8 +371,8 @@ async function refreshAllDevices(platform) {
 
 					break
 				case 'AirQualitySensor':
-					// An offline or settling pod's readings are frozen or off, the cached ones are kept
-					if (podReadingsHidden(platform, device.id)) {
+					// An offline pod's readings are frozen, the cached ones are kept
+					if (isPodOffline(platform, device.id)) {
 						break
 					}
 

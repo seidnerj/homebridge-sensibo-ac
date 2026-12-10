@@ -152,7 +152,7 @@ test('restarts, with and without the saved memory', () => {
 	})), 'restarts')
 })
 
-test('a pod outage whose readings come back low, with the 60 minute settle window', () => {
+test('a pod outage whose readings come back low, with the 30 minute settle window', () => {
 	for (const outageTau of [undefined, 15 * MINUTE]) {
 		assertRangeModel(simulate(scenario({
 			settleWindow: true,

@@ -5,14 +5,13 @@
 
 import assert from 'node:assert/strict'
 import { opposite } from '../homekit/autoPolicy.js'
+import { SETTLE_MILLISECONDS } from '../sensibo/podConnection.js'
 import {
 	gapViolations, HOUR, MINUTE, sendsAfterActiveOff, START, startsInsideRange
 } from './autoSimulator.js'
 
 // A pod reading every 90 s
 const READING_MINUTES = 1.5
-// The plugin leaves a pod back from an outage alone this long (sensibo/podConnection.js SETTLE_MILLISECONDS)
-const SETTLE_WINDOW = 60 * MINUTE
 // An opposite start this soon after a run ended is counted
 const OPPOSITE_WINDOW = 3 * HOUR
 // sharedOutdoorUnit: two opposite runs on managed pods may overlap this long (the refresh that sees it, and the off)
@@ -29,15 +28,29 @@ export function minutes(entries) {
 }
 
 /**
- * Whether `time` falls in a pod's outage or the settle window after it (the plugin neither steps nor sends then)
+ * Whether the pod is offline at `time`: in an outage, until the refresh that sees it back (the plugin neither steps nor
+ * sends then)
  * @param {Object} sim
  * @param {Object} pod
  * @param {number} time
  * @returns {boolean}
  */
-export function away(sim, pod, time) {
-	return (sim.options.podOutages ?? []).some(outage => {
-		return outage.pod === pod.index && time >= outage.from && time < outage.to + (sim.options.settleWindow ? SETTLE_WINDOW : 0)
+export function offline(sim, pod, time) {
+	return sim.podOutages.some(outage => {
+		return outage.pod === pod.index && time >= outage.from && time < (outage.backAt ?? Infinity)
+	})
+}
+
+/**
+ * Whether the pod's readings still settle at `time`, after an outage (settleWindow: AUTO starts nothing by itself)
+ * @param {Object} sim
+ * @param {Object} pod
+ * @param {number} time
+ * @returns {boolean}
+ */
+export function settling(sim, pod, time) {
+	return !!sim.options.settleWindow && sim.podOutages.some(outage => {
+		return outage.pod === pod.index && outage.backAt !== null && time >= outage.backAt && time < outage.backAt + SETTLE_MILLISECONDS
 	})
 }
 
@@ -54,7 +67,8 @@ export function away(sim, pod, time) {
  *   stop line is started in the refresh that sees the other pod stop; two opposite runs started before the plugin saw
  *   either overlap at most RACE_WINDOW (the later one is turned off)
  * - no plugin AC start in a mode other than COOL or HEAT, or on the auto fan
- * - nothing sent to a pod while it is offline or settling (other than the settle pause's own disable)
+ * - nothing sent to a pod while it is offline; while its readings settle after an outage, no start by the plugin in
+ *   AUTO (user actions, stops and Climate React's own starts are allowed)
  * A (would-be) force-start with no start lost is checked apart (falseStartForces): the matrix finds some (see
  * settingsMatrix.js).
  * @param {Object} sim
@@ -103,7 +117,7 @@ export function assertRangeModel(sim, name) {
 						return outage.from <= deadline && outage.to >= start.time
 					})
 
-					return Math.min(ended(pod.ends, start.mode), Math.max(...otherEnds)) > deadline && !failed && !pluginDown && !away(sim, pod, deadline)
+					return Math.min(ended(pod.ends, start.mode), Math.max(...otherEnds)) > deadline && !failed && !pluginDown && !offline(sim, pod, deadline)
 				})
 			: []
 		const manualOpposed = sim.settings.sharedOutdoorUnit
@@ -114,8 +128,11 @@ export function assertRangeModel(sim, name) {
 		const badStarts = autoStarts.filter(start => {
 			return (start.mode !== 'COOL' && start.mode !== 'HEAT') || start.fanLevel === 'auto'
 		})
-		const sentAway = pod.sends.filter(send => {
-			return away(sim, pod, send.time) && send.what !== 'climateReact off (settle)'
+		const sentOffline = pod.sends.filter(send => {
+			return offline(sim, pod, send.time)
+		})
+		const settlingStarts = autoStarts.filter(start => {
+			return settling(sim, pod, start.time)
 		})
 
 		assert.deepEqual(inside, [], `${label}: started inside the range ${minutes(inside)}`)
@@ -128,7 +145,8 @@ export function assertRangeModel(sim, name) {
 		assert.deepEqual(pod.lateReleases, [], `${label}: a held manual room not started once released ${minutes(pod.lateReleases)}`)
 		assert.deepEqual(raceOverlaps, [], `${label}: a run started after another pod's opposite run was not turned off ${minutes(raceOverlaps)}`)
 		assert.deepEqual(badStarts, [], `${label}: started in a mode or fan AUTO never sends ${minutes(badStarts)}`)
-		assert.deepEqual(sentAway, [], `${label}: sent while offline or settling ${minutes(sentAway)}`)
+		assert.deepEqual(sentOffline, [], `${label}: sent while offline ${minutes(sentOffline)}`)
+		assert.deepEqual(settlingStarts, [], `${label}: AUTO started the AC while the readings settled ${minutes(settlingStarts)}`)
 	}
 }
 
@@ -228,7 +246,7 @@ export function emptyCost() {
 /**
  * Adds a simulation's pods to `cost`. How far past a line the room got is the true air; idle outside the range is
  * judged on the reading. The lines are those of the range the pod had at each reading; readings while a pod is
- * offline or settles after an outage are left out.
+ * offline are left out.
  * @param {Cost} cost  changed in place
  * @param {Object} sim
  * @returns {Cost}
@@ -276,7 +294,7 @@ export function addCost(cost, sim) {
 		}
 
 		for (const reading of pod.readings) {
-			if (!reading.auto || away(sim, pod, reading.time)) {
+			if (!reading.auto || offline(sim, pod, reading.time)) {
 				close()
 				previousAir = null
 				previousSeenPast = null

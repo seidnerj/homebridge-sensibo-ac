@@ -1285,17 +1285,31 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 		}
 	}
 
-	test('AUTO sends nothing while the pod settles, then decides from its readings once settled', async () => {
+	test('outage, then back: the tile is live, a user command is sent, and AUTO starts nothing until the window ends', async () => {
 		const {
 			ac, back, sends
-		} = await outage(20, 58.5)
-		const lastStep = ac.auto.memory.lastStep
+		} = await outage(20, 28.5)
 
-		assert.equal(Date.now(), back + 57 * MINUTE)
-		assert.equal(ac.acSends().length + ac.climateReactSends().length, sends)
-		assert.ok(lastStep < back, 'not stepped during the outage or the window')
+		assert.equal(Date.now(), back + 27 * MINUTE)
+		assert.equal(ac.auto.memory.lastStep, Date.now(), 'stepped while the readings settle')
+		assert.equal(ac.acSends().length + ac.climateReactSends().length, sends, 'Climate React is left alone, nothing started')
+		assert.equal(await homeKitGet(ac.ac, 'CurrentTemperature'), 20)
 
-		await connected(ac, 3, true)
+		// The user moves the bottom of the range from the Home app: Climate React gets it at once, still no start
+		await homeKitSet(ac.ac, 'HeatingThresholdTemperature', 22)
+		await flushCommands()
+
+		assert.equal(ac.climateReactSends().length, sends - ac.acSends().length + 1)
+		assert.equal(ac.climateReactSends().at(-1).lowTemperatureThreshold, 22)
+		assert.equal(ac.acSends().some(acState => {
+			return acState.on
+		}), false)
+
+		await connected(ac, 1.5, true)
+		assert.equal(ac.sensibo.on, false)
+
+		// The window ends at back + 30 minutes
+		await connected(ac, 1.5, true)
 
 		assert.equal(ac.auto.memory.lastStep, Date.now())
 		assert.equal(ac.acSends().at(-1).on, true)
@@ -1317,7 +1331,7 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 
 		await connected(ac, 80, false)
 		ac.sensibo.room = 22
-		await connected(ac, 61.5, true)
+		await connected(ac, 31.5, true)
 
 		const memory = ac.auto.state.memory
 
@@ -1328,7 +1342,7 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 	})
 
 	test('reset happens once per window', async () => {
-		const { ac } = await outage(22, 61.5)
+		const { ac } = await outage(22, 31.5)
 
 		assert.equal(ac.auto.memory.readings.length, 1)
 
@@ -1337,7 +1351,7 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 		assert.equal(ac.auto.memory.readings.length, 4)
 	})
 
-	test('a HEAT run Climate React started and stopped during the window counts as a run AUTO did not see', async () => {
+	test('a HEAT run Climate React starts on the low readings during the window runs on, and is stopped at the top', async () => {
 		const ac = autoAc({}, {
 			on: false,
 			mode: 'heat',
@@ -1348,30 +1362,35 @@ describe('AUTO wiring: a reconnected pod\'s settle window', () => {
 		await pressMode(ac.ac, TargetHeaterCoolerState.AUTO)
 		await connected(ac, 6, true)
 		await connected(ac, 80, false)
-		ac.sensibo.room = 20
+		Object.assign(ac.sensibo, { room: 20 })
 		await connected(ac, 3, true)
 
-		// Climate React heats on the low settling readings, then stops: the AC is off in HEAT again, as before the outage
+		// Climate React heats on the low settling readings
 		Object.assign(ac.sensibo, {
 			on: true,
 			changed: Date.now()
 		})
-		await connected(ac, 15, true)
+		await connected(ac, 6, true)
 
-		const stopped = Date.now()
+		const offs = () => {
+			return ac.acSends().filter(acState => {
+				return !acState.on
+			}).length
+		}
+		const offsBefore = offs()
 
-		Object.assign(ac.sensibo, {
-			on: false,
-			changed: stopped,
-			room: 24.3
-		})
-		await connected(ac, 45, true)
+		Object.assign(ac.sensibo, { room: 24.5 })
+		await connected(ac, 3, true)
+		assert.equal(offs(), offsBefore, 'not stopped short of the top')
+		assert.equal(ac.sensibo.on, true)
 
-		const memory = ac.auto.memory
+		// Still inside the window, the room reaches the top: AUTO sends it off
+		Object.assign(ac.sensibo, { room: 25 })
+		await connected(ac, 1.5, true)
 
-		assert.equal(ac.auto.reported.changedAt, stopped)
-		assert.equal(memory.offSince, stopped)
-		assert.equal(memory.lastRunEnd.HEAT, stopped)
+		assert.equal(ac.platform.cachedState.settleUntil.pod1 > Date.now(), true)
+		assert.equal(ac.sensibo.on, false)
+		assert.equal(offs(), offsBefore + 1)
 	})
 })
 

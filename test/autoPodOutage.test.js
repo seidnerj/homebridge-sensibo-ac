@@ -1,11 +1,12 @@
 /**
- * Pod outages with the shipped settle window (sensibo/podConnection.js: an offline pod, and one back for 60 minutes,
- * is hidden and AUTO neither steps nor sends for it; Climate React in Sensibo is left alone). Readings come back low:
- * December's reconnects (4 °C low, true within 25 minutes) or 8 Dec's slower one (4.8 °C low, a 15 minute time
- * constant). Outages of 20 minutes, 1 hour and 3 hours, in the house's rooms in winter, on a mild day and in summer,
- * with the live settings. Asserted: the design's pass/fail, nothing sent while a pod is away, and no missed-start
- * detection with no start lost. Diagnostics: what Climate React did on the low readings during the window (a HEAT start
- * is the design's accepted downside), and the opposite starts that followed.
+ * Pod outages with the shipped settle window (sensibo/podConnection.js: AUTO neither steps nor sends for an offline pod;
+ * for 30 minutes after it is back it is stepped as usual but starts nothing by itself; Climate React in Sensibo is left
+ * alone). Readings come back low: December's reconnects (4 °C low, true within 25 minutes) or 8 Dec's slower one
+ * (4.8 °C low, a 15 minute time constant). Outages of 20 minutes, 1 hour and 3 hours, in the house's rooms in winter,
+ * on a mild day and in summer, with the live settings. Asserted: the design's pass/fail, nothing sent while a pod is
+ * offline, no start by AUTO while its readings settle, and no missed-start detection with no start lost. Diagnostics:
+ * what Climate React did on the low readings during the window (a HEAT start is the design's accepted downside), and
+ * the opposite starts that followed.
  */
 
 import { test } from 'node:test'
@@ -16,8 +17,8 @@ import {
 import {
 	addCost, assertRangeModel, costLine, emptyCost, falseStartForces
 } from './simulationChecks.js'
+import { SETTLE_MILLISECONDS } from '../sensibo/podConnection.js'
 
-const SETTLE = 60 * MINUTE
 const SEASONS = [{
 	name: 'winter',
 	bases: [19, 20, 20.5, 21, 19.5]
@@ -117,10 +118,11 @@ for (const season of SEASONS) {
 						failures.push(`${name}: would force start with no start lost ${JSON.stringify(falseForces)}`)
 					}
 
-					for (const outage of sim.options.podOutages) {
+					for (const outage of sim.podOutages) {
 						const pod = sim.pods[outage.pod]
+						const end = outage.backAt + SETTLE_MILLISECONDS
 						const during = pod.starts.filter(start => {
-							return start.time >= outage.to && start.time < outage.to + SETTLE
+							return start.time >= outage.to && start.time < end
 						})
 						const modes = new Set(during.map(start => {
 							return start.mode
@@ -133,7 +135,7 @@ for (const season of SEASONS) {
 						}).length
 						// A run in the window followed by the other mode within 3 hours of the window's end
 						oppositeAfter += pod.starts.some(start => {
-							return start.time >= outage.to + SETTLE && start.time < outage.to + SETTLE + 3 * HOUR && modes.size && !modes.has(start.mode)
+							return start.time >= end && start.time < end + 3 * HOUR && modes.size && !modes.has(start.mode)
 						})
 							? 1
 							: 0

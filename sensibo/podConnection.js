@@ -6,10 +6,10 @@ export const STALE_READING_MILLISECONDS = 15 * 60 * 1000
 const NOT_ALIVE_AT_ONCE_SECONDS = 180
 const OFFLINE_FETCHES = 2
 
-// A pod's first readings after it reconnects are 2 to 5 degrees off and settle over 20 to 75 minutes (8 Dec: 0.8 °C low
-// after 30 minutes, 0.3 °C after 50): they are hidden from HomeKit and AUTO for this long after every reconnect. With 30
-// minutes, AUTO read the rest of the climb as the room warming and armed COOL (test/autoPodOutage.test.js)
-export const SETTLE_MILLISECONDS = 60 * 60 * 1000
+// A pod's first readings after it reconnects are 2 to 5 degrees low and settle over 20 to 75 minutes (8 Dec: 0.8 °C low
+// after 30 minutes, 0.3 °C after 50). HomeKit shows them at once; for this long after every reconnect AUTO starts
+// nothing by itself on them (homekit/autoPolicy.js rule 6)
+export const SETTLE_MILLISECONDS = 30 * 60 * 1000
 
 /**
  * How old the pod's latest reading is, or null when it has none
@@ -99,6 +99,18 @@ function offlineAtOnce(device, now) {
 }
 
 /**
+ * Whether AUTO runs this pod's AC now (Climate React as auto, the HeaterCooler on in AUTO), for the log
+ * @param   {Object}  platform
+ * @param   {string}  id        the device id
+ * @returns {boolean}
+ */
+function inAuto(platform, id) {
+	return !!platform.climateReactAsAuto && (platform.activeAccessories ?? []).some(accessory => {
+		return accessory.id === id && accessory.autoClimateReact?.state.active && accessory.autoClimateReact.state.auto
+	})
+}
+
+/**
  * Records which pods are offline after a fetch, logging once when a pod goes offline, once when it is back and once
  * when its readings have settled, SETTLE_MILLISECONDS later (the first fetch at or after that). A pod that only looks
  * offline briefly (see offlineAtOnce) is offline after OFFLINE_FETCHES offline fetches in a row.
@@ -115,6 +127,13 @@ export function updatePodConnections(platform, devices, now) {
 	// cached state, so a restart keeps the window.
 	const settleUntil = platform.cachedState.settleUntil ??= {}
 
+	// alpha.37 and earlier saved 60 minute windows: none ends later than a window opened now
+	for (const id of Object.keys(settleUntil)) {
+		const until = settleUntil[id]
+
+		settleUntil[id] = Number.isFinite(until) ? Math.min(until, now + SETTLE_MILLISECONDS) : now
+	}
+
 	for (const device of devices) {
 		const reason = podOfflineReason(device, now)
 		const name = device.room?.name ?? device.id
@@ -126,11 +145,14 @@ export function updatePodConnections(platform, devices, now) {
 			if (wasOffline) {
 				platform.offlinePods.delete(device.id)
 				settleUntil[device.id] = now + SETTLE_MILLISECONDS
-				platform.log.info(`${name} - the Sensibo pod is back online, its readings are shown again in ${SETTLE_MILLISECONDS / 60000} min`)
+
+				const waits = inAuto(platform, device.id) ? `; AUTO waits ${SETTLE_MILLISECONDS / 60000} min for its readings to settle before starting the AC` : ''
+
+				platform.log.info(`${name} - the Sensibo pod is back online${waits}`)
 				platform.historyRecorder?.recordConnection(device.id, true, 'settling', {})
 			} else if (device.id in settleUntil && now >= settleUntil[device.id]) {
 				delete settleUntil[device.id]
-				platform.log.info(`${name} - the Sensibo pod's readings have settled and are shown again`)
+				platform.log.info(`${name} - the Sensibo pod's readings have settled${inAuto(platform, device.id) ? '; AUTO may start the AC again' : ''}`)
 				platform.historyRecorder?.recordConnection(device.id, true, null, {})
 			}
 
@@ -170,22 +192,12 @@ export function isPodOffline(platform, id) {
 }
 
 /**
- * Whether the pod was back online at the last fetch but its readings are still settling (see SETTLE_MILLISECONDS).
- * Its readings are then treated as an offline pod's.
+ * Whether the pod was back online at the last fetch but its readings may still read low (see SETTLE_MILLISECONDS).
+ * It is shown and controlled as any online pod; only AUTO's own starts wait.
  * @param   {Object}  platform
  * @param   {string}  id        the device id
  * @returns {boolean}
  */
 export function isPodSettling(platform, id) {
 	return id in (platform.cachedState?.settleUntil ?? {})
-}
-
-/**
- * Whether the pod's readings cannot be shown or acted on: it is offline, or back but still settling
- * @param   {Object}  platform
- * @param   {string}  id        the device id
- * @returns {boolean}
- */
-export function podReadingsHidden(platform, id) {
-	return isPodOffline(platform, id) || isPodSettling(platform, id)
 }
